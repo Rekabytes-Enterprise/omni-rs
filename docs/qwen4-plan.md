@@ -71,7 +71,7 @@ so phase 2 measures the error first.
 
 Each phase ends with a check against llama.cpp on the same file, then a stop.
 
-1. **Loader and config.** `omni inspect` and `omni plan` accept the Qwen4 file.
+1. **Loader and config. Done 2026-12-23.** `omni inspect` and `omni plan` accept the Qwen4 file. Results below.
 2. **CPU reference.** A slow, correct forward pass. Check: logits match llama.cpp on a few short prompts.
 3. **GPU kernels, dense attention.** Hyper-connections, DeltaNet gate, n-gram layer. Check: each kernel
    against the CPU reference, then the full pass, with contexts up to 2,048 tokens.
@@ -81,3 +81,31 @@ Each phase ends with a check against llama.cpp on the same file, then a stop.
 
 Speed is not known yet. The earlier 35B ran at 34 to 41 tokens/s here. Qwen4 has the same expert load plus
 hyper-connections, which also take VRAM from the expert cache (about 5 to 7 fewer experts per layer).
+
+## Phase 1 results
+
+Checked on the real headers of the ggml-org Q4_K_M file, without downloading the weights:
+
+- 25 settings match Qwen's official config, and all 882 tensors have the expected shapes.
+- The three parts open as one model. A missing, truncated, renamed or mismatched part gives an error.
+- Running the model is refused until phase 2 (`ModelConfig::ensure_runnable`).
+
+`omni plan` with 8.2 GB of VRAM gives this many experts per layer in VRAM, out of 256:
+
+| Context | 16-bit KV | 8-bit KV |
+|---|---|---|
+| 8,192 | 69 | 70 |
+| 32,768 | 62 | 66 |
+| 65,536 | 52 | 61 |
+| 131,072 | 33 | 50 |
+| 262,144 | doesn't fit | 29 |
+
+At 32K with 16-bit KV, RAM use is planned at 15.3 GB. Two numbers in the plan are guesses: 0.5 GB of VRAM for
+scratch buffers and 1 GB of RAM for the program. Phase 3 replaces them with measurements.
+
+Found on the way:
+
+- This file has no MTP block. ggml-org ships it separately (`mtp-Qwen4-35B-A3B-*.gguf`), so phase 5 must load
+  a second model file.
+- The hot-expert list and saved chats identify a model by the size of the opened file. For a split model that is
+  only the first part, which doesn't identify it well. Fix this before phase 5 uses them.

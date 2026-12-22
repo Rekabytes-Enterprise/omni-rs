@@ -56,9 +56,28 @@ pub fn row_to_f32(ty: GgmlType, data: &[u8], cols: usize, row: usize, out: &mut 
             let rb = cols / crate::kquant::QK_K * crate::kquant::Q6K_BYTES;
             crate::kquant::dequant_q6k(&data[row * rb..(row + 1) * rb], out);
         }
+        GgmlType::IQ4NL => {
+            let rb = cols / 32 * 18;
+            dequant_iq4nl(&data[row * rb..(row + 1) * rb], out);
+        }
         t => bail!("row_to_f32: {t:?} not implemented yet"),
     }
     Ok(())
+}
+
+/// The 16 values an IQ4_NL code stands for, before the block's scale.
+const IQ4NL_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// IQ4_NL blocks: f16 scale, then 16 bytes. The low nibbles are values 0..16,
+/// the high nibbles values 16..32.
+pub fn dequant_iq4nl(blocks: &[u8], out: &mut [f32]) {
+    for (b, y) in blocks.chunks_exact(18).zip(out.chunks_exact_mut(32)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for (j, q) in b[2..].iter().enumerate() {
+            y[j] = d * IQ4NL_VALUES[(q & 15) as usize] as f32;
+            y[j + 16] = d * IQ4NL_VALUES[(q >> 4) as usize] as f32;
+        }
+    }
 }
 
 /// out = W x, split across threads by rows.
@@ -172,6 +191,17 @@ mod tests {
 
     fn close(a: f32, b: f32, tol: f32) -> bool {
         (a - b).abs() <= tol * (1.0 + b.abs())
+    }
+
+    #[test]
+    fn iq4nl_low_nibbles_come_first() {
+        let mut b = vec![0u8; 36];
+        b[18..20].copy_from_slice(&half::f16::from_f32(0.5).to_le_bytes());
+        b[20] = 0xF0; // second block, byte 0: code 0 for value 0, code 15 for value 16
+        let mut y = [9.0f32; 64];
+        row_to_f32(GgmlType::IQ4NL, &b, 64, 0, &mut y).unwrap();
+        assert!(y[..32].iter().all(|&v| v == 0.0));
+        assert_eq!((y[32], y[48], y[33], y[49]), (-63.5, 56.5, -63.5, -63.5));
     }
 
     #[test]

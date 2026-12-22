@@ -11,6 +11,7 @@ use omni::model::{Accel, HeadMap, Model, MtpHidden, MtpOrder, Options, QLayout, 
 use omni::session::{DraftConfig, Session};
 use omni::tokenizer::Tokenizer;
 use omni::plan::{gb, make_plan, Device, PlanOptions};
+use omni::qwen4::{check_tensors, plan_memory, MemoryOptions, Qwen4Config, RAM_RESERVE, VRAM_RESERVE};
 
 mod serve;
 
@@ -30,12 +31,19 @@ enum Cmd {
         #[arg(long)]
         tensors: bool,
     },
-    /// Show which layers go on the GPU and which on the CPU, and the expected speed.
+    /// Show what goes in VRAM, in RAM and on the disk. Reads the header only.
     Plan {
         model: PathBuf,
-        /// VRAM for weights and caches, in GB (leave ~1.5 GB of an 8 GB card for CUDA and the display).
-        #[arg(long, default_value_t = 6.0)]
-        vram_gb: f64,
+        /// VRAM the engine may use, in GB. Default: 8.2 for Qwen4 (a card without
+        /// a display), 6.0 for older models.
+        #[arg(long)]
+        vram_gb: Option<f64>,
+        /// RAM the engine may use, in GB (Qwen4 only).
+        #[arg(long, default_value_t = 18.0)]
+        ram_gb: f64,
+        /// Plan for an 8-bit KV cache (Qwen4 only).
+        #[arg(long)]
+        kv8: bool,
         /// Force this many layers onto the GPU.
         #[arg(long)]
         gpu_layers: Option<usize>,
@@ -373,11 +381,15 @@ impl ExpArgs {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Inspect { model, tensors } => inspect(&Header::read_path(&model)?, tensors),
-        Cmd::Plan { model, vram_gb, gpu_layers, ctx, gpu_bw, ram_bw } => {
+        Cmd::Plan { model, vram_gb, ram_gb, kv8, gpu_layers, ctx, gpu_bw, ram_bw } => {
             let h = Header::read_path(&model)?;
             let cfg = ModelConfig::from_header(&h)?;
+            if let Some(q) = &cfg.qwen4 {
+                let o = MemoryOptions { vram_budget: (vram_gb.unwrap_or(8.2) * 1e9) as u64, ram_budget: (ram_gb * 1e9) as u64, context: ctx, kv8 };
+                return print_memory_plan(&h, &cfg, q, &o);
+            }
             let opt = PlanOptions {
-                vram_budget: (vram_gb * 1e9) as u64,
+                vram_budget: (vram_gb.unwrap_or(6.0) * 1e9) as u64,
                 gpu_layers,
                 context: ctx,
                 gpu_bandwidth_gbs: gpu_bw,
@@ -423,17 +435,56 @@ fn main() -> Result<()> {
 }
 
 fn inspect(h: &Header, tensors: bool) -> Result<()> {
-    println!("GGUF v{}  {} tensors  data at byte {}", h.version, h.tensors.len(), h.data_offset);
+    println!("GGUF v{}  {} tensors in {} file(s)", h.version, h.tensors.len(), h.data_offsets.len());
     for (k, v) in &h.metadata {
         println!("  {k} = {}", v.summary());
     }
     let cfg = ModelConfig::from_header(h)?;
     println!("\n{cfg:#?}");
     println!("file size implied by tensor table: {:.2} GB", gb(h.expected_file_size()?));
+    if let Some(q) = &cfg.qwen4 {
+        let t = check_tensors(h, &cfg, q)?;
+        println!("tensor check: all {} tensors Qwen4 needs are there with the right shapes", t.placed.len());
+        if !t.unknown.is_empty() {
+            println!("  {} tensors are not known to Omni and would be ignored: {}", t.unknown.len(), t.unknown.join(", "));
+        }
+    }
     if tensors {
         for t in &h.tensors {
             println!("  {:<44} {:?} {:?} {:>8.1} MB", t.name, t.dims, t.ty, t.size_bytes().unwrap_or(0) as f64 / 1e6);
         }
+    }
+    Ok(())
+}
+
+fn print_memory_plan(h: &Header, cfg: &ModelConfig, q: &Qwen4Config, o: &MemoryOptions) -> Result<()> {
+    let p = plan_memory(h, cfg, q, o)?;
+    let row = |name: &str, bytes: u64| println!("  {name:<44} {:>6.2} GB", gb(bytes));
+    println!("{}  ·  {} layers  ·  context {}  ·  {} KV cache\n", cfg.name, cfg.n_layers, o.context, if o.kv8 { "8-bit" } else { "16-bit" });
+    println!("VRAM");
+    row("hyper-connections", p.hyper);
+    row("attention, DeltaNet, shared experts, head", p.dense - p.hyper);
+    row("KV cache and sparse-attention index", p.kv);
+    row("DeltaNet states", p.state);
+    row("reserved for scratch and CUDA (a guess)", VRAM_RESERVE);
+    row(&format!("experts: {} of {} per layer", p.experts_on_gpu, p.n_expert), p.experts_on_gpu as u64 * p.expert_round);
+    println!("  {:<44} {:>6.2} of {:.2} GB{}\n", "total", gb(p.vram), gb(o.vram_budget), if p.fits_vram { "" } else { "  DOES NOT FIT" });
+    println!("RAM");
+    row(&format!("experts: the other {} per layer", p.n_expert - p.experts_on_gpu), (p.n_expert - p.experts_on_gpu) as u64 * p.expert_round);
+    row("token embeddings", p.embed);
+    row("reserved for the program (a guess)", RAM_RESERVE);
+    println!("  {:<44} {:>6.2} of {:.2} GB{}\n", "total", gb(p.ram), gb(o.ram_budget), if p.fits_ram { "" } else { "  DOES NOT FIT" });
+    println!("Disk (use an SSD)");
+    row("n-gram table", p.ngram);
+    println!("  {} rows, {} bytes, read per token\n", q.ngram.as_ref().map_or(0, |g| g.heads()), p.ngram_read_per_token);
+    println!("Experts per layer in VRAM, by context length:");
+    println!("  {:>8}  {:>12}  {:>12}", "context", "16-bit KV", "8-bit KV");
+    for ctx in [8192, 32768, 65536, 131072, 262144] {
+        let cell = |kv8| -> Result<String> {
+            let p = plan_memory(h, cfg, q, &MemoryOptions { context: ctx, kv8, ..o.clone() })?;
+            Ok(if p.fits_vram && p.fits_ram { p.experts_on_gpu.to_string() } else { "doesn't fit".into() })
+        };
+        println!("  {ctx:>8}  {:>12}  {:>12}", cell(false)?, cell(true)?);
     }
     Ok(())
 }
@@ -997,7 +1048,9 @@ fn save_hot(accel: Option<&dyn Accel>, hot: Option<&HotList>) {
 }
 
 fn open_static(path: &std::path::Path) -> Result<&'static GgufFile> {
-    Ok(Box::leak(Box::new(GgufFile::open(path)?)))
+    let file = GgufFile::open(path)?;
+    ModelConfig::from_header(&file.header)?.ensure_runnable()?;
+    Ok(Box::leak(Box::new(file)))
 }
 
 /// Resident and file-backed RAM of this process, from /proc/self/status (Linux).

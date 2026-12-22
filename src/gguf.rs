@@ -3,16 +3,22 @@
 //! `Header::read` reads only the header, so it also works on a partial download
 //! (the first ~11 MB of the older files hold the whole header and vocabulary).
 //! `GgufFile::open` maps the full file and hands out tensor bytes without copying.
+//!
+//! A model can be split into parts named `NAME-00001-of-00003.gguf`. Opening any
+//! part opens all of them as one model: metadata comes from the first part, and
+//! each tensor remembers its part.
 
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: u64 = 32;
+/// Arrays may hold arrays; a damaged file must not recurse without end.
+const MAX_ARRAY_DEPTH: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -93,6 +99,8 @@ pub enum GgmlType {
     Q4K,
     Q5K,
     Q6K,
+    /// 4-bit values through a 16-entry lookup table, 32 per block.
+    IQ4NL,
     Other(u32),
 }
 
@@ -105,6 +113,7 @@ impl GgmlType {
             12 => Self::Q4K,
             13 => Self::Q5K,
             14 => Self::Q6K,
+            20 => Self::IQ4NL,
             30 => Self::BF16,
             o => Self::Other(o),
         }
@@ -119,6 +128,7 @@ impl GgmlType {
             Self::Q4K => (256, 144),
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
+            Self::IQ4NL => (32, 18),
             Self::Other(_) => return None,
         })
     }
@@ -130,8 +140,10 @@ pub struct TensorInfo {
     /// ggml order: dims[0] is the contiguous (input) dimension, dims[1] the rows.
     pub dims: Vec<u64>,
     pub ty: GgmlType,
-    /// Offset from the start of the data section.
+    /// Offset from the start of its part's data section.
     pub offset: u64,
+    /// Which part of a split model holds the data (0 for a single file).
+    pub part: usize,
 }
 
 impl TensorInfo {
@@ -141,11 +153,11 @@ impl TensorInfo {
 
     pub fn size_bytes(&self) -> Result<u64> {
         let (bs, ts) = self.ty.block().with_context(|| format!("unsupported tensor type {:?} for {}", self.ty, self.name))?;
-        let n = self.n_elements();
-        if !n.is_multiple_of(bs) {
-            bail!("{}: {} elements is not a multiple of block size {}", self.name, n, bs);
+        let n = self.dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).with_context(|| format!("{}: dimensions {:?} are not plausible", self.name, self.dims))?;
+        if !self.cols().is_multiple_of(bs) {
+            bail!("{}: rows of {} values don't divide into blocks of {bs}", self.name, self.cols());
         }
-        Ok(n / bs * ts)
+        (n / bs).checked_mul(ts).with_context(|| format!("{}: dimensions {:?} are not plausible", self.name, self.dims))
     }
 
     pub fn rows(&self) -> u64 {
@@ -162,14 +174,64 @@ pub struct Header {
     pub version: u32,
     pub metadata: BTreeMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
-    /// Absolute file offset of the tensor data section.
-    pub data_offset: u64,
+    /// Absolute file offset of the tensor data section, for each part.
+    pub data_offsets: Vec<u64>,
 }
 
 impl Header {
+    /// Reads the header of a model: one file, or all parts of a split one.
     pub fn read_path(path: &Path) -> Result<Self> {
+        Ok(Self::read_parts(path)?.0)
+    }
+
+    fn read_one(path: &Path) -> Result<Self> {
         let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-        Self::read(&mut BufReader::with_capacity(1 << 20, f))
+        Self::read(&mut BufReader::with_capacity(1 << 20, f)).with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// The merged header and the path of every part.
+    fn read_parts(path: &Path) -> Result<(Self, Vec<PathBuf>)> {
+        let h = Self::read_one(path)?;
+        let count = h.get("split.count").and_then(Value::as_u64).unwrap_or(1);
+        if count <= 1 {
+            return Ok((h, vec![path.to_path_buf()]));
+        }
+        let paths = split_paths(path, count)?;
+        if let Some(p) = paths.iter().find(|p| !p.exists()) {
+            bail!("the model is split into {count} files and {} is missing", p.display());
+        }
+        let mut merged: Option<Self> = None;
+        for (i, p) in paths.iter().enumerate() {
+            let mut h = Self::read_one(p)?;
+            let (no, n) = (h.get("split.no").and_then(Value::as_u64), h.get("split.count").and_then(Value::as_u64));
+            if no != Some(i as u64) || n != Some(count) {
+                bail!("{} says it is part {:?} of {:?} (counted from 0), expected part {i} of {count}", p.display(), no, n);
+            }
+            h.tensors.iter_mut().for_each(|t| t.part = i);
+            match &mut merged {
+                None => merged = Some(h),
+                Some(m) => {
+                    m.tensors.append(&mut h.tensors);
+                    m.data_offsets.append(&mut h.data_offsets);
+                }
+            }
+        }
+        let m = merged.context("split model has no parts")?;
+        if let Some(want) = m.get("split.tensors.count").and_then(Value::as_u64) {
+            if want != m.tensors.len() as u64 {
+                bail!("the {count} parts hold {} tensors, but the first part says {want}. Are they from the same model?", m.tensors.len());
+            }
+        }
+        m.check_unique_names()?;
+        Ok((m, paths))
+    }
+
+    fn check_unique_names(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::with_capacity(self.tensors.len());
+        match self.tensors.iter().find(|t| !seen.insert(t.name.as_str())) {
+            Some(t) => bail!("tensor {} appears twice", t.name),
+            None => Ok(()),
+        }
     }
 
     pub fn read<R: Read>(r: &mut R) -> Result<Self> {
@@ -190,11 +252,11 @@ impl Header {
         for _ in 0..n_kv {
             let key = r.string()?;
             let ty = r.u32()?;
-            let value = r.value(ty).with_context(|| format!("metadata key {key}"))?;
+            let value = r.value(ty, 0).with_context(|| format!("metadata key {key}"))?;
             metadata.insert(key, value);
         }
 
-        let mut tensors = Vec::with_capacity(n_tensors as usize);
+        let mut tensors = Vec::with_capacity(n_tensors.min(1 << 16) as usize);
         for _ in 0..n_tensors {
             let name = r.string()?;
             let n_dims = r.u32()?;
@@ -204,12 +266,15 @@ impl Header {
             let dims = (0..n_dims).map(|_| r.u64()).collect::<Result<Vec<_>>>()?;
             let ty = GgmlType::from_u32(r.u32()?);
             let offset = r.u64()?;
-            tensors.push(TensorInfo { name, dims, ty, offset });
+            tensors.push(TensorInfo { name, dims, ty, offset, part: 0 });
         }
 
         let alignment = metadata.get("general.alignment").and_then(Value::as_u64).unwrap_or(DEFAULT_ALIGNMENT);
+        if !alignment.is_power_of_two() || alignment > 1 << 20 {
+            bail!("alignment {alignment} is not plausible");
+        }
         let data_offset = r.pos.div_ceil(alignment) * alignment;
-        Ok(Header { version, metadata, tensors, data_offset })
+        Ok(Header { version, metadata, tensors, data_offsets: vec![data_offset] })
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -220,67 +285,110 @@ impl Header {
         self.tensors.iter().find(|t| t.name == name)
     }
 
-    /// Size of the whole file implied by the tensor table.
-    pub fn expected_file_size(&self) -> Result<u64> {
-        let mut end = 0;
+    /// Size of each part implied by the tensor table.
+    pub fn expected_part_sizes(&self) -> Result<Vec<u64>> {
+        let mut ends = self.data_offsets.clone();
         for t in &self.tensors {
-            end = end.max(t.offset + t.size_bytes()?);
+            let start = self.data_offsets.get(t.part).with_context(|| format!("{} is in part {}, which doesn't exist", t.name, t.part))?;
+            let end = start.checked_add(t.offset).and_then(|v| v.checked_add(t.size_bytes().ok()?));
+            let end = match end {
+                Some(e) => e,
+                None => {
+                    t.size_bytes()?;
+                    bail!("{}: offset {} is not plausible", t.name, t.offset)
+                }
+            };
+            ends[t.part] = ends[t.part].max(end);
         }
-        Ok(self.data_offset + end)
+        Ok(ends)
+    }
+
+    /// Size of the whole model implied by the tensor table, all parts together.
+    pub fn expected_file_size(&self) -> Result<u64> {
+        Ok(self.expected_part_sizes()?.iter().sum())
     }
 }
 
-/// A fully mapped GGUF file.
+/// The paths of all `count` parts, from the path of any one of them.
+fn split_paths(path: &Path, count: u64) -> Result<Vec<PathBuf>> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let tail = format!("-of-{count:05}.gguf");
+    let stem = name.strip_suffix(&tail).and_then(|s| {
+        let (stem, no) = s.split_at_checked(s.len().checked_sub(6)?)?;
+        (no.starts_with('-') && no[1..].bytes().all(|b| b.is_ascii_digit())).then_some(stem)
+    });
+    let Some(stem) = stem else {
+        bail!("{} is one of {count} parts, so its name must end in -00001{tail} for the others to be found", path.display());
+    };
+    Ok((1..=count).map(|i| path.with_file_name(format!("{stem}-{i:05}{tail}"))).collect())
+}
+
+/// A fully mapped GGUF model (one mapping per part).
 pub struct GgufFile {
     pub header: Header,
-    mmap: Mmap,
+    parts: Vec<Mmap>,
+    /// Where each part starts when all parts are laid end to end.
+    bases: Vec<usize>,
 }
 
 impl GgufFile {
     pub fn open(path: &Path) -> Result<Self> {
-        let header = Header::read_path(path)?;
-        let file = File::open(path)?;
-        // SAFETY: the file is opened read-only; the engine never writes to the
-        // mapping. Modifying the file on disk while it is mapped is undefined, as
-        // for any mmap-based model loader.
-        let mmap = unsafe { Mmap::map(&file)? };
-        let need = header.expected_file_size()?;
-        if (mmap.len() as u64) < need {
-            bail!("{} is {} bytes but its tensor table needs {} (partial download?)", path.display(), mmap.len(), need);
+        let (header, paths) = Header::read_parts(path)?;
+        let need = header.expected_part_sizes()?;
+        let (mut parts, mut bases, mut base) = (Vec::new(), Vec::new(), 0usize);
+        for (p, need) in paths.iter().zip(need) {
+            let file = File::open(p).with_context(|| format!("open {}", p.display()))?;
+            // SAFETY: the file is opened read-only; the engine never writes to the
+            // mapping. Modifying the file on disk while it is mapped is undefined, as
+            // for any mmap-based model loader.
+            let mmap = unsafe { Mmap::map(&file)? };
+            // A part without tensors may end before the aligned data offset.
+            let empty = !header.tensors.iter().any(|t| t.part == parts.len());
+            if !empty && (mmap.len() as u64) < need {
+                bail!("{} is {} bytes but its tensor table needs {} (partial download?)", p.display(), mmap.len(), need);
+            }
+            bases.push(base);
+            base += mmap.len();
+            parts.push(mmap);
         }
-        Ok(Self { header, mmap })
+        Ok(Self { header, parts, bases })
     }
 
-    /// Absolute file offset of a tensor's data.
+    /// Offset of a tensor's data, counting all parts end to end (see `release`).
     pub fn tensor_offset(&self, name: &str) -> Result<usize> {
         let t = self.header.tensor(name).with_context(|| format!("tensor {name} not in file"))?;
-        Ok((self.header.data_offset + t.offset) as usize)
+        Ok(self.bases[t.part] + (self.header.data_offsets[t.part] + t.offset) as usize)
     }
 
-    /// Drops this process's pages for a byte range of the file (they are read
-    /// from disk again if touched later). Keeps RAM use down for weights that
-    /// were copied to the GPU.
+    /// Drops this process's pages for a byte range (they are read from disk
+    /// again if touched later). Keeps RAM use down for weights that were copied
+    /// to the GPU. The range must lie in one part, as every tensor does.
     pub fn release(&self, start: usize, len: usize) {
         const PAGE: usize = 4096;
+        let part = self.bases.partition_point(|&b| b <= start).saturating_sub(1);
+        let (Some(map), Some(base)) = (self.parts.get(part), self.bases.get(part)) else { return };
+        let start = start - base;
         let s = start.div_ceil(PAGE) * PAGE;
-        let e = ((start + len) / PAGE * PAGE).min(self.mmap.len());
+        let e = ((start + len) / PAGE * PAGE).min(map.len());
         if e > s {
             // SAFETY: the mapping is read-only and file-backed, so dropping pages
             // only means they are read from the file again on the next access.
-            let _ = unsafe { self.mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, s, e - s) };
+            let _ = unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, s, e - s) };
         }
     }
 
-    /// Drops this process's pages for the whole file (see `release`).
+    /// Drops this process's pages for the whole model (see `release`).
     pub fn release_all(&self) {
-        self.release(0, self.mmap.len());
+        for (map, &base) in self.parts.iter().zip(&self.bases) {
+            self.release(base, map.len());
+        }
     }
 
     pub fn tensor_data(&self, name: &str) -> Result<(&TensorInfo, &[u8])> {
         let t = self.header.tensor(name).with_context(|| format!("tensor {name} not in file"))?;
-        let start = (self.header.data_offset + t.offset) as usize;
+        let start = (self.header.data_offsets[t.part] + t.offset) as usize;
         let len = t.size_bytes()? as usize;
-        Ok((t, &self.mmap[start..start + len]))
+        Ok((t, &self.parts[t.part][start..start + len]))
     }
 }
 
@@ -320,7 +428,7 @@ impl<R: Read> Counting<'_, R> {
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
 
-    fn value(&mut self, ty: u32) -> Result<Value> {
+    fn value(&mut self, ty: u32, depth: u32) -> Result<Value> {
         Ok(match ty {
             0 => Value::U8(self.bytes::<1>()?[0]),
             1 => Value::I8(self.bytes::<1>()?[0] as i8),
@@ -334,12 +442,15 @@ impl<R: Read> Counting<'_, R> {
             9 => {
                 let et = self.u32()?;
                 let n = self.u64()?;
+                if depth >= MAX_ARRAY_DEPTH {
+                    bail!("arrays nested more than {MAX_ARRAY_DEPTH} deep");
+                }
                 if n > 1 << 24 {
                     bail!("array length {n} is not plausible");
                 }
-                let mut items = Vec::with_capacity(n as usize);
+                let mut items = Vec::with_capacity(n.min(1 << 16) as usize);
                 for _ in 0..n {
-                    items.push(self.value(et)?);
+                    items.push(self.value(et, depth + 1)?);
                 }
                 Value::Array(items)
             }
@@ -396,8 +507,101 @@ mod tests {
         assert_eq!(h.get("qwen35.block_count").unwrap().as_u64(), Some(33));
         let t = h.tensor("w").unwrap();
         assert_eq!((t.cols(), t.rows()), (4, 2));
-        assert_eq!(h.data_offset % 32, 0);
+        assert_eq!(h.data_offsets[0] % 32, 0);
         assert_eq!(h.expected_file_size().unwrap(), bytes.len() as u64);
+    }
+
+    /// One part of a split model, holding one 4x2 F32 tensor filled with `v`.
+    fn part(no: u32, count: u32, total: u32, name: &str, v: f32) -> Vec<u8> {
+        let s = |out: &mut Vec<u8>, v: &str| {
+            out.extend((v.len() as u64).to_le_bytes());
+            out.extend(v.as_bytes());
+        };
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        for (k, v) in [("split.no", no), ("split.count", count), ("split.tensors.count", total)] {
+            s(&mut b, k);
+            b.extend(4u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        }
+        s(&mut b, name);
+        b.extend(2u32.to_le_bytes());
+        b.extend(4u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().div_ceil(32) * 32, 0);
+        (0..8).for_each(|_| b.extend(v.to_le_bytes()));
+        b
+    }
+
+    /// A fresh folder holding the given files.
+    fn folder(tag: &str, files: &[(&str, Vec<u8>)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("omni-gguf-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, b) in files {
+            std::fs::write(dir.join(n), b).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn split_model_opens_from_any_part() {
+        let d = folder("ok", &[("m-00001-of-00002.gguf", part(0, 2, 2, "a", 1.5)), ("m-00002-of-00002.gguf", part(1, 2, 2, "b", 2.5))]);
+        for first in ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"] {
+            let f = GgufFile::open(&d.join(first)).unwrap();
+            for (name, want) in [("a", 1.5f32), ("b", 2.5)] {
+                let (_, bytes) = f.tensor_data(name).unwrap();
+                assert!(bytes.chunks_exact(4).all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) == want), "{name}");
+            }
+            assert!(f.tensor_offset("b").unwrap() > f.tensor_offset("a").unwrap());
+            f.release_all();
+            assert_eq!(f.tensor_data("b").unwrap().1.len(), 32);
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn split_model_problems_are_clear_errors() {
+        let (a, b) = ("m-00001-of-00002.gguf", "m-00002-of-00002.gguf");
+        let good = || part(1, 2, 2, "b", 2.5);
+        let truncated = good()[..good().len() - 4].to_vec();
+        for (tag, files, want) in [
+            ("missing", vec![(a, part(0, 2, 2, "a", 1.0))], "is missing"),
+            ("swapped", vec![(a, part(0, 2, 2, "a", 1.0)), (b, part(0, 2, 2, "b", 1.0))], "expected part 1"),
+            ("count", vec![(a, part(0, 2, 5, "a", 1.0)), (b, good())], "same model"),
+            ("twice", vec![(a, part(0, 2, 2, "b", 1.0)), (b, good())], "appears twice"),
+            ("short", vec![(a, part(0, 2, 2, "a", 1.0)), (b, truncated)], "partial download"),
+            ("name", vec![("model.gguf", part(0, 2, 2, "a", 1.0))], "its name must end in"),
+        ] {
+            let d = folder(tag, &files);
+            let e = format!("{:#}", GgufFile::open(&d.join(files[0].0)).err().unwrap());
+            assert!(e.contains(want), "{tag}: {e}");
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn damaged_headers_never_panic() {
+        let good = tiny_gguf();
+        let check = |b: &[u8]| {
+            if let Ok(h) = Header::read(&mut &b[..]) {
+                let _ = h.expected_file_size();
+            }
+        };
+        for cut in 0..good.len() {
+            check(&good[..cut]);
+        }
+        for i in 0..good.len() {
+            for v in [0x00, 0x7f, 0x80, 0xff] {
+                let mut b = good.clone();
+                b[i] = v;
+                check(&b);
+            }
+        }
     }
 
     #[test]

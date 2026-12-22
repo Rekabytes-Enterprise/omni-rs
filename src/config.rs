@@ -1,4 +1,5 @@
-//! Model hyperparameters, read from GGUF metadata (`qwen35.*` keys).
+//! Model hyperparameters, read from GGUF metadata (`qwen35.*`, `qwen35moe.*` and
+//! `qwen4exp.*` keys).
 //!
 //! Values for Older-9B, read from its Q8_0 file header:
 //! 33 blocks (32 layers + 1 MTP/nextn block), hidden 4096, FFN 12288,
@@ -7,7 +8,8 @@
 //! 32 value heads of size 128, conv kernel 4, vocabulary 248,320.
 
 use crate::gguf::{Header, Value};
-use anyhow::{bail, Context, Result};
+use crate::qwen4::Qwen4Config;
+use anyhow::{bail, ensure, Context, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerKind {
@@ -56,13 +58,15 @@ pub struct ModelConfig {
     pub context_length: usize,
     pub vocab: usize,
     pub eos_token: Option<u32>,
+    /// Set for Qwen4 only.
+    pub qwen4: Option<Qwen4Config>,
 }
 
 impl ModelConfig {
     pub fn from_header(h: &Header) -> Result<Self> {
         let arch = h.get("general.architecture").and_then(Value::as_str).context("general.architecture missing")?.to_string();
-        if arch != "qwen35" && arch != "qwen35moe" {
-            bail!("architecture {arch:?} is not supported (expected qwen35 or qwen35moe)");
+        if !matches!(arch.as_str(), "qwen35" | "qwen35moe" | "qwen4exp") {
+            bail!("architecture {arch:?} is not supported (expected qwen35, qwen35moe or qwen4exp)");
         }
         let u = |k: &str| -> Result<usize> {
             h.get(&format!("{arch}.{k}")).and_then(Value::as_u64).map(|v| v as usize).with_context(|| format!("{arch}.{k} missing"))
@@ -72,11 +76,14 @@ impl ModelConfig {
         };
         let blocks = u("block_count")?;
         let n_nextn = u("nextn_predict_layers").unwrap_or(0);
+        ensure!(blocks > n_nextn && blocks <= 1 << 16, "{arch}.block_count {blocks} with {n_nextn} nextn_predict_layers is not plausible");
+        let full_attn_interval = u("full_attention_interval")?;
+        ensure!(full_attn_interval >= 1, "{arch}.full_attention_interval is 0");
         let vocab = match h.get("tokenizer.ggml.tokens").and_then(Value::as_array) {
             Some(t) => t.len(),
             None => h.tensor("token_embd.weight").map(|t| t.rows() as usize).context("vocabulary size unknown")?,
         };
-        Ok(Self {
+        let mut cfg = Self {
             name: h.get("general.name").and_then(Value::as_str).unwrap_or("?").to_string(),
             n_layers: blocks - n_nextn,
             n_nextn,
@@ -93,7 +100,7 @@ impl ModelConfig {
             rope_base: f("rope.freq_base")?,
             rope_dims: u("rope.dimension_count")?,
             rms_eps: f("attention.layer_norm_rms_epsilon")?,
-            full_attn_interval: u("full_attention_interval")?,
+            full_attn_interval,
             ssm_conv_kernel: u("ssm.conv_kernel")?,
             ssm_state: u("ssm.state_size")?,
             ssm_groups: u("ssm.group_count")?,
@@ -103,7 +110,18 @@ impl ModelConfig {
             vocab,
             eos_token: h.get("tokenizer.ggml.eos_token_id").and_then(Value::as_u64).map(|v| v as u32),
             arch,
-        })
+            qwen4: None,
+        };
+        if cfg.arch == "qwen4exp" {
+            cfg.qwen4 = Some(Qwen4Config::from_header(h, &cfg)?);
+        }
+        Ok(cfg)
+    }
+
+    /// An error for models that can be inspected and planned but not run yet.
+    pub fn ensure_runnable(&self) -> Result<()> {
+        ensure!(self.qwen4.is_none(), "Omni can read {:?} models but not run them yet (see docs/qwen4-plan.md). `inspect` and `plan` work", self.arch);
+        Ok(())
     }
 
     pub fn is_moe(&self) -> bool {
@@ -166,6 +184,7 @@ mod tests {
             context_length: 262144,
             vocab: 248320,
             eos_token: Some(248046),
+            qwen4: None,
         }
     }
 

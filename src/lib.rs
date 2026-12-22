@@ -11,6 +11,7 @@ pub mod ops;
 pub mod persist;
 pub mod plan;
 pub mod q8;
+pub mod qwen4;
 pub mod session;
 pub mod tokenizer;
 

@@ -416,6 +416,7 @@ impl State {
 impl<'a> Model<'a> {
     pub fn new(file: &'a GgufFile, opt: Options) -> Result<Self> {
         let cfg = ModelConfig::from_header(&file.header)?;
+        cfg.ensure_runnable()?;
         ensure!(cfg.ssm_inner % cfg.ssm_dt_rank == 0, "ssm.inner_size {} is not divisible by {} value heads", cfg.ssm_inner, cfg.ssm_dt_rank);
         ensure!(cfg.ssm_dt_rank % cfg.ssm_groups == 0, "{} value heads cannot share {} key heads evenly", cfg.ssm_dt_rank, cfg.ssm_groups);
         ensure!(cfg.n_head % cfg.n_head_kv == 0, "{} query heads cannot share {} KV heads evenly", cfg.n_head, cfg.n_head_kv);
