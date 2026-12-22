@@ -4,7 +4,9 @@ Written 2026-12-23. Sources: the Hugging Face config of `Qwen/Qwen4-35B-A3B`, th
 `ggml-org/Qwen4-35B-A3B-GGUF` (Q4_K_M), and llama.cpp commit `e251ff1`, file `src/models/qwen4exp.cpp`.
 Where this plan and that file disagree, the file is right.
 
-Target machine: RTX 3060 Ti (8 GB), i7-11700, 32 GB RAM, NVMe disk.
+Target machine: RTX 3060 Ti (8 GB), i7-11700, 32 GB RAM, NVMe disk. Omni may use 8.2 GB of VRAM and 18 GB of RAM.
+
+Target context: 128K tokens (131,072). See "Design for 128K context".
 
 ## Model file
 
@@ -73,14 +75,65 @@ Each phase ends with a check against llama.cpp on the same file, then a stop.
 
 1. **Loader and config. Done 2026-12-23.** `omni inspect` and `omni plan` accept the Qwen4 file. Results below.
 2. **CPU reference.** A slow, correct forward pass. Check: logits match llama.cpp on a few short prompts.
-3. **GPU kernels, dense attention.** Hyper-connections, DeltaNet gate, n-gram layer. Check: each kernel
-   against the CPU reference, then the full pass, with contexts up to 2,048 tokens.
-4. **Sparse attention.** Check: picked blocks equal the CPU reference, then a long prompt with planted facts.
-5. **Speed.** Expert cache on Qwen4, kernel profiling, then MTP.
+3. **GPU kernels, dense attention.** Hyper-connections, DeltaNet gate, n-gram layer, 8-bit KV cache in pages.
+   Check: each kernel against the CPU reference, then the full pass, with contexts up to 2,048 tokens.
+4. **Sparse attention and long prompts.** Block selection, then reading prompts layer by layer. Check: picked
+   blocks equal the CPU reference, layer-by-layer reading gives the same logits as small batches, then planted
+   facts are found in prompts of 32K and 128K tokens.
+5. **Speed.** Expert cache on Qwen4, KV pages and experts sharing VRAM, checkpoints inside long prompts, kernel
+   profiling, then MTP.
 6. **Server.** The Qwen4 chat template and tool-call format, then the systemd service.
 
 Speed is not known yet. The earlier 35B ran at 34 to 41 tokens/s here. Qwen4 has the same expert load plus
 hyper-connections, which also take VRAM from the expert cache (about 5 to 7 fewer experts per layer).
+
+## Design for 128K context
+
+Based on Magnitude (github.com/magnitudedev/magnitude, commit `01ed5c0`), a Rust engine that has a `qwen4exp`
+family and streams experts. Its source was read, not run. It is Apache 2.0: code copied from it must keep its
+license notices.
+
+**What makes 128K hard**
+
+- *Reading the prompt.* The old engine read a 13,301-token prompt at 51 tokens/s. At that speed 128K tokens take
+  43 minutes. At 300 tokens/s they take 7.
+- *VRAM.* The KV cache takes space from cached experts. Attention itself is not the problem: each layer reads
+  about 2,048 selected tokens whatever the context length.
+
+**Decisions**
+
+1. **8-bit KV cache by default.** At 128K it takes 1.5 GB with the block index, against 2.8 GB in 16 bits.
+2. **KV memory in pages.** The cache takes a page of VRAM when it needs one, not all of 128K at the start.
+   Attention kernels must therefore accept a list of pages, not one continuous range. Cached experts give up
+   VRAM as the chat grows and get it back when the chat ends.
+3. **Prompts are read layer by layer.** A group of thousands of tokens passes through one layer before the next.
+   Each expert the group needs is then loaded once per group. Two consequences for the kernels:
+   - Hidden states of the whole group stay in memory between layers: 4 streams x 2,048 values x 4 bytes = 32 KB
+     per token, so 134 MB for 4,096 tokens.
+   - DeltaNet state and the n-gram convolution carry over from one part of the group to the next.
+4. **Checkpoints inside long prompts.** 30 of 40 layers keep a running state that can't be rewound, so a prompt
+   can only be resumed where that state was saved. One checkpoint is about 66 MB of running state, so they go in
+   RAM, spaced at least 2,048 tokens apart, with a limit on their number.
+
+**Expected memory** (8.2 GB of VRAM; experts per layer in VRAM, out of 256)
+
+| Context in use | 16-bit KV | 8-bit KV | 8-bit keys, 4-bit values |
+|---|---|---|---|
+| 8,192 | 69 | 70 | 70 |
+| 32,768 | 62 | 66 | 67 |
+| 65,536 | 52 | 61 | 63 |
+| 131,072 | 33 | 50 | 54 |
+
+With decision 2 these depend on the context in use, not on the limit. The first two columns come from `omni plan`,
+the last is estimated from Magnitude's format (32-value groups, each with a 16-bit scale and offset).
+
+**To test later, not decided**
+
+- *4-bit values.* About 4 more experts per layer at 128K. No published quality results were found in Magnitude's
+  repository, so compare answers on long prompts first.
+- *KV cache in RAM.* Keep only the block index in VRAM (84 MB at 128K) and copy the selected tokens over PCIe:
+  about 22 MB per token in 8 bits, or 0.9 ms at 25 GB/s. That would leave about 70 experts in VRAM at any length.
+  Reading prompts this way may be slow, because every prompt token selects its own blocks.
 
 ## Phase 1 results
 
