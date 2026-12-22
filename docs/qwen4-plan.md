@@ -58,14 +58,17 @@ format, Q4_K. The unsloth UD-Q4_K_M file also needs IQ4_XS and Q5_K kernels, so 
 | Kernel | Status |
 |---|---|
 | `matmul_q4k`, `matmul_q8_0`, `matmul_f32`, `moe_gate_up`, `moe_down`, `dn_conv` | exist, reuse |
-| `dn_step` with a sigmoid output gate | small change |
-| `hc_mix`: gate and mean over 4 streams | new |
-| `hc_combine`: weighted add into 4 streams | new |
-| `rmsnorm_rows` per stream | exists, call with 4 rows per token |
+| `dn_step` with a sigmoid output gate | done |
+| `hc_split`, `hc_mix`: gate and mean over 4 streams | done |
+| `hc_combine`: weighted add into 4 streams | done |
+| `rmsnorm_rows` per stream | done |
+| `head_norm_rope`, `attn_gate`: norm, rotation and output gate of attention heads | done |
+| `kv_store`, `attn_gqa_paged`: 8-bit KV cache in pages | done |
+| `moe_gate_up`, `moe_down` with Q8_0 shared experts, `moe_sum` | done |
 | `qsa_pool`: average, norm and rotate finished blocks | new |
 | `qsa_score` and `qsa_topk`: score blocks, keep 512 | new |
 | `attn_gqa_*` reading a list of cells, not a range | new variant |
-| `ple_gate_conv`: n-gram gate and dilated convolution | new |
+| `ple_gate`, `ple_conv`: n-gram gate and dilated convolution | done |
 
 BF16 matrices are converted to Q8_0 when loading, to reuse `matmul_q8_0`. This changes the numbers slightly,
 so phase 2 measured the error first (see its results).
@@ -77,9 +80,8 @@ Each phase ends with a check, then a stop. The CPU reference from phase 2 is wha
 1. **Loader and config. Done 2026-12-23.** `omni inspect` and `omni plan` accept the Qwen4 file. Results below.
 2. **CPU reference. Done 2026-12-23.** A slow, correct forward pass in `src/reference.rs`, with the n-gram table
    read from the SSD. It matches Qwen's code on a small random model. Results below.
-3. **GPU kernels, dense attention.** Hyper-connections, DeltaNet gate, n-gram layer with its row cache, 8-bit KV
-   cache in pages.
-   Check: each kernel against the CPU reference, then the full pass, with contexts up to 2,048 tokens.
+3. **GPU kernels, dense attention. Done 2026-12-23.** `omni generate --gpu` runs the whole model, for texts of up to
+   2,048 tokens. The code is in `src/cuda/qwen4.rs`. Results below.
 4. **Sparse attention and long prompts.** Block selection, then reading prompts layer by layer. Check: picked
    blocks equal the CPU reference, layer-by-layer reading gives the same logits as small batches, then planted
    facts are found in prompts of 32K and 128K tokens.
@@ -87,8 +89,8 @@ Each phase ends with a check, then a stop. The CPU reference from phase 2 is wha
    profiling, measured CPU/GPU split, MTP with cheaper drafting, then expert prediction.
 6. **Server.** The Qwen4 chat template and tool-call format, then the systemd service.
 
-Speed is not known yet. The earlier 35B ran at 34 to 41 tokens/s here. Qwen4 has the same expert load plus
-hyper-connections, which also take VRAM from the expert cache (about 5 to 7 fewer experts per layer).
+The earlier 35B ran at 34 to 41 tokens/s here. Qwen4 has the same expert load plus hyper-connections. Phase 3 measured
+35 to 42 tokens/s.
 
 ## Design for 128K context
 
@@ -122,10 +124,10 @@ license notices.
 
 | Context in use | 16-bit KV | 8-bit KV | 8-bit keys, 4-bit values |
 |---|---|---|---|
-| 8,192 | 69 | 70 | 70 |
-| 32,768 | 62 | 66 | 67 |
-| 65,536 | 52 | 61 | 63 |
-| 131,072 | 33 | 50 | 54 |
+| 8,192 | 72 | 73 | 73 |
+| 32,768 | 65 | 69 | 70 |
+| 65,536 | 55 | 64 | 66 |
+| 131,072 | 35 | 53 | 57 |
 
 With decision 2 these depend on the context in use, not on the limit. The first two columns come from `omni plan`,
 the last is estimated from Magnitude's format (32-value groups, each with a 16-bit scale and offset).
@@ -171,20 +173,20 @@ Checked on the real headers of the ggml-org Q4_K_M file, without downloading the
 
 - 25 settings match Qwen's official config, and all 882 tensors have the expected shapes.
 - The three parts open as one model. A missing, truncated, renamed or mismatched part gives an error.
-- Only `omni reference` runs the model; the other commands refuse it until phase 3 (`ModelConfig::ensure_runnable`).
+- Commands that can't run the model yet refuse it (`ModelConfig::ensure_runnable`).
 
 `omni plan` with 8.2 GB of VRAM gives this many experts per layer in VRAM, out of 256:
 
 | Context | 16-bit KV | 8-bit KV |
 |---|---|---|
-| 8,192 | 69 | 70 |
-| 32,768 | 62 | 66 |
-| 65,536 | 52 | 61 |
-| 131,072 | 33 | 50 |
-| 262,144 | doesn't fit | 29 |
+| 8,192 | 72 | 73 |
+| 32,768 | 65 | 69 |
+| 65,536 | 55 | 64 |
+| 131,072 | 35 | 53 |
+| 262,144 | doesn't fit | 32 |
 
-At 32K with 16-bit KV, RAM use is planned at 15.3 GB. Two numbers in the plan are guesses: 0.5 GB of VRAM for
-scratch buffers and 1 GB of RAM for the program. Phase 3 replaces them with measurements.
+At 32K with 8-bit KV, RAM use is planned at 14.1 GB. The plan sets aside 0.3 GB of VRAM for scratch buffers and CUDA,
+and 0.3 GB of RAM for the program. Phase 3 measured 0.25 GB and 0.24 GB.
 
 Found on the way:
 
@@ -226,3 +228,47 @@ should compare its kernels with a reference that rounds the same way.
 
 Not covered: images, the MTP block, and contexts over 3,060 tokens. Qwen's code leaves ties between block scores open;
 Omni takes the earlier block.
+
+## Phase 3 results
+
+**The kernels are right.** `src/cuda/qwen4_tests.rs` compares every part with the CPU reference on a random model with
+GPU-sized heads, in uneven chunks and across a KV page boundary. The differences are about 1e-6. The reference rounds
+BF16 matrices and cached values as the GPU does. `omni reference MODEL --file TEXT --compare-gpu` does the same on the
+real weights, running each layer from the reference's own input:
+
+| Real weights | Error of one layer, relative to what it adds |
+|---|---|
+| 9 tokens, all their experts in VRAM | 0.0001% in most layers, 0.004% at worst |
+| 1,989 tokens, about half of the expert lookups on the CPU | 0.02 to 0.6% |
+
+The second row is the CPU's expert kernel, which rounds its inputs to 8 bits. It was like that before Qwen4.
+
+As a whole, over those 1,989 tokens the GPU and the reference have the same first choice for 1,873 tokens (94%), with a
+mean KL divergence of 0.017. Perplexity is 6.175 against 6.167, so predictions are as good.
+
+**Speed** (8.2 GB of VRAM, 74 of 256 experts per layer, 5 threads, no list of hot experts loaded at start):
+
+| Test | Tokens/s |
+|---|---|
+| Writing a 300-token answer | 35 and 37 (two runs) |
+| Writing 40 tokens after a 1,989-token prompt | 42 |
+| Reading that prompt, 32 tokens at once | 89 |
+| Reading it 128 at once, with 69 experts per layer | 63 |
+| Reading it 512 at once, with 69 experts per layer | 44 |
+
+- Larger batches read slower because the expert cache takes in only 4 experts per pass, so fewer passes leave more work
+  to the CPU. Phase 4 loads each expert a group needs once per group instead.
+- Experts take over half of the time in both cases. Hyper-connections and DeltaNet come next, about 5 ms per
+  token each when writing. Those times are too high in absolute terms, because measuring waits for the GPU after each part.
+- Starting takes 1.4 s.
+
+**Memory.** At most 8.10 of 8.22 GB of VRAM and 14.8 GB of RAM were in use, both with 512 tokens at once. Scoring
+every token in the comparison took 8.17 GB, which is close to the limit.
+
+**N-gram table.** A 1,989-token prompt used 32,000 rows, and 25,000 of them came from the disk. The model waited 0.06 s
+for them in total, because reading starts before layer 0 runs. Part of the table may already have been in the system's
+file cache, so a cold start can be slower.
+
+Not covered yet: chat and the server (they need to save and restore Qwen4's state), drafting, and the hot-expert list.
+The older models share changed kernels (`dn_conv`, `dn_step`, `rmsnorm_rows`, the attention body and the expert kernels).
+Their variant of `dn_step` has its own test, but no older model is left on this machine for a full run.

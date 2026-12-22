@@ -186,7 +186,7 @@ pub fn argmax(x: &[f32]) -> usize {
     x.iter().enumerate().fold((0, f32::NEG_INFINITY), |m, (i, &v)| if v > m.1 { (i, v) } else { m }).0
 }
 
-#[cfg(test)]
+/// Q8_0 blocks: each 32 values share an f16 scale.
 pub(crate) fn quantize_q8_0(x: &[f32]) -> Vec<u8> {
     let mut out = Vec::new();
     for blk in x.chunks_exact(Q8_0_BLOCK) {

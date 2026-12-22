@@ -7,9 +7,11 @@
 use std::collections::HashSet;
 
 use anyhow::{bail, ensure, Context, Result};
+use rayon::prelude::*;
 
 use crate::config::{LayerKind, ModelConfig};
-use crate::gguf::{GgmlType, Header, TensorInfo, Value};
+use crate::gguf::{GgmlType, GgufFile, Header, TensorInfo, Value};
+use crate::ops::{quantize_q8_0, row_to_f32};
 
 const ARCH: &str = "qwen4exp";
 
@@ -172,14 +174,14 @@ pub enum Place {
 }
 
 /// A tensor the model needs, with its dims in ggml order.
-struct Need {
-    names: Vec<String>,
+pub(crate) struct Need {
+    pub(crate) names: Vec<String>,
     /// One shape per name. Several names mean "the first alone, or all others".
-    dims: Vec<Vec<u64>>,
-    place: Place,
+    pub(crate) dims: Vec<Vec<u64>>,
+    pub(crate) place: Place,
 }
 
-fn needs(cfg: &ModelConfig, q: &Qwen4Config) -> Vec<Need> {
+pub(crate) fn needs(cfg: &ModelConfig, q: &Qwen4Config) -> Vec<Need> {
     let u = |v: usize| v as u64;
     let (hidden, vocab, hc, low) = (u(cfg.hidden), u(cfg.vocab), u(q.hc_count), u(q.hc_low_rank));
     let wide = hidden * hc;
@@ -330,12 +332,12 @@ pub struct MemoryOptions {
     pub kv8: bool,
 }
 
-/// VRAM kept free for scratch buffers and CUDA's own use. older's 35B needed
-/// 0.3 GB; Qwen4's four residual streams need more. Phase 3 replaces this guess
-/// with a measurement.
-pub const VRAM_RESERVE: u64 = 500_000_000;
+/// VRAM for scratch buffers and CUDA's own use. Measured: 0.25 GB with 512
+/// tokens at once, 0.15 GB with 32.
+pub const VRAM_RESERVE: u64 = 300_000_000;
 /// RAM for the program itself: tokenizer, pinned buffers, thread stacks.
-pub const RAM_RESERVE: u64 = 1_000_000_000;
+/// Measured: 0.24 GB.
+pub const RAM_RESERVE: u64 = 300_000_000;
 
 #[derive(Debug, Clone)]
 pub struct MemoryPlan {
@@ -361,13 +363,51 @@ pub struct MemoryPlan {
     pub fits_ram: bool,
 }
 
-/// Bytes a tensor takes in VRAM. BF16 matrices are stored as Q8_0 there, which
-/// reuses the Q8_0 kernel; other formats are kept.
+/// BF16 matrices are stored as Q8_0 in VRAM, which reuses the Q8_0 kernels.
+/// Other formats are kept.
+fn becomes_q8_0(t: &TensorInfo) -> bool {
+    t.ty == GgmlType::BF16 && t.dims.len() == 2 && t.cols().is_multiple_of(32)
+}
+
+/// Bytes a tensor takes in VRAM.
 fn vram_bytes(t: &TensorInfo) -> Result<u64> {
-    if t.ty == GgmlType::BF16 && t.dims.len() == 2 && t.cols().is_multiple_of(32) {
+    if becomes_q8_0(t) {
         return Ok(t.n_elements() / 32 * 34);
     }
     t.size_bytes()
+}
+
+/// The matrix rounded to Q8_0, if it is one of those stored that way.
+pub(crate) fn bf16_to_q8_0(file: &GgufFile, name: &str) -> Result<Option<Vec<u8>>> {
+    let (t, d) = file.tensor_data(name)?;
+    if !becomes_q8_0(t) {
+        return Ok(None);
+    }
+    let cols = t.cols() as usize;
+    let mut out = vec![0; vram_bytes(t)? as usize];
+    out.par_chunks_mut(cols / 32 * 34).enumerate().try_for_each(|(r, o)| {
+        let mut row = vec![0.0; cols];
+        row_to_f32(t.ty, d, cols, r, &mut row)?;
+        o.copy_from_slice(&quantize_q8_0(&row));
+        Ok::<_, anyhow::Error>(())
+    })?;
+    Ok(Some(out))
+}
+
+/// The n-gram table rows of each token.
+pub(crate) fn ngram_rows(g: &NgramConfig, recent: &[u32], tokens: &[u32]) -> Vec<u64> {
+    let all: Vec<u32> = recent.iter().chain(tokens).copied().collect();
+    let mut rows = Vec::with_capacity(tokens.len() * g.heads());
+    for i in recent.len()..all.len() {
+        // A token before the last end-of-text token counts as end-of-text.
+        let back = |n: usize| if all[i - n..i].contains(&g.eos_token) { g.eos_token } else { all[i - n] };
+        for size in 2..=g.size {
+            let hash = (0..size).fold(0u64, |h, n| h ^ (back(n) as u64).wrapping_mul(g.multipliers[n]));
+            let first = (size - 2) * g.heads_per_ngram;
+            rows.extend((first..first + g.heads_per_ngram).map(|h| hash % g.head_sizes[h] + g.head_offsets[h]));
+        }
+    }
+    rows
 }
 
 pub fn plan_memory(h: &Header, cfg: &ModelConfig, q: &Qwen4Config, o: &MemoryOptions) -> Result<MemoryPlan> {

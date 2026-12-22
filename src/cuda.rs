@@ -18,11 +18,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, DevicePtr, LaunchConfig, PinnedHostSlice, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, LaunchConfig, PinnedHostSlice, PushKernelArg};
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::Accel;
+
+pub mod qwen4;
 
 /// One warp per output row. Lane i reads value i of each 32-value Q8_0 block,
 /// so a warp reads 32 consecutive bytes per block; the warp then sums with shuffles.
@@ -259,6 +261,9 @@ extern "C" __global__ void attn_q8(const float* __restrict__ q, const signed cha
 // in flight, so the GPU has enough blocks); each writes its unnormalized
 // output and (m, l) to part buffers, and attn_merge combines them.
 #define AT_TILE 32
+// A page holds one layer's keys and values for KV_PAGE positions:
+// int8 K [pos][nkv][256], int8 V, then f16 K scales [pos][nkv][8] and V scales.
+#define KV_PAGE 1536
 __device__ __forceinline__ float warp_max(float v) {
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
@@ -267,7 +272,8 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
-template <bool Q8>
+// PAGED: kc is a table of page addresses instead (see KV_PAGE), always Q8.
+template <bool Q8, bool PAGED>
 __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const void* __restrict__ kc,
                                               const void* __restrict__ vc, const unsigned short* __restrict__ ks,
                                               const unsigned short* __restrict__ vs, float* __restrict__ part_o,
@@ -306,9 +312,17 @@ __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const
             unsigned int* dv = (unsigned int*)(sv + r * RB + c * (Q8 ? 32 : 64));
             const int words = Q8 ? 8 : 16;
             if (j < end) {
-                const size_t row = (size_t)j * nkv + kvh;
-                const unsigned int* gk = (const unsigned int*)((const unsigned char*)kc + (row * HD + c * 32) * (Q8 ? 1 : 2));
-                const unsigned int* gv = (const unsigned int*)((const unsigned char*)vc + (row * HD + c * 32) * (Q8 ? 1 : 2));
+                const unsigned char *kb = (const unsigned char*)kc, *vb = (const unsigned char*)vc;
+                size_t row = (size_t)j * nkv + kvh;
+                if (PAGED) {
+                    kb = ((const unsigned char* const*)kc)[j / KV_PAGE];
+                    row = (size_t)(j % KV_PAGE) * nkv + kvh;
+                    vb = kb + KV_PAGE * nkv * HD;
+                    ks = (const unsigned short*)(vb + KV_PAGE * nkv * HD);
+                    vs = ks + KV_PAGE * nkv * 8;
+                }
+                const unsigned int* gk = (const unsigned int*)(kb + (row * HD + c * 32) * (Q8 ? 1 : 2));
+                const unsigned int* gv = (const unsigned int*)(vb + (row * HD + c * 32) * (Q8 ? 1 : 2));
                 #pragma unroll
                 for (int w = 0; w < words; ++w) { dk[w] = gk[w]; dv[w] = gv[w]; }
                 if (Q8) { sks[r * 8 + c] = half_to_float(ks[row * 8 + c]); svs[r * 8 + c] = half_to_float(vs[row * 8 + c]); }
@@ -390,13 +404,13 @@ __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const
 extern "C" __global__ void attn_gqa_f16(const float* __restrict__ q, const unsigned short* __restrict__ kc,
                                         const unsigned short* __restrict__ vc, float* __restrict__ part_o,
                                         float* __restrict__ part_ml, int pos0, int nh, int nkv, float scale, int per_split) {
-    attn_gqa_body<false>(q, kc, vc, nullptr, nullptr, part_o, part_ml, pos0, nh, nkv, scale, per_split);
+    attn_gqa_body<false, false>(q, kc, vc, nullptr, nullptr, part_o, part_ml, pos0, nh, nkv, scale, per_split);
 }
 extern "C" __global__ void attn_gqa_q8(const float* __restrict__ q, const signed char* __restrict__ kc,
                                        const signed char* __restrict__ vc, const unsigned short* __restrict__ ks,
                                        const unsigned short* __restrict__ vs, float* __restrict__ part_o,
                                        float* __restrict__ part_ml, int pos0, int nh, int nkv, float scale, int per_split) {
-    attn_gqa_body<true>(q, kc, vc, ks, vs, part_o, part_ml, pos0, nh, nkv, scale, per_split);
+    attn_gqa_body<true, false>(q, kc, vc, ks, vs, part_o, part_ml, pos0, nh, nkv, scale, per_split);
 }
 // Combines the splits of attn_gqa: one block per (head, token), thread d
 // for output value d.
@@ -522,20 +536,29 @@ extern "C" __global__ void swiglu_f32(float* __restrict__ g, const float* __rest
 // ---- Fused MoE: one job = (token, one expert or the shared expert, weight).
 // moe_gate_up: h[j][r] = silu(gate_r . x_t) * (up_r . x_t) for every job j.
 // moe_down:    ys[j][r] = w_j * (down_r . h[j]).
-// Weight types per job: 1 = Q4_K, 2 = Q6_K.
+// Weight types per job: 1 = Q4_K, 2 = Q6_K, 3 = Q8_0 (8 blocks per 256 values).
 struct MoeJob {
     unsigned long long gate, up, down;
     int t;
     float w;
     int gty, uty, dty, pad;
 };
+__device__ __forceinline__ void q8_lane(const unsigned char* blk, int lane, float* w) {
+    const unsigned char* b = blk + (lane >> 2) * 34;
+    float d = half_to_float((unsigned short)(b[0] | (b[1] << 8)));
+    const unsigned char* q = b + 2 + (lane & 3) * 8;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = d * (float)(signed char)q[i];
+}
+__device__ __forceinline__ int bytes256(int ty) { return ty == 1 ? 144 : ty == 2 ? 210 : 272; }
 __device__ __forceinline__ float kq_row_partial(const unsigned char* row, int ty, const float* x, int cols, int lane) {
     int nb = cols >> 8;
-    int bb = ty == 1 ? 144 : 210;
+    int bb = bytes256(ty);
     float s = 0.0f;
     for (int b = 0; b < nb; ++b) {
         float wv[8];
-        if (ty == 1) q4k_lane(row + (size_t)b * bb, lane, wv); else q6k_lane(row + (size_t)b * bb, lane, wv);
+        const unsigned char* blk = row + (size_t)b * bb;
+        if (ty == 1) q4k_lane(blk, lane, wv); else if (ty == 2) q6k_lane(blk, lane, wv); else q8_lane(blk, lane, wv);
         const float4* xb = (const float4*)(x + b * 256 + lane * 8);
         float4 a = xb[0], c = xb[1];
         s += wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w + wv[4] * c.x + wv[5] * c.y + wv[6] * c.z + wv[7] * c.w;
@@ -550,8 +573,8 @@ extern "C" __global__ void moe_gate_up(const MoeJob* __restrict__ jobs, const fl
     if (row >= ffn) return;
     MoeJob jb = jobs[j];
     const float* xt = x + (size_t)jb.t * hidden;
-    size_t rg = (size_t)(hidden >> 8) * (jb.gty == 1 ? 144 : 210);
-    size_t ru = (size_t)(hidden >> 8) * (jb.uty == 1 ? 144 : 210);
+    size_t rg = (size_t)(hidden >> 8) * bytes256(jb.gty);
+    size_t ru = (size_t)(hidden >> 8) * bytes256(jb.uty);
     float g = warp_sum(kq_row_partial((const unsigned char*)jb.gate + row * rg, jb.gty, xt, hidden, lane));
     float u = warp_sum(kq_row_partial((const unsigned char*)jb.up + row * ru, jb.uty, xt, hidden, lane));
     if (lane == 0) h[(size_t)j * ffn + row] = g / (1.0f + expf(-g)) * u;
@@ -563,23 +586,24 @@ extern "C" __global__ void moe_down(const MoeJob* __restrict__ jobs, const float
     int lane = threadIdx.x & 31;
     if (row >= hidden) return;
     MoeJob jb = jobs[j];
-    size_t rd = (size_t)(ffn >> 8) * (jb.dty == 1 ? 144 : 210);
+    size_t rd = (size_t)(ffn >> 8) * bytes256(jb.dty);
     float s = warp_sum(kq_row_partial((const unsigned char*)jb.down + row * rd, jb.dty, h + (size_t)j * ffn, ffn, lane));
     if (lane == 0) ys[(size_t)j * hidden + row] = jb.w * s;
 }
 // ---- Gated DeltaNet on the GPU (state stays in VRAM).
 // dn_conv: causal depthwise conv (kernel 4) + SiLU over all channels, T tokens.
+// `stride`: values from one token of qkv to the next.
 // With n_snap > 0, the window after token t (t < n_snap) is also written to
 // snap[t] (3*ch floats each), for undoing later tokens.
 extern "C" __global__ void dn_conv(const float* __restrict__ qkv, const float* __restrict__ w,
                                    float* __restrict__ state, float* __restrict__ out, int ch, int T,
-                                   float* __restrict__ snap, int n_snap) {
+                                   float* __restrict__ snap, int n_snap, int stride) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     float s0 = state[c], s1 = state[ch + c], s2 = state[2 * ch + c];
     const float* wc = w + (size_t)c * 4;
     for (int t = 0; t < T; ++t) {
-        float xv = qkv[(size_t)t * ch + c];
+        float xv = qkv[(size_t)t * stride + c];
         float acc = wc[3] * xv + wc[0] * s0 + wc[1] * s1 + wc[2] * s2;
         out[(size_t)t * ch + c] = acc / (1.0f + expf(-acc));
         s0 = s1; s1 = s2; s2 = xv;
@@ -599,12 +623,15 @@ __device__ __forceinline__ float block_sum128(float v, float* red) {
     return s;
 }
 // dn_step: one block per value head, 128 threads (one per value dim j); S[h][i][j].
+// `zs` and `bs`: values from one token to the next in z, and in bb and aa.
+// Qwen4 scales q and k by 1/sqrt(sum + 1e-6) and gates with sigmoid(z). Older
+// models scale by 1/max(sqrt(sum), 1e-6) and gate with silu(z).
 extern "C" __global__ void dn_step(const float* __restrict__ mixed, const float* __restrict__ z,
                                    const float* __restrict__ bb, const float* __restrict__ aa,
                                    const float* __restrict__ A, const float* __restrict__ dtb,
                                    const float* __restrict__ normw, float* __restrict__ S,
                                    float* __restrict__ out, int T, int nk, int nv, float eps, int tile,
-                                   float* __restrict__ snapS, int n_snap) {
+                                   float* __restrict__ snapS, int n_snap, int zs, int bs, int qwen4) {
     const int D = 128;
     int h = blockIdx.x, j = threadIdx.x;
     int kh = tile ? (h % nk) : (h / (nv / nk));
@@ -616,11 +643,11 @@ extern "C" __global__ void dn_step(const float* __restrict__ mixed, const float*
         float qv = m[kh * D + j], kv = m[nk * D + kh * D + j], vv = m[2 * nk * D + h * D + j];
         float qn = block_sum128(qv * qv, red);
         float kn = block_sum128(kv * kv, red);
-        qs[j] = qv / fmaxf(sqrtf(qn), 1e-6f) * rsqrtf((float)D);
-        ks[j] = kv / fmaxf(sqrtf(kn), 1e-6f);
+        qs[j] = qv / (qwen4 ? sqrtf(qn + 1e-6f) : fmaxf(sqrtf(qn), 1e-6f)) * rsqrtf((float)D);
+        ks[j] = kv / (qwen4 ? sqrtf(kn + 1e-6f) : fmaxf(sqrtf(kn), 1e-6f));
         __syncthreads();
-        float beta = 1.0f / (1.0f + expf(-bb[(size_t)t * nv + h]));
-        float x = aa[(size_t)t * nv + h] + dtb[h];
+        float beta = 1.0f / (1.0f + expf(-bb[(size_t)t * bs + h]));
+        float x = aa[(size_t)t * bs + h] + dtb[h];
         float sp = x > 20.0f ? x : log1pf(expf(x));
         float decay = expf(A[h] * sp);
         float kvs = 0.0f;
@@ -637,16 +664,18 @@ extern "C" __global__ void dn_step(const float* __restrict__ mixed, const float*
         }
         float ss = block_sum128(o * o, red);
         float inv = rsqrtf(ss / (float)D + eps);
-        float zv = z[(size_t)t * nv * D + h * D + j];
-        out[(size_t)t * nv * D + h * D + j] = o * inv * normw[j] * (zv / (1.0f + expf(-zv)));
+        float zv = z[(size_t)t * zs + h * D + j];
+        out[(size_t)t * nv * D + h * D + j] = o * inv * normw[j] * ((qwen4 ? 1.0f : zv) / (1.0f + expf(-zv)));
         __syncthreads();
     }
 }
 // ---- Resident hidden state (the decode path keeps x on the GPU between layers).
 // rmsnorm_rows: one block per row; y = x / sqrt(mean(x^2) + eps) * w.
+// w holds `groups` rows of weights, used in turn.
 extern "C" __global__ void rmsnorm_rows(const float* __restrict__ x, const float* __restrict__ w,
-                                        float* __restrict__ y, int cols, float eps) {
+                                        float* __restrict__ y, int cols, float eps, int groups) {
     __shared__ float red[32];
+    w += (size_t)(blockIdx.x % groups) * cols;
     const float* xr = x + (size_t)blockIdx.x * cols;
     float* yr = y + (size_t)blockIdx.x * cols;
     float s = 0.0f;
@@ -791,6 +820,20 @@ struct DnState {
     ch: usize,
     eps: f32,
     tile: bool,
+    /// Qwen4's variant of the step (see the kernel).
+    qwen4: bool,
+}
+
+/// A DeltaNet layer's projections, with the distance between tokens in each.
+struct DnInputs<'a> {
+    qkv: CudaView<'a, f32>,
+    qkv_stride: usize,
+    z: CudaView<'a, f32>,
+    z_stride: usize,
+    beta: CudaView<'a, f32>,
+    alpha: CudaView<'a, f32>,
+    /// For both beta and alpha.
+    ba_stride: usize,
 }
 
 /// Routed experts cached in VRAM: `slots` per layer, each holding one expert's
@@ -1116,6 +1159,7 @@ struct KvCache {
 
 pub struct Gpu {
     ctx: Arc<CudaContext>,
+    module: Arc<CudaModule>,
     stream: Arc<CudaStream>,
     copy_stream: Arc<CudaStream>,
     matvec_q8: CudaFunction,
@@ -1165,6 +1209,10 @@ pub struct Gpu {
     pub pinned_bytes: u64,
 }
 
+fn kernel_source() -> String {
+    format!("{KERNELS}{}", qwen4::KERNELS)
+}
+
 fn cuda_err<E: std::fmt::Debug>(what: impl std::fmt::Display) -> impl FnOnce(E) -> anyhow::Error {
     move |e| anyhow!("{what}: {e:?}")
 }
@@ -1183,7 +1231,7 @@ impl Gpu {
         let ctx = CudaContext::new(ordinal).map_err(cuda_err(format!("opening CUDA device {ordinal} (does `nvidia-smi` see the card?)")))?;
         let stream = ctx.default_stream();
         let copy_stream = ctx.new_stream().map_err(cuda_err("creating the copy stream"))?;
-        let ptx = compile_ptx_with_opts(KERNELS, CompileOptions { use_fast_math: Some(false), ..Default::default() })
+        let ptx = compile_ptx_with_opts(kernel_source(), CompileOptions { use_fast_math: Some(false), ..Default::default() })
             .map_err(cuda_err("compiling the CUDA kernels with NVRTC (is libnvrtc installed with the CUDA toolkit?)"))?;
         let module = ctx.load_module(ptx).map_err(cuda_err("loading the compiled kernels"))?;
         // Fail early, with a useful message, when another program holds the card.
@@ -1227,6 +1275,7 @@ impl Gpu {
             moe_accum,
             res: Mutex::new(None),
             ctx,
+            module,
             stream,
             copy_stream,
             matvec_q8,
@@ -1400,7 +1449,7 @@ impl Gpu {
     fn run(&self, name: &str, ty: WType, w: &CudaView<u8>, rows: usize, cols: usize, x: &[f32]) -> Result<Vec<f32>> {
         let xd = self.stream.clone_htod(x).map_err(cuda_err(format!("copying the input for {name} to the GPU")))?;
         let mut yd = self.scratch(rows, name)?;
-        self.launch_any(name, ty, w, rows, cols, &xd, &mut yd, 1)?;
+        self.launch_any(name, ty, w, rows, cols, &xd.slice(..), &mut yd.slice_mut(..), 1)?;
         self.stream.clone_dtoh(&yd).map_err(cuda_err(format!("copying the result of {name} back from the GPU")))
     }
 
@@ -1415,7 +1464,7 @@ impl Gpu {
 
     /// Launches `n` products of any supported weight type. Doesn't wait.
     #[allow(clippy::too_many_arguments)]
-    fn launch_any(&self, name: &str, ty: WType, w: &CudaView<u8>, rows: usize, cols: usize, xd: &CudaSlice<f32>, yd: &mut CudaSlice<f32>, n: usize) -> Result<()> {
+    fn launch_any(&self, name: &str, ty: WType, w: &CudaView<u8>, rows: usize, cols: usize, xd: &CudaView<f32>, yd: &mut CudaViewMut<f32>, n: usize) -> Result<()> {
         if ty == WType::Q8 {
             return self.launch_rows(name, w, rows, cols, xd, yd, n);
         }
@@ -1485,7 +1534,7 @@ impl Gpu {
                 let flat: Vec<f32> = chunk.iter().flatten().copied().collect();
                 let xd = self.stream.clone_htod(&flat).map_err(cuda_err(format!("copying {n} inputs for {name} to the GPU")))?;
                 let mut yd = self.scratch(n * rows, name)?;
-                self.launch_any(name, ty, w, rows, cols, &xd, &mut yd, n)?;
+                self.launch_any(name, ty, w, rows, cols, &xd.slice(..), &mut yd.slice_mut(..), n)?;
                 let y = self.stream.clone_dtoh(&yd).map_err(cuda_err(format!("copying the results of {name} back from the GPU")))?;
                 out.extend(y.chunks_exact(rows).map(<[f32]>::to_vec));
             }
@@ -1496,7 +1545,7 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     /// Launches the product of `n` inputs (`xd`, n x cols) with `rows` weight rows
     /// (`w`) into `yd` (n x rows), picking the kernel by batch size. Doesn't wait.
-    fn launch_rows(&self, name: &str, w: &CudaView<u8>, rows: usize, cols: usize, xd: &CudaSlice<f32>, yd: &mut CudaSlice<f32>, n: usize) -> Result<()> {
+    fn launch_rows(&self, name: &str, w: &CudaView<u8>, rows: usize, cols: usize, xd: &CudaView<f32>, yd: &mut CudaViewMut<f32>, n: usize) -> Result<()> {
         ensure!((1..=MAX_BATCH).contains(&n), "{name}: batch of {n} is outside 1..={MAX_BATCH}");
         let (r, c, t) = (rows as i32, cols as i32, n as i32);
         let (func, rows_per_warp) = match n {
@@ -1609,7 +1658,7 @@ impl Gpu {
             let flat: Vec<f32> = chunk.iter().flatten().copied().collect();
             let xd = self.stream.clone_htod(&flat).map_err(cuda_err(format!("copying inputs of {name}")))?;
             let mut yd = self.stream.alloc_zeros::<f32>(k * g).map_err(cuda_err(format!("allocating outputs of {name}")))?;
-            self.launch_rows(name, &stage.slice(0..g * t.row_bytes), g, t.cols, &xd, &mut yd, k)?;
+            self.launch_rows(name, &stage.slice(0..g * t.row_bytes), g, t.cols, &xd.slice(..), &mut yd.slice_mut(..), k)?;
             parts.push(yd);
         }
 
@@ -1873,7 +1922,8 @@ impl Gpu {
             match ty {
                 WType::Q4K => Ok(1),
                 WType::Q6K => Ok(2),
-                other => bail!("layer {layer}: the fused MoE kernels handle Q4_K and Q6_K, not {other:?}"),
+                WType::Q8 => Ok(3),
+                other => bail!("layer {layer}: the fused MoE kernels handle Q4_K, Q6_K and Q8_0, not {other:?}"),
             }
         };
         let (gw, gt) = resident(&sh[0])?;
@@ -2269,7 +2319,7 @@ impl Gpu {
             let mut ys = Vec::with_capacity(ts.len());
             for (name, data, t) in &ts {
                 let mut yd = self.scratch(n * t.rows, name)?;
-                self.launch_any(name, t.ty, &data.slice(..), t.rows, t.cols, &xd, &mut yd, n)?;
+                self.launch_any(name, t.ty, &data.slice(..), t.rows, t.cols, &xd.slice(..), &mut yd.slice_mut(..), n)?;
                 ys.push(yd);
             }
             for (k, ((name, _, t), yd)) in ts.iter().zip(&ys).enumerate() {
@@ -2292,7 +2342,7 @@ impl Gpu {
 
     /// Keeps the DeltaNet state of these layers in VRAM and runs their step there.
     #[allow(clippy::too_many_arguments)]
-    pub fn enable_deltanet(&mut self, layers: &[usize], nk: usize, nv: usize, dk: usize, dv: usize, kernel: usize, eps: f32, tile: bool, max_snap: usize) -> Result<()> {
+    pub fn enable_deltanet(&mut self, layers: &[usize], nk: usize, nv: usize, dk: usize, dv: usize, kernel: usize, eps: f32, tile: bool, max_snap: usize, qwen4: bool) -> Result<()> {
         ensure!(dk == 128 && dv == 128 && kernel == 4, "the GPU DeltaNet kernels are written for head size 128 and conv kernel 4 (got {dk}/{dv}/{kernel})");
         let ch = 2 * nk * dk + nv * dv;
         let mut map = HashMap::new();
@@ -2307,7 +2357,7 @@ impl Gpu {
             self.bytes += ((max_snap * (nv * dk * dv + 3 * ch)) * 4) as u64;
             snaps.insert(l, (ss, cs));
         }
-        *self.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))? = Some(DnState { layers: map, owner: HashMap::new(), snaps, max_snap, snap_at: HashMap::new(), nk, nv, ch, eps, tile });
+        *self.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))? = Some(DnState { layers: map, owner: HashMap::new(), snaps, max_snap, snap_at: HashMap::new(), nk, nv, ch, eps, tile, qwen4 });
         Ok(())
     }
 
@@ -2370,16 +2420,10 @@ impl Gpu {
     /// `n_snap` (at most `max_snap`, below n): snapshot the state after each of
     /// the first n_snap tokens.
     fn dn_core(&self, dn: &mut DnState, layer: usize, xd: &CudaSlice<f32>, n: usize, hidden: usize, n_snap: usize) -> Result<CudaSlice<f32>> {
-        let (nk, nv, ch, eps, tile) = (dn.nk, dn.nv, dn.ch, dn.eps, dn.tile);
-        ensure!(n_snap <= dn.max_snap && n_snap < n.max(1), "layer {layer}: {n_snap} snapshots asked for {n} tokens (room for {})", dn.max_snap);
-        let (sd, cd) = dn.layers.get_mut(&layer).with_context(|| format!("layer {layer} has no GPU DeltaNet state"))?;
-        let (snap_s, snap_c) = dn.snaps.get_mut(&layer).with_context(|| format!("layer {layer} has no DeltaNet snapshot buffers"))?;
-        let n_snap_i = n_snap as i32;
+        let (nv, ch) = (dn.nv, dn.ch);
         let p = format!("blk.{layer}.");
         let names = ["attn_qkv.weight", "attn_gate.weight", "ssm_beta.weight", "ssm_alpha.weight", "ssm_out.weight"].map(|n| format!("{p}{n}"));
         let mats: Vec<(&CudaSlice<u8>, &DevTensor)> = names.iter().map(|n| self.resident(n)).collect::<Result<_>>()?;
-        let consts = ["ssm_conv1d.weight", "ssm_a", "ssm_dt.bias", "ssm_norm.weight"].map(|n| format!("{p}{n}"));
-        let cs: Vec<&CudaSlice<u8>> = consts.iter().map(|n| self.resident(n).map(|r| r.0)).collect::<Result<_>>()?;
         ensure!(mats[0].1.cols == hidden, "layer {layer}: DeltaNet input has {hidden} values, the projections expect {}", mats[0].1.cols);
         ensure!(mats[0].1.rows == ch && mats[1].1.rows == nv * 128 && mats[2].1.rows == nv && mats[3].1.rows == nv, "layer {layer}: DeltaNet projection shapes don't match");
         ensure!(xd.len() >= n * hidden, "layer {layer}: DeltaNet input holds {} values, need {}", xd.len(), n * hidden);
@@ -2388,31 +2432,58 @@ impl Gpu {
         let mut ys = Vec::with_capacity(4);
         for (k, (w, t)) in mats[..4].iter().enumerate() {
             let mut yd = self.scratch(n * t.rows, &names[k])?;
-            self.launch_any(&names[k], t.ty, &w.slice(..), t.rows, t.cols, xd, &mut yd, n)?;
+            self.launch_any(&names[k], t.ty, &w.slice(..), t.rows, t.cols, &xd.slice(..), &mut yd.slice_mut(..), n)?;
             ys.push(yd);
         }
-        let mut mixed = self.scratch(n * ch, "DeltaNet conv output")?;
-        let (ch_i, n_i) = (ch as i32, n as i32);
-        let cfg = LaunchConfig { grid_dim: ((ch as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-        let mut l = self.stream.launch_builder(&self.dn_conv);
-        l.arg(&ys[0]).arg(cs[0]).arg(&mut *cd).arg(&mut mixed).arg(&ch_i).arg(&n_i).arg(&mut *snap_c).arg(&n_snap_i);
-        // SAFETY: qkv holds n*ch floats, the conv weight ch*4 f32 (checked by
-        // shape above), the window 3*ch, mixed n*ch, the snapshots
-        // max_snap*3*ch >= n_snap*3*ch (n_snap checked above).
-        unsafe { l.launch(cfg) }.map_err(cuda_err(format!("launching layer {layer} dn_conv")))?;
-        let mut o = self.scratch(n * nv * 128, "DeltaNet output")?;
-        let (nk_i, nv_i, tile_i) = (nk as i32, nv as i32, i32::from(tile));
-        let cfg = LaunchConfig { grid_dim: (nv as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-        let mut l = self.stream.launch_builder(&self.dn_step);
-        l.arg(&mixed).arg(&ys[1]).arg(&ys[2]).arg(&ys[3]).arg(cs[1]).arg(cs[2]).arg(cs[3]).arg(&mut *sd).arg(&mut o).arg(&n_i).arg(&nk_i).arg(&nv_i).arg(&eps).arg(&tile_i).arg(&mut *snap_s).arg(&n_snap_i);
-        // SAFETY: mixed n*ch, z n*nv*128, beta/alpha n*nv, A/dt_bias nv, norm 128,
-        // S nv*128*128, out n*nv*128, snapshots max_snap*nv*128*128 >= n_snap
-        // of them; blocks of 128 threads match head size 128.
-        unsafe { l.launch(cfg) }.map_err(cuda_err(format!("launching layer {layer} dn_step")))?;
+        let inputs = DnInputs { qkv: ys[0].slice(..), qkv_stride: ch, z: ys[1].slice(..), z_stride: nv * 128, beta: ys[2].slice(..), alpha: ys[3].slice(..), ba_stride: nv };
+        let o = self.dn_launch(dn, layer, &inputs, n, n_snap)?;
         let (w4, t4) = mats[4];
         let mut yd = self.scratch(n * out_rows, &names[4])?;
-        self.launch_any(&names[4], t4.ty, &w4.slice(..), t4.rows, t4.cols, &o, &mut yd, n)?;
+        self.launch_any(&names[4], t4.ty, &w4.slice(..), t4.rows, t4.cols, &o.slice(..), &mut yd.slice_mut(..), n)?;
         Ok(yd)
+    }
+
+    /// Queues the convolution and the recurrence for `n` tokens and updates the
+    /// layer's state. Returns the gated value heads (n x nv*128).
+    fn dn_launch(&self, dn: &mut DnState, layer: usize, i: &DnInputs, n: usize, n_snap: usize) -> Result<CudaSlice<f32>> {
+        let (nk, nv, ch, eps) = (dn.nk, dn.nv, dn.ch, dn.eps);
+        ensure!(n_snap <= dn.max_snap && n_snap < n.max(1), "layer {layer}: {n_snap} snapshots asked for {n} tokens (room for {})", dn.max_snap);
+        let covers = |len: usize, stride: usize, width: usize| n >= 1 && len >= (n - 1) * stride + width;
+        ensure!(
+            covers(i.qkv.len(), i.qkv_stride, ch) && covers(i.z.len(), i.z_stride, nv * 128) && covers(i.beta.len(), i.ba_stride, nv) && covers(i.alpha.len(), i.ba_stride, nv),
+            "layer {layer}: DeltaNet projections are too small for {n} tokens"
+        );
+        let (sd, cd) = dn.layers.get_mut(&layer).with_context(|| format!("layer {layer} has no GPU DeltaNet state"))?;
+        let (snap_s, snap_c) = dn.snaps.get_mut(&layer).with_context(|| format!("layer {layer} has no DeltaNet snapshot buffers"))?;
+        let sizes = [("ssm_conv1d.weight", 4 * ch), ("ssm_a", nv), ("ssm_dt.bias", nv), ("ssm_norm.weight", 128)];
+        let mut cs = Vec::with_capacity(4);
+        for (name, len) in sizes {
+            let name = format!("blk.{layer}.{name}");
+            let w = self.resident(&name)?.0;
+            ensure!(w.len() == len * 4, "{name} has {} bytes, expected {len} f32 values", w.len());
+            cs.push(w);
+        }
+        let (n_i, n_snap_i, ch_i, nk_i, nv_i, tile_i, qwen4_i) = (n as i32, n_snap as i32, ch as i32, nk as i32, nv as i32, i32::from(dn.tile), i32::from(dn.qwen4));
+        let (qkv_stride, z_stride, ba_stride) = (i.qkv_stride as i32, i.z_stride as i32, i.ba_stride as i32);
+        let mut mixed = self.scratch(n * ch, "DeltaNet conv output")?;
+        let cfg = LaunchConfig { grid_dim: ((ch as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.dn_conv);
+        l.arg(&i.qkv).arg(cs[0]).arg(&mut *cd).arg(&mut mixed).arg(&ch_i).arg(&n_i).arg(&mut *snap_c).arg(&n_snap_i).arg(&qkv_stride);
+        // SAFETY: qkv holds ch floats per token at its stride and the conv weight
+        // ch*4 f32 (checked above), the window 3*ch, mixed n*ch, the snapshots
+        // max_snap*3*ch >= n_snap*3*ch.
+        unsafe { l.launch(cfg) }.map_err(cuda_err(format!("launching layer {layer} dn_conv")))?;
+        let mut o = self.scratch(n * nv * 128, "DeltaNet output")?;
+        let cfg = LaunchConfig { grid_dim: (nv as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.dn_step);
+        l.arg(&mixed).arg(&i.z).arg(&i.beta).arg(&i.alpha).arg(cs[1]).arg(cs[2]).arg(cs[3]).arg(&mut *sd).arg(&mut o).arg(&n_i).arg(&nk_i).arg(&nv_i).arg(&eps).arg(&tile_i);
+        l.arg(&mut *snap_s).arg(&n_snap_i).arg(&z_stride).arg(&ba_stride).arg(&qwen4_i);
+        // SAFETY: mixed n*ch; z, beta and alpha hold every token at their strides
+        // and the constants have the right sizes (checked above); S nv*128*128,
+        // out n*nv*128, snapshots max_snap*nv*128*128 >= n_snap of them; blocks
+        // of 128 threads match head size 128.
+        unsafe { l.launch(cfg) }.map_err(cuda_err(format!("launching layer {layer} dn_step")))?;
+        Ok(o)
     }
 
     // ---- Resident pass: the hidden state stays in VRAM between layers. Only
@@ -2450,7 +2521,8 @@ impl Gpu {
         let cols = r.hidden as i32;
         let cfg = LaunchConfig { grid_dim: (r.n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(&self.rmsnorm_rows);
-        l.arg(&r.x).arg(w).arg(&mut r.hs).arg(&cols).arg(&eps);
+        let groups = 1i32;
+        l.arg(&r.x).arg(w).arg(&mut r.hs).arg(&cols).arg(&eps).arg(&groups);
         // SAFETY: x and hs hold n*hidden floats, w hidden f32 (checked above).
         unsafe { l.launch(cfg) }.map_err(cuda_err(format!("launching rmsnorm with {norm}")))?;
         Ok(())
@@ -2504,7 +2576,7 @@ impl Gpu {
                 let (w, t) = self.resident(name)?;
                 ensure!(t.cols == r.hidden, "{name}: router expects {} inputs, hidden size is {}", t.cols, r.hidden);
                 let mut ld = self.scratch(r.n * t.rows, name)?;
-                self.launch_any(name, t.ty, &w.slice(..), t.rows, t.cols, &r.hs, &mut ld, r.n)?;
+                self.launch_any(name, t.ty, &w.slice(..), t.rows, t.cols, &r.hs.slice(..), &mut ld.slice_mut(..), r.n)?;
                 Some((ld, t.rows))
             }
             None => None,
@@ -3078,6 +3150,6 @@ mod tests {
     /// here instead of when the server starts.
     #[test]
     fn kernels_compile() {
-        super::compile_ptx_with_opts(super::KERNELS, super::CompileOptions { use_fast_math: Some(false), ..Default::default() }).unwrap();
+        super::compile_ptx_with_opts(super::kernel_source(), super::CompileOptions { use_fast_math: Some(false), ..Default::default() }).unwrap();
     }
 }

@@ -291,6 +291,112 @@ pub struct Parked {
     pub data: Box<dyn std::any::Any + Send>,
 }
 
+/// Routed experts on the CPU: `routes[t]` lists (expert, weight) for token t.
+/// Tokens are grouped by expert so each expert's weights are read once.
+/// Returns each token's weighted sum.
+pub fn experts_cpu(file: &GgufFile, hidden: usize, layer: usize, xs: &[Vec<f32>], routes: &[Routes]) -> Result<Vec<Vec<f32>>> {
+    let p = format!("blk.{layer}.");
+    let mut by_expert: std::collections::BTreeMap<u32, Vec<(usize, f32)>> = Default::default();
+    for (t, r) in routes.iter().enumerate() {
+        for &(e, w) in r {
+            by_expert.entry(e).or_default().push((t, w));
+        }
+    }
+    // Every matrix is split into `expert_split()` row chunks, so the work
+    // spreads more evenly over the pool when only 1-3 experts miss.
+    // The tasks only see plain weight slices (the model holds the GPU handle,
+    // which can't be shared across threads).
+    let part = |n: &str| -> Result<ExpertTensor> {
+        let name = format!("{p}ffn_{n}_exps.weight");
+        let (t, d) = file.tensor_data(&name)?;
+        ensure!(t.dims.len() == 3, "{name} is not a stacked expert tensor: dims {:?}", t.dims);
+        Ok(ExpertTensor { name, data: d, ty: t.ty, cols: t.dims[0] as usize, rows: t.dims[1] as usize, n: t.dims[2] as usize })
+    };
+    let (gate, up, down) = (part("gate")?, part("up")?, part("down")?);
+    ensure!(gate.rows == up.rows && down.cols == gate.rows, "layer {layer}: expert shapes don't chain (gate {} rows, up {}, down {} cols)", gate.rows, up.rows, down.cols);
+    let groups: Vec<(u32, Vec<(usize, f32)>)> = by_expert.into_iter().collect();
+    let inputs: Vec<Vec<Vec<f32>>> = groups.iter().map(|(_, users)| users.iter().map(|&(t, _)| xs[t].clone()).collect()).collect();
+    let split = expert_split();
+    let chunk = |rows: usize, c: usize| -> std::ops::Range<usize> { rows * c / split..rows * (c + 1) / split };
+    // Phase 1: gate and up of every expert, `split` row chunks each.
+    let per_expert = 2 * split;
+    let gu: Vec<Result<Vec<Vec<f32>>>> = (0..groups.len() * per_expert)
+        .into_par_iter()
+        .map(|i| {
+            let (e, _) = &groups[i / per_expert];
+            let j = i % per_expert;
+            let part = if j < split { &gate } else { &up };
+            part.matmul_rows(*e as usize, &inputs[i / per_expert], chunk(part.rows, j % split))
+        })
+        .collect();
+    // Joins consecutive row chunks of one matrix back into full outputs.
+    fn join(chunks: &mut impl Iterator<Item = Result<Vec<Vec<f32>>>>, n: usize) -> Result<Vec<Vec<f32>>> {
+        let mut first = chunks.next().context("missing expert row chunk")??;
+        for _ in 1..n {
+            let next = chunks.next().context("missing expert row chunk")??;
+            for (a, b) in first.iter_mut().zip(next) {
+                a.extend(b);
+            }
+        }
+        Ok(first)
+    }
+    let mut gu = gu.into_iter();
+    let mut hs = Vec::with_capacity(groups.len());
+    for _ in 0..groups.len() {
+        let mut g = join(&mut gu, split)?;
+        let u = join(&mut gu, split)?;
+        for (gi, ui) in g.iter_mut().zip(&u) {
+            ensure!(gi.len() == gate.rows && ui.len() == up.rows, "layer {layer}: gate/up outputs have {} and {} values, expected {}", gi.len(), ui.len(), gate.rows);
+            ops::swiglu(gi, ui);
+        }
+        hs.push(g);
+    }
+    // Phase 2: down, `split` row chunks per expert.
+    let dn: Vec<Result<Vec<Vec<f32>>>> = (0..groups.len() * split)
+        .into_par_iter()
+        .map(|i| {
+            let (e, _) = &groups[i / split];
+            down.matmul_rows(*e as usize, &hs[i / split], chunk(down.rows, i % split))
+        })
+        .collect();
+    let mut dn = dn.into_iter();
+    type Done = Result<(Vec<(usize, f32)>, Vec<Vec<f32>>)>;
+    let mut results: Vec<Done> = Vec::with_capacity(groups.len());
+    for (_, users) in groups {
+        results.push(join(&mut dn, split).map(|y| (users, y)));
+    }
+    let mut out = vec![vec![0.0f32; hidden]; xs.len()];
+    for r in results {
+        let (users, y) = r?;
+        for (&(t, w), yv) in users.iter().zip(&y) {
+            ensure!(yv.len() == hidden, "layer {layer}: expert output has {} values", yv.len());
+            for (o, v) in out[t].iter_mut().zip(yv) {
+                *o += w * v;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Each token's `k` best experts from its router logits: softmax over all
+/// experts, then weights that sum to 1 if `renormalize`.
+pub fn top_experts(logits: Vec<Vec<f32>>, k: usize, renormalize: bool) -> Result<Vec<Routes>> {
+    ensure!(k >= 1 && logits.iter().all(|l| k <= l.len()), "{k} experts per token is not possible");
+    Ok(logits
+        .into_iter()
+        .map(|mut l| {
+            ops::softmax(&mut l);
+            let mut idx: Vec<usize> = (0..l.len()).collect();
+            idx.select_nth_unstable_by(k - 1, |&a, &b| l[b].total_cmp(&l[a]));
+            idx.truncate(k);
+            idx.sort_unstable_by(|&a, &b| l[b].total_cmp(&l[a]));
+            let sum: f32 = idx.iter().map(|&i| l[i]).sum();
+            let norm = if renormalize && sum > 0.0 { sum } else { 1.0 };
+            idx.into_iter().map(|i| (i as u32, l[i] / norm)).collect()
+        })
+        .collect())
+}
+
 /// Time spent in each part of the forward pass, for `--profile`.
 #[derive(Default)]
 pub struct Profile {
@@ -577,91 +683,9 @@ impl<'a> Model<'a> {
         .with_context(|| format!("{name}, expert {e}"))
     }
 
-    /// Routed experts on the CPU: `routes[t]` lists (expert, weight) for token t.
-    /// Tokens are grouped by expert so each expert's weights are read once.
-    /// Returns each token's weighted sum.
-    pub fn experts_cpu(&self, layer: usize, xs: &[Vec<f32>], routes: &[Vec<(u32, f32)>]) -> Result<Vec<Vec<f32>>> {
-        let p = format!("blk.{layer}.");
-        let mut by_expert: std::collections::BTreeMap<u32, Vec<(usize, f32)>> = Default::default();
-        for (t, r) in routes.iter().enumerate() {
-            for &(e, w) in r {
-                by_expert.entry(e).or_default().push((t, w));
-            }
-        }
-        // Every matrix is split into `expert_split()` row chunks, so the work
-        // spreads more evenly over the pool when only 1-3 experts miss.
-        // The tasks only see plain weight slices (the model holds the GPU handle,
-        // which can't be shared across threads).
-        let part = |n: &str| -> Result<ExpertTensor> {
-            let name = format!("{p}ffn_{n}_exps.weight");
-            let (t, d) = self.tensor(&name)?;
-            ensure!(t.dims.len() == 3, "{name} is not a stacked expert tensor: dims {:?}", t.dims);
-            Ok(ExpertTensor { name, data: d, ty: t.ty, cols: t.dims[0] as usize, rows: t.dims[1] as usize, n: t.dims[2] as usize })
-        };
-        let (gate, up, down) = (part("gate")?, part("up")?, part("down")?);
-        ensure!(gate.rows == up.rows && down.cols == gate.rows, "layer {layer}: expert shapes don't chain (gate {} rows, up {}, down {} cols)", gate.rows, up.rows, down.cols);
-        let groups: Vec<(u32, Vec<(usize, f32)>)> = by_expert.into_iter().collect();
-        let inputs: Vec<Vec<Vec<f32>>> = groups.iter().map(|(_, users)| users.iter().map(|&(t, _)| xs[t].clone()).collect()).collect();
-        let split = expert_split();
-        let chunk = |rows: usize, c: usize| -> std::ops::Range<usize> { rows * c / split..rows * (c + 1) / split };
-        // Phase 1: gate and up of every expert, `split` row chunks each.
-        let per_expert = 2 * split;
-        let gu: Vec<Result<Vec<Vec<f32>>>> = (0..groups.len() * per_expert)
-            .into_par_iter()
-            .map(|i| {
-                let (e, _) = &groups[i / per_expert];
-                let j = i % per_expert;
-                let part = if j < split { &gate } else { &up };
-                part.matmul_rows(*e as usize, &inputs[i / per_expert], chunk(part.rows, j % split))
-            })
-            .collect();
-        // Joins consecutive row chunks of one matrix back into full outputs.
-        fn join(chunks: &mut impl Iterator<Item = Result<Vec<Vec<f32>>>>, n: usize) -> Result<Vec<Vec<f32>>> {
-            let mut first = chunks.next().context("missing expert row chunk")??;
-            for _ in 1..n {
-                let next = chunks.next().context("missing expert row chunk")??;
-                for (a, b) in first.iter_mut().zip(next) {
-                    a.extend(b);
-                }
-            }
-            Ok(first)
-        }
-        let mut gu = gu.into_iter();
-        let mut hs = Vec::with_capacity(groups.len());
-        for _ in 0..groups.len() {
-            let mut g = join(&mut gu, split)?;
-            let u = join(&mut gu, split)?;
-            for (gi, ui) in g.iter_mut().zip(&u) {
-                ensure!(gi.len() == gate.rows && ui.len() == up.rows, "layer {layer}: gate/up outputs have {} and {} values, expected {}", gi.len(), ui.len(), gate.rows);
-                ops::swiglu(gi, ui);
-            }
-            hs.push(g);
-        }
-        // Phase 2: down, `split` row chunks per expert.
-        let dn: Vec<Result<Vec<Vec<f32>>>> = (0..groups.len() * split)
-            .into_par_iter()
-            .map(|i| {
-                let (e, _) = &groups[i / split];
-                down.matmul_rows(*e as usize, &hs[i / split], chunk(down.rows, i % split))
-            })
-            .collect();
-        let mut dn = dn.into_iter();
-        type Done = Result<(Vec<(usize, f32)>, Vec<Vec<f32>>)>;
-        let mut results: Vec<Done> = Vec::with_capacity(groups.len());
-        for (_, users) in groups {
-            results.push(join(&mut dn, split).map(|y| (users, y)));
-        }
-        let mut out = vec![vec![0.0f32; self.cfg.hidden]; xs.len()];
-        for r in results {
-            let (users, y) = r?;
-            for (&(t, w), yv) in users.iter().zip(&y) {
-                ensure!(yv.len() == self.cfg.hidden, "layer {layer}: expert output has {} values", yv.len());
-                for (o, v) in out[t].iter_mut().zip(yv) {
-                    *o += w * v;
-                }
-            }
-        }
-        Ok(out)
+    /// See the free function `experts_cpu`.
+    pub fn experts_cpu(&self, layer: usize, xs: &[Vec<f32>], routes: &[Routes]) -> Result<Vec<Vec<f32>>> {
+        experts_cpu(self.file, self.cfg.hidden, layer, xs, routes)
     }
 
     /// The router: softmax over all experts, the top `n_expert_used`, weights
@@ -675,21 +699,7 @@ impl<'a> Model<'a> {
     fn route_logits(&self, layer: usize, logits: Vec<Vec<f32>>) -> Result<Vec<Vec<(u32, f32)>>> {
         let c = &self.cfg;
         ensure!(logits.iter().all(|l| l.len() == c.n_expert), "layer {layer}: router gave logits of the wrong size (expected {})", c.n_expert);
-        let k = c.n_expert_used;
-        ensure!(k >= 1 && k <= c.n_expert, "layer {layer}: {k} experts per token out of {}", c.n_expert);
-        Ok(logits
-            .into_iter()
-            .map(|mut l| {
-                ops::softmax(&mut l);
-                let mut idx: Vec<usize> = (0..l.len()).collect();
-                idx.select_nth_unstable_by(k - 1, |&a, &b| l[b].total_cmp(&l[a]));
-                idx.truncate(k);
-                idx.sort_unstable_by(|&a, &b| l[b].total_cmp(&l[a]));
-                let sum: f32 = idx.iter().map(|&i| l[i]).sum();
-                let norm = if self.opt.moe_norm_topk && sum > 0.0 { sum } else { 1.0 };
-                idx.into_iter().map(|i| (i as u32, l[i] / norm)).collect()
-            })
-            .collect())
+        top_experts(logits, c.n_expert_used, self.opt.moe_norm_topk).with_context(|| format!("layer {layer}"))
     }
 
     /// sigmoid(gate_inp_shexp . x) per token: the shared expert's scale.

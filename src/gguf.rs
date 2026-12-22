@@ -377,6 +377,40 @@ impl GgufFile {
         }
     }
 
+    /// The part holding a byte range, and the whole pages around the range.
+    fn pages_around(&self, start: usize, len: usize) -> Option<(&Mmap, usize, usize)> {
+        const PAGE: usize = 4096;
+        let part = self.bases.partition_point(|&b| b <= start).checked_sub(1)?;
+        let map = self.parts.get(part)?;
+        let start = start - self.bases[part];
+        let from = start / PAGE * PAGE;
+        let to = (start + len).next_multiple_of(PAGE).min(map.len());
+        (to > from).then_some((map, from, to - from))
+    }
+
+    /// Tells the system that this range is read in small pieces all over, so it
+    /// shouldn't read ahead.
+    pub fn expect_random_reads(&self, start: usize, len: usize) {
+        if let Some((map, from, n)) = self.pages_around(start, len) {
+            let _ = map.advise_range(memmap2::Advice::Random, from, n);
+        }
+    }
+
+    /// Starts reading a range from the disk without waiting for it.
+    pub fn prefetch(&self, start: usize, len: usize) {
+        if let Some((map, from, n)) = self.pages_around(start, len) {
+            let _ = map.advise_range(memmap2::Advice::WillNeed, from, n);
+        }
+    }
+
+    /// Like `release`, but also drops the pages at the edges of the range.
+    pub fn release_around(&self, start: usize, len: usize) {
+        if let Some((map, from, n)) = self.pages_around(start, len) {
+            // SAFETY: as in `release`.
+            let _ = unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, from, n) };
+        }
+    }
+
     /// Drops this process's pages for the whole model (see `release`).
     pub fn release_all(&self) {
         for (map, &base) in self.parts.iter().zip(&self.bases) {

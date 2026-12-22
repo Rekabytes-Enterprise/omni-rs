@@ -15,9 +15,9 @@ use anyhow::{bail, ensure, Context, Result};
 use rayon::prelude::*;
 
 use crate::config::{LayerKind, ModelConfig};
-use crate::gguf::GgufFile;
+use crate::gguf::{GgmlType, GgufFile, TensorInfo};
 use crate::ops::{l2norm_sq, rmsnorm, row_to_f32, sigmoid, silu, softmax, softplus, swiglu};
-use crate::qwen4::{check_tensors, NgramConfig, Qwen4Config};
+use crate::qwen4::{bf16_to_q8_0, check_tensors, ngram_rows, NgramConfig, Qwen4Config};
 
 /// One row of `dim` values per token.
 #[derive(Clone, Debug)]
@@ -27,7 +27,7 @@ pub struct Rows {
 }
 
 impl Rows {
-    fn zeros(n: usize, dim: usize) -> Self {
+    pub(crate) fn zeros(n: usize, dim: usize) -> Self {
         Self { dim, data: vec![0.0; n * dim] }
     }
 
@@ -76,8 +76,17 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + tail
 }
 
+/// Rounds values to whole steps of max|x| / 127, a step stored in 16 bits.
+fn round_to_8_bits(x: &mut [f32]) {
+    let step = half::f16::from_f32(x.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0).to_f32();
+    if step == 0.0 {
+        return x.fill(0.0);
+    }
+    x.iter_mut().for_each(|v| *v = (*v * (1.0 / step)).round().clamp(-127.0, 127.0) * step);
+}
+
 #[derive(Clone)]
-enum LayerState {
+pub(crate) enum LayerState {
     /// `s`: a key x value matrix per value head. `conv`: the last inputs of the
     /// convolution, oldest first.
     DeltaNet { s: Vec<f32>, conv: Vec<f32> },
@@ -90,7 +99,7 @@ enum LayerState {
 #[derive(Clone)]
 pub struct State {
     pub pos: usize,
-    layers: Vec<LayerState>,
+    pub(crate) layers: Vec<LayerState>,
     /// The last tokens, as many as the longest n-gram looks back.
     recent: Vec<u32>,
     /// Past inputs of the n-gram convolution, oldest first.
@@ -103,6 +112,10 @@ pub struct Reference<'a> {
     q: Qwen4Config,
     /// Norm weights and other vectors, read once.
     vectors: Mutex<HashMap<String, Vec<f32>>>,
+    /// BF16 matrices rounded to Q8_0, when asked to round as the GPU does.
+    rounded: HashMap<String, Vec<u8>>,
+    /// Round cached keys and values to 8 bits.
+    kv8: bool,
 }
 
 impl<'a> Reference<'a> {
@@ -116,7 +129,25 @@ impl<'a> Reference<'a> {
         ensure!(cfg.value_dim == cfg.head_dim, "value heads of {} and key heads of {} are not supported", cfg.value_dim, cfg.head_dim);
         ensure!(cfg.rope_dims.is_multiple_of(2) && cfg.rope_dims <= cfg.head_dim.min(q.indexer_head_dim), "RoPE over {} dims doesn't fit the heads", cfg.rope_dims);
         ensure!(cfg.ssm_conv_kernel >= 2, "a convolution over {} token is not supported", cfg.ssm_conv_kernel);
-        Ok(Self { file, cfg, q, vectors: Mutex::default() })
+        Ok(Self { file, cfg, q, vectors: Mutex::default(), rounded: HashMap::new(), kv8: false })
+    }
+
+    /// Rounds what the GPU rounds: BF16 matrices to Q8_0, and cached keys and
+    /// values to 8 bits.
+    pub fn round_like_gpu(mut self) -> Result<Self> {
+        self.kv8 = true;
+        for t in &self.file.header.tensors {
+            if let Some(b) = bf16_to_q8_0(self.file, &t.name)? {
+                self.rounded.insert(t.name.clone(), b);
+            }
+        }
+        Ok(self)
+    }
+
+    /// A tensor's shape, format and data, after any rounding.
+    fn data(&self, name: &str) -> Result<(&TensorInfo, GgmlType, &[u8])> {
+        let (t, d) = self.file.tensor_data(name)?;
+        Ok(self.rounded.get(name).map_or((t, t.ty, d), |b| (t, GgmlType::Q8_0, b)))
     }
 
     pub fn state(&self) -> State {
@@ -159,7 +190,7 @@ impl<'a> Reference<'a> {
     }
 
     /// One matrix row per token, by row number.
-    fn lookup(&self, name: &str, rows: &[u64]) -> Result<Rows> {
+    pub(crate) fn lookup(&self, name: &str, rows: &[u64]) -> Result<Rows> {
         let (t, d) = self.file.tensor_data(name)?;
         let mut out = Rows::zeros(rows.len(), t.cols() as usize);
         for (i, &r) in rows.iter().enumerate() {
@@ -175,7 +206,7 @@ impl<'a> Reference<'a> {
 
     /// W x for every token. `slice` picks one expert of a stacked tensor.
     fn mul_slice(&self, name: &str, slice: usize, x: &Rows) -> Result<Rows> {
-        let (t, d) = self.file.tensor_data(name)?;
+        let (t, ty, d) = self.data(name)?;
         let cols = t.dims[0] as usize;
         let rows = t.dims.get(1).map_or(1, |&r| r as usize);
         let slices = t.dims.get(2).map_or(1, |&n| n as usize);
@@ -187,7 +218,7 @@ impl<'a> Reference<'a> {
         by_row.par_chunks_mut(n).enumerate().try_for_each_init(
             || vec![0.0f32; cols],
             |w, (r, out)| {
-                row_to_f32(t.ty, d, cols, slice * rows + r, w)?;
+                row_to_f32(ty, d, cols, slice * rows + r, w)?;
                 out.iter_mut().enumerate().for_each(|(i, o)| *o = dot(w, x.row(i)));
                 Ok::<_, anyhow::Error>(())
             },
@@ -258,7 +289,7 @@ impl<'a> Reference<'a> {
 
     /// The mix before a layer's `attn` or `ffn` block, and each stream's share of
     /// the block's output.
-    fn mix_block(&self, layer: usize, block: &str, x: &Rows) -> Result<(Rows, Rows)> {
+    pub(crate) fn mix_block(&self, layer: usize, block: &str, x: &Rows) -> Result<(Rows, Rows)> {
         let p = format!("hc_{block}");
         let (h, w) = self.mix(&format!("blk.{layer}.{p}_norm.weight"), &format!("blk.{layer}.{p}_up.weight"), x, |normed| {
             let (low, inject) = self.mul_pair(layer, &format!("{p}_down_inject"), &format!("{p}_down"), &format!("{p}_inject"), self.q.hc_low_rank, normed)?;
@@ -268,7 +299,7 @@ impl<'a> Reference<'a> {
     }
 
     /// Adds a block's output to every stream.
-    fn combine(&self, x: &mut Rows, out: &Rows, share: &Rows) {
+    pub(crate) fn combine(&self, x: &mut Rows, out: &Rows, share: &Rows) {
         let hidden = self.cfg.hidden;
         for t in 0..x.len() {
             for (s, stream) in x.row_mut(t).chunks_exact_mut(hidden).enumerate() {
@@ -278,7 +309,7 @@ impl<'a> Reference<'a> {
         }
     }
 
-    fn deltanet(&self, layer: usize, x: &Rows, st: &mut LayerState) -> Result<Rows> {
+    pub(crate) fn deltanet(&self, layer: usize, x: &Rows, st: &mut LayerState) -> Result<Rows> {
         let LayerState::DeltaNet { s, conv } = st else { bail!("the state is not a DeltaNet state") };
         let c = &self.cfg;
         let (nk, d, nv, kernel, width) = (c.ssm_groups, c.ssm_state, c.ssm_dt_rank, c.ssm_conv_kernel, self.conv_width());
@@ -323,7 +354,7 @@ impl<'a> Reference<'a> {
         self.mul(&format!("blk.{layer}.ssm_out.weight"), &out)
     }
 
-    fn attention(&self, layer: usize, x: &Rows, pos0: usize, st: &mut LayerState) -> Result<Rows> {
+    pub(crate) fn attention(&self, layer: usize, x: &Rows, pos0: usize, st: &mut LayerState) -> Result<Rows> {
         let LayerState::Attention { k: kc, v: vc, index, open } = st else { bail!("the state is not an attention state") };
         let c = &self.cfg;
         let (nh, nkv, hd, id) = (c.n_head, c.n_head_kv, c.head_dim, self.q.indexer_head_dim);
@@ -348,6 +379,10 @@ impl<'a> Reference<'a> {
             iq.row_mut(t).chunks_exact_mut(id).for_each(|h| self.rope(h, pos0 + t));
         }
         ensure!(kc.len() == pos0 * nkv * hd, "the KV cache doesn't end at position {pos0}");
+        let mut v = v;
+        if self.kv8 {
+            k.data.chunks_exact_mut(32).chain(v.data.chunks_exact_mut(32)).for_each(round_to_8_bits);
+        }
         kc.extend_from_slice(&k.data);
         vc.extend_from_slice(&v.data);
 
@@ -404,7 +439,7 @@ impl<'a> Reference<'a> {
         Ok(blocks.into_iter().flat_map(|b| b * block..(b + 1) * block).chain(done * block..seen).collect())
     }
 
-    fn experts(&self, layer: usize, x: &Rows) -> Result<Rows> {
+    pub(crate) fn experts(&self, layer: usize, x: &Rows) -> Result<Rows> {
         let c = &self.cfg;
         let n = |s: &str| format!("blk.{layer}.{s}.weight");
         let mut scores = self.mul(&n("ffn_gate_inp"), x)?;
@@ -439,27 +474,11 @@ impl<'a> Reference<'a> {
         Ok(out)
     }
 
-    /// The n-gram table rows of each token.
-    fn ngram_rows(g: &NgramConfig, recent: &[u32], tokens: &[u32]) -> Vec<u64> {
-        let all: Vec<u32> = recent.iter().chain(tokens).copied().collect();
-        let mut rows = Vec::with_capacity(tokens.len() * g.heads());
-        for i in recent.len()..all.len() {
-            // A token before the last end-of-text token counts as end-of-text.
-            let back = |n: usize| if all[i - n..i].contains(&g.eos_token) { g.eos_token } else { all[i - n] };
-            for size in 2..=g.size {
-                let hash = (0..size).fold(0u64, |h, n| h ^ (back(n) as u64).wrapping_mul(g.multipliers[n]));
-                let first = (size - 2) * g.heads_per_ngram;
-                rows.extend((first..first + g.heads_per_ngram).map(|h| hash % g.head_sizes[h] + g.head_offsets[h]));
-            }
-        }
-        rows
-    }
-
     /// What the n-gram embedding adds to the residual streams.
-    fn ngram(&self, g: &NgramConfig, x: &Rows, tokens: &[u32], st: &mut State) -> Result<Rows> {
+    pub(crate) fn ngram(&self, g: &NgramConfig, x: &Rows, tokens: &[u32], st: &mut State) -> Result<Rows> {
         let (hidden, wide) = (self.cfg.hidden, self.wide());
         let n = |s: &str| format!("blk.{}.ple_{s}.weight", g.layer);
-        let mut e = self.lookup("per_layer_token_embd.weight", &Self::ngram_rows(g, &st.recent, tokens))?;
+        let mut e = self.lookup("per_layer_token_embd.weight", &ngram_rows(g, &st.recent, tokens))?;
         e.dim *= g.heads();
         st.recent.extend_from_slice(tokens);
         st.recent.drain(..tokens.len());
@@ -493,12 +512,17 @@ impl<'a> Reference<'a> {
         Ok(gated)
     }
 
+    /// The residual streams entering the first layer: copies of the embedding.
+    pub fn streams(&self, tokens: &[u32]) -> Result<Rows> {
+        let e = self.lookup("token_embd.weight", &tokens.iter().map(|&t| t as u64).collect::<Vec<_>>())?;
+        Ok(Rows { dim: self.wide(), data: e.data.chunks_exact(e.dim).flat_map(|r| r.repeat(self.q.hc_count)).collect() })
+    }
+
     /// Runs tokens through the model and returns the output head's input for
     /// each. `seen` gets the residual streams after every layer.
     pub fn forward(&self, st: &mut State, tokens: &[u32], mut seen: impl FnMut(usize, &Rows)) -> Result<Rows> {
         ensure!(!tokens.is_empty(), "no tokens to run");
-        let e = self.lookup("token_embd.weight", &tokens.iter().map(|&t| t as u64).collect::<Vec<_>>())?;
-        let mut x = Rows { dim: self.wide(), data: e.data.chunks_exact(e.dim).flat_map(|r| r.repeat(self.q.hc_count)).collect() };
+        let mut x = self.streams(tokens)?;
         for i in 0..self.cfg.n_layers {
             self.layer(i, &mut x, tokens, st).with_context(|| format!("layer {i} at positions {}..{}", st.pos, st.pos + tokens.len()))?;
             ensure!(x.data.iter().all(|v| v.is_finite()), "layer {i} gives NaN or infinity at positions {}..{}", st.pos, st.pos + tokens.len());
@@ -509,7 +533,7 @@ impl<'a> Reference<'a> {
         Ok(h)
     }
 
-    fn layer(&self, i: usize, x: &mut Rows, tokens: &[u32], st: &mut State) -> Result<()> {
+    pub(crate) fn layer(&self, i: usize, x: &mut Rows, tokens: &[u32], st: &mut State) -> Result<()> {
         if let Some(g) = self.q.ngram.as_ref().filter(|g| g.layer == i) {
             let add = self.ngram(g, x, tokens, st)?;
             x.data.iter_mut().zip(&add.data).for_each(|(a, b)| *a += b);

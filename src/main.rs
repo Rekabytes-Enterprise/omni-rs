@@ -8,7 +8,9 @@ use omni::config::ModelConfig;
 use omni::gguf::{GgufFile, Header};
 use omni::q8::Kernel;
 use omni::model::{Accel, HeadMap, Model, MtpHidden, MtpOrder, Options, QLayout, State};
-use omni::reference::Reference;
+#[cfg(feature = "cuda")]
+use omni::cuda::qwen4::Qwen4Gpu;
+use omni::reference::{Reference, Rows};
 use omni::session::{DraftConfig, Session};
 use omni::tokenizer::Tokenizer;
 use omni::plan::{gb, make_plan, Device, PlanOptions};
@@ -155,6 +157,10 @@ enum Cmd {
         /// Also score how well the model predicts the text itself.
         #[arg(long)]
         score: bool,
+        /// Compare the GPU with the reference on this text instead. The
+        /// reference then rounds weights and cached values as the GPU does.
+        #[arg(long, conflicts_with_all = ["max_tokens", "score"])]
+        compare_gpu: bool,
         #[command(flatten)]
         cpu: CpuArgs,
     },
@@ -429,6 +435,9 @@ fn main() -> Result<()> {
         Cmd::Tokenize { model, text } => tokenize(&model, &text),
         Cmd::Top { model, text, n, exp, gpu, cpu } => {
             setup_cpu(&cpu)?;
+            if is_qwen4(&model)? {
+                return qwen4_gpu(&model, &text, Predict { top: n, max_tokens: 0, batch: exp.batch, score: false, limit: 0 }, exp, gpu);
+            }
             top(&model, &text, n, exp, gpu)
         }
         Cmd::Generate { model, prompt, prompt_file, max_tokens, think, raw, exp, gpu, cpu } => {
@@ -438,6 +447,10 @@ fn main() -> Result<()> {
                 (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("reading the prompt from {}", f.display()))?,
                 (None, None) => anyhow::bail!("give --prompt or --prompt-file"),
             };
+            if is_qwen4(&model)? {
+                let text = if raw { prompt } else { chat_turn_text(&prompt, think) };
+                return qwen4_gpu(&model, &text, Predict { top: 0, max_tokens, batch: exp.batch, score: false, limit: 0 }, exp, gpu);
+            }
             generate(&model, &prompt, max_tokens, think, raw, exp, gpu)
         }
         Cmd::Chat { model, max_tokens, think, exp, gpu, cpu } => {
@@ -448,7 +461,7 @@ fn main() -> Result<()> {
             setup_cpu(&cpu)?;
             serve::serve(serve::ServeOptions { models, host, port, name, max_tokens, think, api_key, keep: serve::Keep { chats, park_bytes: (park_gb.max(0.0) * 1e9) as usize }, exp, gpu })
         }
-        Cmd::Reference { model, text, file, chat, n, max_tokens, batch, score, cpu } => {
+        Cmd::Reference { model, text, file, chat, n, max_tokens, batch, score, compare_gpu, cpu } => {
             setup_cpu(&cpu)?;
             let text = match (text, file) {
                 (Some(t), _) => t,
@@ -456,7 +469,18 @@ fn main() -> Result<()> {
                 (None, None) => anyhow::bail!("give a text or --file"),
             };
             let text = if chat { chat_turn_text(&text, false) } else { text };
-            reference(&model, &text, n, max_tokens, batch, score)
+            if compare_gpu {
+                return compare_qwen4(&model, &text, batch);
+            }
+            let file = GgufFile::open(&model)?;
+            let m = Reference::new(&file)?;
+            let mut st = m.state();
+            let run = |ids: &[u32], all: bool| {
+                let h = m.forward(&mut st, ids, |_, _| {})?;
+                m.logits(&if all { h } else { h.last() })
+            };
+            predict(&file, &m.cfg, run, &text, Predict { top: n, max_tokens, batch, score, limit: usize::MAX })?;
+            Ok(())
         }
         Cmd::PrefillCheck { model, text, exp, gpu, cpu } => {
             setup_cpu(&cpu)?;
@@ -503,13 +527,13 @@ fn print_memory_plan(h: &Header, cfg: &ModelConfig, q: &Qwen4Config, o: &MemoryO
     row("attention, DeltaNet, shared experts, head", p.dense - p.hyper);
     row("KV cache and sparse-attention index", p.kv);
     row("DeltaNet states", p.state);
-    row("reserved for scratch and CUDA (a guess)", VRAM_RESERVE);
+    row("scratch buffers and CUDA", VRAM_RESERVE);
     row(&format!("experts: {} of {} per layer", p.experts_on_gpu, p.n_expert), p.experts_on_gpu as u64 * p.expert_round);
     println!("  {:<44} {:>6.2} of {:.2} GB{}\n", "total", gb(p.vram), gb(o.vram_budget), if p.fits_vram { "" } else { "  DOES NOT FIT" });
     println!("RAM");
     row(&format!("experts: the other {} per layer", p.n_expert - p.experts_on_gpu), (p.n_expert - p.experts_on_gpu) as u64 * p.expert_round);
     row("token embeddings", p.embed);
-    row("reserved for the program (a guess)", RAM_RESERVE);
+    row("the program itself", RAM_RESERVE);
     println!("  {:<44} {:>6.2} of {:.2} GB{}\n", "total", gb(p.ram), gb(o.ram_budget), if p.fits_ram { "" } else { "  DOES NOT FIT" });
     println!("Disk (use an SSD)");
     row("n-gram table", p.ngram);
@@ -690,21 +714,33 @@ fn stop_tokens(m: &Model, tok: &Tokenizer) -> Result<Vec<u32>> {
     Ok([m.cfg.eos_token, Some(im_end)].into_iter().flatten().collect())
 }
 
-fn reference(path: &std::path::Path, text: &str, n: usize, max_tokens: usize, batch: usize, score: bool) -> Result<()> {
+struct Predict {
+    /// Most likely next tokens to print.
+    top: usize,
+    max_tokens: usize,
+    /// Prompt tokens run together.
+    batch: usize,
+    score: bool,
+    /// Longest text, prompt and answer together.
+    limit: usize,
+}
+
+/// Reads a text with a Qwen4 model, then continues it with the most likely
+/// tokens. `run` takes tokens and returns next-token scores for all of them, or
+/// for the last one.
+fn predict(file: &GgufFile, cfg: &ModelConfig, mut run: impl FnMut(&[u32], bool) -> Result<Rows>, text: &str, o: Predict) -> Result<()> {
     use std::io::Write;
+    let Predict { top, max_tokens, batch, score, limit } = o;
     anyhow::ensure!(batch >= 1, "--batch must be at least 1");
-    let file = GgufFile::open(path)?;
     let tok = Tokenizer::from_header(&file.header)?;
-    let m = Reference::new(&file)?;
     let ids = tok.encode(text)?;
     anyhow::ensure!(!ids.is_empty(), "the text encoded to zero tokens");
-    let mut st = m.state();
+    anyhow::ensure!(ids.len() <= limit, "the text has {} tokens, over the limit of {limit}", ids.len());
     let t0 = Instant::now();
     let mut logits = Vec::new();
     let (mut loss, mut right, mut scored) = (0.0f64, 0, 0);
     for (c, chunk) in ids.chunks(batch).enumerate() {
-        let h = m.forward(&mut st, chunk, |_, _| {})?;
-        let l = m.logits(&if score { h } else { h.last() })?;
+        let l = run(chunk, score)?;
         for (t, &next) in ids.iter().skip(c * batch + 1).take(if score { l.len() } else { 0 }).enumerate() {
             let mut p = l.row(t).to_vec();
             right += (omni::ops::argmax(&p) == next as usize) as usize;
@@ -714,7 +750,8 @@ fn reference(path: &std::path::Path, text: &str, n: usize, max_tokens: usize, ba
         }
         logits = l.row(l.len() - 1).to_vec();
     }
-    eprintln!("[{} tokens in {:.1} s]", ids.len(), t0.elapsed().as_secs_f64());
+    let secs = t0.elapsed().as_secs_f64();
+    eprintln!("[prompt: {} tokens in {secs:.2} s, {:.1} tokens/s]", ids.len(), ids.len() as f64 / secs);
     if scored > 0 {
         println!("predicted {right} of {scored} tokens ({:.0}%), perplexity {:.2}", 100.0 * right as f64 / scored as f64, (loss / scored as f64).exp());
     }
@@ -722,10 +759,10 @@ fn reference(path: &std::path::Path, text: &str, n: usize, max_tokens: usize, ba
     omni::ops::softmax(&mut p);
     let mut order: Vec<usize> = (0..p.len()).collect();
     order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
-    for &i in order.iter().take(n) {
+    for &i in order.iter().take(top) {
         println!("{:>6.2}%  {i:>7}  {:?}", 100.0 * p[i], tok.token_str(i as u32));
     }
-    let stop: Vec<u32> = [m.cfg.eos_token, tok.token_id("<|im_end|>")].into_iter().flatten().collect();
+    let stop: Vec<u32> = [cfg.eos_token, tok.token_id("<|im_end|>")].into_iter().flatten().collect();
     let (t0, mut made, mut pending) = (Instant::now(), 0, Vec::new());
     while made < max_tokens {
         let id = omni::ops::argmax(&logits) as u32;
@@ -740,13 +777,162 @@ fn reference(path: &std::path::Path, text: &str, n: usize, max_tokens: usize, ba
             std::io::stdout().flush()?;
             pending.clear();
         }
-        logits = m.logits(&m.forward(&mut st, &[id], |_, _| {})?)?.data;
+        if ids.len() + made >= limit {
+            eprintln!("\n[stopped at the limit of {limit} tokens]");
+            break;
+        }
+        logits = run(&[id], false)?.data;
     }
     if made > 0 {
         println!("{}", String::from_utf8_lossy(&pending));
-        eprintln!("[{made} tokens in {:.1} s]", t0.elapsed().as_secs_f64());
+        let secs = t0.elapsed().as_secs_f64();
+        eprintln!("[generated {made} tokens in {secs:.2} s, {:.2} tokens/s]", made as f64 / secs);
     }
     Ok(())
+}
+
+/// `top` and `generate` for Qwen4, on the GPU.
+#[cfg(feature = "cuda")]
+fn qwen4_gpu(path: &std::path::Path, text: &str, mut o: Predict, exp: ExpArgs, g: GpuArgs) -> Result<()> {
+    anyhow::ensure!(g.gpu, "Qwen4 needs --gpu here; `omni reference` runs it on the CPU");
+    anyhow::ensure!(!exp.mtp && exp.lookup == 0 && g.stream_gb == 0.0, "--mtp, --lookup and --stream-gb don't work with Qwen4 yet");
+    let file: &'static GgufFile = Box::leak(Box::new(GgufFile::open(path)?));
+    let context = g.ctx.min(omni::cuda::qwen4::max_context(file)?);
+    o.limit = context;
+    let t0 = Instant::now();
+    let mut m = Qwen4Gpu::new(file, qwen4_options(&g, context, exp.profile))?;
+    eprintln!("[Qwen4 on the GPU: {} of {} experts per layer in VRAM, up to {context} tokens; ready in {:.1} s]", m.experts_per_layer, m.cfg.n_expert, t0.elapsed().as_secs_f64());
+    let cfg = m.cfg.clone();
+    let mut parts = Vec::new();
+    let run = |ids: &[u32], all: bool| {
+        let out = m.forward(ids, all);
+        if exp.profile {
+            parts.push((ids.len(), m.take_times()));
+        }
+        out
+    };
+    predict(file, &cfg, run, text, o)?;
+    for (what, one) in [("prompt", false), ("generation", true)] {
+        let mut sum: Vec<(&str, f64)> = Vec::new();
+        let steps = parts.iter().filter(|(n, _)| (*n == 1) == one);
+        let tokens: usize = steps.clone().map(|(n, _)| n).sum();
+        for (part, t) in steps.flat_map(|(_, t)| t) {
+            match sum.iter_mut().find(|(p, _)| p == part) {
+                Some((_, s)) => *s += t.as_secs_f64(),
+                None => sum.push((part, t.as_secs_f64())),
+            }
+        }
+        if tokens > 0 {
+            let list: Vec<String> = sum.iter().map(|(p, s)| format!("{p} {:.2}", s * 1e3 / tokens as f64)).collect();
+            eprintln!("[{what}, ms per token: {}]", list.join(", "));
+        }
+    }
+    eprintln!("[{}]", m.report()?);
+    if let Some(r) = ram_report() {
+        eprintln!("[{r}]");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn qwen4_options(g: &GpuArgs, context: usize, profile: bool) -> omni::cuda::qwen4::Options {
+    omni::cuda::qwen4::Options { vram: (g.vram_gb * 1e9) as u64, context, experts: None, profile }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn qwen4_gpu(_: &std::path::Path, _: &str, _: Predict, _: ExpArgs, _: GpuArgs) -> Result<()> {
+    anyhow::bail!("this build has no CUDA support; rebuild with `cargo build --release --features cuda`")
+}
+
+/// Runs a text on the CPU reference and on the GPU. First each layer alone, from
+/// the reference's input, then the whole model.
+#[cfg(feature = "cuda")]
+fn compare_qwen4(path: &std::path::Path, text: &str, batch: usize) -> Result<()> {
+    use omni::cuda::qwen4::{max_context, Options, MAX_BATCH};
+    use omni::ops::{argmax, softmax};
+    anyhow::ensure!((1..=MAX_BATCH).contains(&batch), "--batch must be between 1 and {MAX_BATCH}");
+    let file: &'static GgufFile = Box::leak(Box::new(GgufFile::open(path)?));
+    let ids = Tokenizer::from_header(&file.header)?.encode(text)?;
+    let context = max_context(file)?;
+    let r = Reference::new(file)?.round_like_gpu()?;
+    let mut m = Qwen4Gpu::new(file, Options { vram: 8_200_000_000, context, experts: None, profile: false })?;
+    let layers = r.cfg.n_layers;
+    // Per layer: squared difference and squared size of what the layer adds.
+    let add = |sums: &mut [(f64, f64)], got: &[Rows], xs: &[Rows]| {
+        for (i, g) in got.iter().enumerate() {
+            for ((a, b), before) in g.data.iter().zip(&xs[i + 1].data).zip(&xs[i].data) {
+                sums[i].0 += ((a - b) as f64).powi(2);
+                sums[i].1 += ((b - before) as f64).powi(2);
+            }
+        }
+    };
+    let show = |sums: &[(f64, f64)]| {
+        for (i, (d, s)) in sums.iter().enumerate() {
+            print!("  {i:>2} {:?} {:.4}%{}", r.cfg.layer_kind(i), 100.0 * (d / s).sqrt(), if i % 4 == 3 { "\n" } else { "" });
+        }
+    };
+    println!("error of each layer alone, relative to what the layer adds");
+    // The CPU's expert kernel rounds its inputs. Repeating a few tokens brings
+    // all their experts into VRAM, which leaves only the GPU's own error.
+    let few = &ids[..ids.len().min(m.experts_per_layer / r.cfg.n_expert_used)];
+    let mut xs = vec![r.streams(few)?];
+    r.forward(&mut r.state(), few, |_, x| xs.push(x.clone()))?;
+    let (mut sums, mut on_cpu) = (vec![], u64::MAX);
+    for _ in 0..40 {
+        if on_cpu == 0 {
+            break;
+        }
+        let before = m.expert_misses()?;
+        let got = m.each_layer(&xs[..layers], few)?;
+        on_cpu = m.expert_misses()? - before;
+        sums = vec![(0.0, 0.0); layers];
+        add(&mut sums, &got, &xs);
+        m.reset()?;
+    }
+    println!("first {} tokens, {on_cpu} experts on the CPU:", few.len());
+    show(&sums);
+    let mut st = r.state();
+    let mut want = Vec::new();
+    let mut sums = vec![(0.0, 0.0); layers];
+    for chunk in ids.chunks(batch) {
+        let mut xs = vec![r.streams(chunk)?];
+        let h = r.forward(&mut st, chunk, |_, x| xs.push(x.clone()))?;
+        want.extend(r.logits(&h)?.data);
+        add(&mut sums, &m.each_layer(&xs[..layers], chunk)?, &xs);
+    }
+    println!("all {} tokens, with experts that miss VRAM on the CPU:", ids.len());
+    show(&sums);
+    m.reset()?;
+    let got = m.forward(&ids, true)?;
+    let (mut same, mut kl, mut loss) = (0, 0.0f64, [0.0f64; 2]);
+    let vocab = got.dim;
+    for (t, (a, b)) in got.data.chunks_exact(vocab).zip(want.chunks_exact(vocab)).enumerate() {
+        let (mut a, mut b) = (a.to_vec(), b.to_vec());
+        same += (argmax(&a) == argmax(&b)) as usize;
+        softmax(&mut a);
+        softmax(&mut b);
+        kl += b.iter().zip(&a).filter(|(b, _)| **b > 0.0).map(|(b, a)| *b as f64 * (*b as f64 / a.max(f32::MIN_POSITIVE) as f64).ln()).sum::<f64>();
+        if let Some(&next) = ids.get(t + 1) {
+            for (l, p) in loss.iter_mut().zip([&a, &b]) {
+                *l -= (p[next as usize].max(f32::MIN_POSITIVE) as f64).ln();
+            }
+        }
+    }
+    let n = ids.len() as f64;
+    println!("whole model over {} tokens: same first choice {same}, mean KL divergence {:.5}", ids.len(), kl / n);
+    let ppl = loss.map(|l| (l / (n - 1.0).max(1.0)).exp());
+    println!("perplexity: GPU {:.4}, reference {:.4}", ppl[0], ppl[1]);
+    println!("{}", m.report()?);
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn compare_qwen4(_: &std::path::Path, _: &str, _: usize) -> Result<()> {
+    anyhow::bail!("this build has no CUDA support; rebuild with `cargo build --release --features cuda`")
+}
+
+fn is_qwen4(path: &std::path::Path) -> Result<bool> {
+    Ok(ModelConfig::from_header(&Header::read_path(path)?)?.qwen4.is_some())
 }
 
 fn top(path: &std::path::Path, text: &str, n: usize, exp: ExpArgs, g: GpuArgs) -> Result<()> {
@@ -1212,7 +1398,7 @@ fn setup_gpu_moe(file: &'static GgufFile, cfg: &ModelConfig, g: GpuArgs, mtp: bo
     // One snapshot per draft token (~2 MB per layer each); a verify pass carries
     // at most 7 drafts on this path.
     let snaps = max_drafts.min(7);
-    gpu.enable_deltanet(&dn, cfg.ssm_groups, cfg.ssm_dt_rank, cfg.ssm_state, cfg.ssm_inner / cfg.ssm_dt_rank, cfg.ssm_conv_kernel, cfg.rms_eps, true, snaps)
+    gpu.enable_deltanet(&dn, cfg.ssm_groups, cfg.ssm_dt_rank, cfg.ssm_state, cfg.ssm_inner / cfg.ssm_dt_rank, cfg.ssm_conv_kernel, cfg.rms_eps, true, snaps, false)
         .context("setting up GPU DeltaNet")?;
 
     // Experts: whatever the budget and the card's free memory leave, minus room
