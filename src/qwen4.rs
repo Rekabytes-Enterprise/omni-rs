@@ -2,7 +2,7 @@
 //! where each part goes on a machine with a small GPU.
 //!
 //! What differs from `qwen35moe`, and the phases to support it, are described in
-//! docs/qwen4-plan.md. The checks follow llama.cpp's `src/models/qwen4exp.cpp`.
+//! docs/qwen4-plan.md. `reference` runs the model.
 
 use std::collections::HashSet;
 

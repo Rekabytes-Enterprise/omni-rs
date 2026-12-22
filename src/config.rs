@@ -120,7 +120,7 @@ impl ModelConfig {
 
     /// An error for models that can be inspected and planned but not run yet.
     pub fn ensure_runnable(&self) -> Result<()> {
-        ensure!(self.qwen4.is_none(), "Omni can read {:?} models but not run them yet (see docs/qwen4-plan.md). `inspect` and `plan` work", self.arch);
+        ensure!(self.qwen4.is_none(), "{:?} models only run with `omni reference` so far, on the CPU (see docs/qwen4-plan.md)", self.arch);
         Ok(())
     }
 

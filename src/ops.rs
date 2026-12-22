@@ -156,6 +156,20 @@ pub fn l2norm(x: &mut [f32], eps: f32) {
     }
 }
 
+/// x / sqrt(sum(x^2) + eps), the form Qwen4 uses.
+pub fn l2norm_sq(x: &mut [f32], eps: f32) {
+    let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+    x.iter_mut().for_each(|v| *v *= inv);
+}
+
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
 /// NeoX-style RoPE on the first `rot_dims` values of one head (pairs i, i + rot_dims/2).
 pub fn rope(head: &mut [f32], pos: usize, rot_dims: usize, base: f32) {
     let half = rot_dims / 2;

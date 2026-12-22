@@ -8,6 +8,7 @@ use omni::config::ModelConfig;
 use omni::gguf::{GgufFile, Header};
 use omni::q8::Kernel;
 use omni::model::{Accel, HeadMap, Model, MtpHidden, MtpOrder, Options, QLayout, State};
+use omni::reference::Reference;
 use omni::session::{DraftConfig, Session};
 use omni::tokenizer::Tokenizer;
 use omni::plan::{gb, make_plan, Device, PlanOptions};
@@ -128,6 +129,32 @@ enum Cmd {
         exp: ExpArgs,
         #[command(flatten)]
         gpu: GpuArgs,
+        #[command(flatten)]
+        cpu: CpuArgs,
+    },
+    /// Run Qwen4 on the CPU reference: slow and exact, for checking faster code.
+    /// Prints the most likely next tokens, then writes an answer if asked to.
+    Reference {
+        model: PathBuf,
+        #[arg(required_unless_present = "file")]
+        text: Option<String>,
+        /// Read the text from a file.
+        #[arg(long, conflicts_with = "text")]
+        file: Option<PathBuf>,
+        /// Put the text in the chat template (without thinking).
+        #[arg(long)]
+        chat: bool,
+        #[arg(long, default_value_t = 5)]
+        n: usize,
+        /// Tokens to generate, always taking the most likely one.
+        #[arg(long, default_value_t = 0)]
+        max_tokens: usize,
+        /// Prompt tokens processed together.
+        #[arg(long, default_value_t = 256)]
+        batch: usize,
+        /// Also score how well the model predicts the text itself.
+        #[arg(long)]
+        score: bool,
         #[command(flatten)]
         cpu: CpuArgs,
     },
@@ -421,6 +448,16 @@ fn main() -> Result<()> {
             setup_cpu(&cpu)?;
             serve::serve(serve::ServeOptions { models, host, port, name, max_tokens, think, api_key, keep: serve::Keep { chats, park_bytes: (park_gb.max(0.0) * 1e9) as usize }, exp, gpu })
         }
+        Cmd::Reference { model, text, file, chat, n, max_tokens, batch, score, cpu } => {
+            setup_cpu(&cpu)?;
+            let text = match (text, file) {
+                (Some(t), _) => t,
+                (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("reading the text from {}", f.display()))?,
+                (None, None) => anyhow::bail!("give a text or --file"),
+            };
+            let text = if chat { chat_turn_text(&text, false) } else { text };
+            reference(&model, &text, n, max_tokens, batch, score)
+        }
         Cmd::PrefillCheck { model, text, exp, gpu, cpu } => {
             setup_cpu(&cpu)?;
             prefill_check(&model, &text, exp, gpu)
@@ -651,6 +688,65 @@ fn chat_turn_text(msg: &str, think: bool) -> String {
 fn stop_tokens(m: &Model, tok: &Tokenizer) -> Result<Vec<u32>> {
     let im_end = tok.token_id("<|im_end|>").context("the vocabulary has no <|im_end|> token, so the chat template can't be used; try --raw")?;
     Ok([m.cfg.eos_token, Some(im_end)].into_iter().flatten().collect())
+}
+
+fn reference(path: &std::path::Path, text: &str, n: usize, max_tokens: usize, batch: usize, score: bool) -> Result<()> {
+    use std::io::Write;
+    anyhow::ensure!(batch >= 1, "--batch must be at least 1");
+    let file = GgufFile::open(path)?;
+    let tok = Tokenizer::from_header(&file.header)?;
+    let m = Reference::new(&file)?;
+    let ids = tok.encode(text)?;
+    anyhow::ensure!(!ids.is_empty(), "the text encoded to zero tokens");
+    let mut st = m.state();
+    let t0 = Instant::now();
+    let mut logits = Vec::new();
+    let (mut loss, mut right, mut scored) = (0.0f64, 0, 0);
+    for (c, chunk) in ids.chunks(batch).enumerate() {
+        let h = m.forward(&mut st, chunk, |_, _| {})?;
+        let l = m.logits(&if score { h } else { h.last() })?;
+        for (t, &next) in ids.iter().skip(c * batch + 1).take(if score { l.len() } else { 0 }).enumerate() {
+            let mut p = l.row(t).to_vec();
+            right += (omni::ops::argmax(&p) == next as usize) as usize;
+            omni::ops::softmax(&mut p);
+            loss -= (p[next as usize].max(f32::MIN_POSITIVE) as f64).ln();
+            scored += 1;
+        }
+        logits = l.row(l.len() - 1).to_vec();
+    }
+    eprintln!("[{} tokens in {:.1} s]", ids.len(), t0.elapsed().as_secs_f64());
+    if scored > 0 {
+        println!("predicted {right} of {scored} tokens ({:.0}%), perplexity {:.2}", 100.0 * right as f64 / scored as f64, (loss / scored as f64).exp());
+    }
+    let mut p = logits.clone();
+    omni::ops::softmax(&mut p);
+    let mut order: Vec<usize> = (0..p.len()).collect();
+    order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
+    for &i in order.iter().take(n) {
+        println!("{:>6.2}%  {i:>7}  {:?}", 100.0 * p[i], tok.token_str(i as u32));
+    }
+    let stop: Vec<u32> = [m.cfg.eos_token, tok.token_id("<|im_end|>")].into_iter().flatten().collect();
+    let (t0, mut made, mut pending) = (Instant::now(), 0, Vec::new());
+    while made < max_tokens {
+        let id = omni::ops::argmax(&logits) as u32;
+        if stop.contains(&id) {
+            break;
+        }
+        made += 1;
+        pending.extend(tok.token_bytes(id)?);
+        // A character can span several tokens.
+        if let Ok(s) = std::str::from_utf8(&pending) {
+            print!("{s}");
+            std::io::stdout().flush()?;
+            pending.clear();
+        }
+        logits = m.logits(&m.forward(&mut st, &[id], |_, _| {})?)?.data;
+    }
+    if made > 0 {
+        println!("{}", String::from_utf8_lossy(&pending));
+        eprintln!("[{made} tokens in {:.1} s]", t0.elapsed().as_secs_f64());
+    }
+    Ok(())
 }
 
 fn top(path: &std::path::Path, text: &str, n: usize, exp: ExpArgs, g: GpuArgs) -> Result<()> {

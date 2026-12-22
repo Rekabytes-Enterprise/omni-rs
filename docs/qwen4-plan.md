@@ -1,8 +1,9 @@
 # Qwen4-35B-A3B on rkb: what to build
 
 Written 2026-12-23. Sources: the Hugging Face config of `Qwen/Qwen4-35B-A3B`, the GGUF headers of
-`ggml-org/Qwen4-35B-A3B-GGUF` (Q4_K_M), and llama.cpp commit `e251ff1`, file `src/models/qwen4exp.cpp`.
-Where this plan and that file disagree, the file is right.
+`ggml-org/Qwen4-35B-A3B-GGUF` (Q4_K_M), and Qwen's published model code in Hugging Face transformers, commit
+`22a44c7`, file `src/transformers/models/qwen4_moe/modeling_qwen4_moe.py`. Where this plan and that code
+disagree, the code is right.
 
 Target machine: RTX 3060 Ti (8 GB), i7-11700, 32 GB RAM, NVMe disk. Omni may use 8.2 GB of VRAM and 18 GB of RAM.
 
@@ -67,15 +68,15 @@ format, Q4_K. The unsloth UD-Q4_K_M file also needs IQ4_XS and Q5_K kernels, so 
 | `ple_gate_conv`: n-gram gate and dilated convolution | new |
 
 BF16 matrices are converted to Q8_0 when loading, to reuse `matmul_q8_0`. This changes the numbers slightly,
-so phase 2 measures the error first.
+so phase 2 measured the error first (see its results).
 
 ## Phases
 
-Each phase ends with a check against llama.cpp on the same file, then a stop.
+Each phase ends with a check, then a stop. The CPU reference from phase 2 is what later phases are checked against.
 
 1. **Loader and config. Done 2026-12-23.** `omni inspect` and `omni plan` accept the Qwen4 file. Results below.
-2. **CPU reference.** A slow, correct forward pass, with the n-gram table read from the SSD. Check: logits match
-   llama.cpp on a few short prompts. Then run Magnitude on the same file to get a speed target for this card.
+2. **CPU reference. Done 2026-12-23.** A slow, correct forward pass in `src/reference.rs`, with the n-gram table
+   read from the SSD. It matches Qwen's code on a small random model. Results below.
 3. **GPU kernels, dense attention.** Hyper-connections, DeltaNet gate, n-gram layer with its row cache, 8-bit KV
    cache in pages.
    Check: each kernel against the CPU reference, then the full pass, with contexts up to 2,048 tokens.
@@ -170,7 +171,7 @@ Checked on the real headers of the ggml-org Q4_K_M file, without downloading the
 
 - 25 settings match Qwen's official config, and all 882 tensors have the expected shapes.
 - The three parts open as one model. A missing, truncated, renamed or mismatched part gives an error.
-- Running the model is refused until phase 2 (`ModelConfig::ensure_runnable`).
+- Only `omni reference` runs the model; the other commands refuse it until phase 3 (`ModelConfig::ensure_runnable`).
 
 `omni plan` with 8.2 GB of VRAM gives this many experts per layer in VRAM, out of 256:
 
@@ -191,3 +192,37 @@ Found on the way:
   a second model file.
 - The hot-expert list and saved chats identify a model by the size of the opened file. For a split model that is
   only the first part, which doesn't identify it well. Fix this before phase 5 uses them.
+
+## Phase 2 results
+
+`omni reference MODEL "text"` runs the whole model on the CPU. It expands weights to f32 and rounds nothing else.
+
+**The maths matches Qwen's code.** `tools/make_tiny_qwen4.py` runs that code on a small random model with every kind
+of layer. `tests/qwen4_reference.rs` compares Omni with it: the worst error after any layer is about 1e-5 of the
+values' size, whether the 61 tokens arrive at once or in chunks of 1, 2, 7 or 40. Nine deliberate mistakes, such as
+skipping block selection or using the wrong gate, each made the test fail.
+
+**The real file holds Qwen's weights in the layout Omni expects.** 65 comparisons with the published weights cover all
+matrices of a DeltaNet layer and an attention layer (3 of their 256 experts), and the n-gram layer, embeddings and
+output head (parts of the large tables). Unrounded tensors are equal. Rounded ones differ by 0.5 to 0.8% (Q8_0) and
+about 7.5% (4-bit), which is their rounding error.
+
+**The full model gives sensible answers:**
+
+| Input | Result |
+|---|---|
+| "The capital of France is" | " Paris" first, 23% |
+| "What is 17 times 23?" | 391 |
+| A Rust function that reverses a string | correct code |
+| 401 tokens of the GPL | predicts 399 of 400 tokens |
+| 923 tokens of this project's README | predicts 60%, perplexity 5.5 |
+| 3,060 tokens with a door code near the start | finds it, so sparse attention works past 2,048 tokens |
+
+It reads prompts at about 6 tokens/s with 5 threads.
+
+**Storing BF16 matrices as Q8_0** changes the most likely token at 29 of 400 README positions, with a mean KL divergence
+of 0.015. Perplexity went from 6.45 to 6.35, so predictions got no worse on this one text. Phase 3 can use Q8_0, and
+should compare its kernels with a reference that rounds the same way.
+
+Not covered: images, the MTP block, and contexts over 3,060 tokens. Qwen's code leaves ties between block scores open;
+Omni takes the earlier block.

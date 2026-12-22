@@ -836,7 +836,7 @@ impl<'a> Model<'a> {
                 let khv = &k[kh * dk..(kh + 1) * dk];
                 let vh = &v[h * dv..(h + 1) * dv];
                 let beta = ops::sigmoid(b[h]);
-                let decay = (a_neg[h] * softplus(a[h] + dt_bias[h])).exp();
+                let decay = (a_neg[h] * ops::softplus(a[h] + dt_bias[h])).exp();
 
                 sh.iter_mut().for_each(|v| *v *= decay);
                 // delta = beta * (v - S^T k)
@@ -1267,14 +1267,6 @@ impl<'a> Model<'a> {
 
     pub fn weight_type(&self) -> Option<GgmlType> {
         self.file.header.tensor("blk.0.ffn_up.weight").map(|t| t.ty)
-    }
-}
-
-fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else {
-        x.exp().ln_1p()
     }
 }
 

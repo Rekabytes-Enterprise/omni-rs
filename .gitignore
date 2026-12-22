@@ -4,3 +4,4 @@ target/
 *.hot
 *.chats/
 __pycache__/
+!tests/data/*.gguf
