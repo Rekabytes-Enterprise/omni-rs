@@ -1,0 +1,14 @@
+```python
+import re
+
+def parse_duration(s):
+    if not s:
+        raise ValueError("empty string")
+    m = re.fullmatch(r'(0|[1-9][0-9]*)h?(0|[1-9][0-9]*)m?(0|[1-9][0-9]*)s?', s)
+    if not m:
+        raise ValueError(f"malformed duration: {s!r}")
+    h, mi, sec = (int(g) for g in m.groups())
+    return h * 3600 + mi * 60 + sec
+```
+
+This uses a regex that enforces the h→m→s order, requires each unit to appear at most once, and allows a unit to be omitted (with its value defaulting to 0) while rejecting malformed inputs like "1m1h", "h", "10", "1x", and "1h1h".

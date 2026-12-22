@@ -1,0 +1,17 @@
+```python
+import heapq
+
+def dijkstra(graph, start):
+    distances = {start: 0}
+    heap = [(0, start)]
+    while heap:
+        dist, node = heapq.heappop(heap)
+        for neighbor, weight in graph.get(node, []):
+            new_dist = dist + weight
+            if neighbor not in distances or new_dist < distances[neighbor]:
+                distances[neighbor] = new_dist
+                heapq.heappush(heap, (new_dist, neighbor))
+    return distances
+```
+
+This implementation uses a min-heap priority queue to efficiently select the next node to process, ensuring each node's shortest distance is finalized when popped. It only records nodes that are reachable from the start node, correctly handling nodes that appear solely as neighbors.

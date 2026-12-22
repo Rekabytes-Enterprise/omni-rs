@@ -1,0 +1,37 @@
+[package]
+name = "omni"
+version = "0.1.0"
+edition = "2021"
+description = "Rust inference engine with CUDA kernels for hybrid DeltaNet/attention MoE models. Target: Qwen4-35B-A3B on an 8 GB GPU"
+license = "MIT"
+
+[lib]
+name = "omni"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omni"
+path = "src/main.rs"
+
+[features]
+default = []
+# CUDA backend for the GPU layers. Needs the NVIDIA driver and NVRTC at run time;
+# kernels are compiled at startup, so no nvcc step at build time.
+cuda = ["dep:cudarc"]
+
+[dependencies]
+anyhow = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-12040", "dynamic-loading"] }
+clap = { version = "4", features = ["derive"] }
+fancy-regex = "0.14"
+half = "2"
+memmap2 = "0.9"
+rayon = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

@@ -1,0 +1,10 @@
+[CPU: 4 threads, Vnni kernel, pinned to CPUs [6, 7, 14, 15]]
+[expert cache: preloaded 3705 experts that were hot last time, from /home/rekabytes/models/Older-35B-Q4_K_M.hot, in 2.3 s]
+[GPU: 359 dense matrices + output head + KV for 11 attention layers incl. the MTP block (2.31 GB) and 64 of 256 experts per layer (5.35 GB); 16.06 GB of experts stay in RAM for the CPU; 7.87 of 8.22 GB VRAM in use; ready in 5.0 s]
+Error: tokens at positions 41696..41728
+
+Caused by:
+    0: layer 0 FFN at positions 41696..41728
+    1: layer 0 MoE on GPU + CPU
+    2: layer 0 streaming tier fill
+    3: waiting for streaming copies before refilling the tier: DriverError(CUDA_ERROR_LAUNCH_FAILED, "unspecified launch failure")

@@ -1,0 +1,83 @@
+# Qwen4-35B-A3B on rkb: what to build
+
+Written 2026-12-23. Sources: the Hugging Face config of `Qwen/Qwen4-35B-A3B`, the GGUF headers of
+`ggml-org/Qwen4-35B-A3B-GGUF` (Q4_K_M), and llama.cpp commit `e251ff1`, file `src/models/qwen4exp.cpp`.
+Where this plan and that file disagree, the file is right.
+
+Target machine: RTX 3060 Ti (8 GB), i7-11700, 32 GB RAM, NVMe disk.
+
+## Model file
+
+Use `ggml-org/Qwen4-35B-A3B-GGUF`, Q4_K_M: three parts, 32.9 GB. Omni already has kernels for its expert
+format, Q4_K. The unsloth UD-Q4_K_M file also needs IQ4_XS and Q5_K kernels, so it comes later if at all.
+
+| Part of the model | Format | Size | Where it goes |
+|---|---|---|---|
+| Experts, 40 layers x 256 (1.77 MB each) | Q4_K | 18.1 GB | VRAM cache, the rest in RAM |
+| N-gram table, 160,003,584 rows x 128 | IQ4_NL | 11.5 GB | NVMe, 16 rows (1.2 KB) read per token |
+| Hyper-connection matrices | Q8_0 and BF16 | about 0.52 GB, or 0.36 GB with all in Q8_0 | VRAM |
+| Attention, DeltaNet, shared experts, head | Q8_0 | see header | VRAM |
+
+## Same as the 35B MoE that Omni already runs (`qwen35moe`)
+
+- 40 layers, hidden size 2048, every 4th layer is attention, the others DeltaNet.
+- 256 experts, 8 per token, expert width 512, plus one gated shared expert.
+- Attention: 16 query heads, 2 KV heads, head size 256, RoPE on 64 dimensions.
+- The expert cache, expert streaming, async loads and CPU expert kernels need no change in principle.
+
+## Different, so it needs new code
+
+1. **Loader.** Architecture name `qwen4exp`, a file split in 3 parts, and new types IQ4_NL (n-gram table)
+   and BF16 products. Several matrices are merged: `attn_qkv_gate` holds qkv then z, `ssm_beta_alpha` holds
+   beta then alpha, `hc_*_down_inject` holds 256 down rows then 4 inject rows.
+2. **Hyper-connections.** They replace the two layer norms of each layer. The residual is 4 streams of 2048,
+   and all 4 start as copies of the embedding.
+   - Mix, before each block: RMS-norm each stream, multiply by its weight, flatten to 8192, multiply by
+     `down_inject`, scale by 1/4. The first 256 values go through SiLU and `up` to give a gate of 8192.
+     Block input = mean over the 4 streams of (normed value x sigmoid(gate)).
+   - Combine, after each block: stream s += block output x 2 x sigmoid(inject[s]).
+   - The output head uses the same mix without inject. There is no other output norm.
+3. **DeltaNet output gate.** Sigmoid, where `dn_step` now applies SiLU. The rest of the recurrence matches.
+4. **Sparse attention (QSA).** Each attention layer picks which cached tokens to read.
+   - Indexer keys (128 values per token) are averaged over blocks of 4 tokens, then normed, then rotated to
+     the position of the block's first token.
+   - Score of a block = sum over 4 indexer query heads of max(0, q . k) / sqrt(128).
+   - The layer attends to the best 512 blocks (2,048 tokens) plus the unfinished block of up to 3 tokens.
+   - Up to 2,048 tokens of context this selects everything, so it equals the dense attention Omni has.
+   - The attention output is multiplied per head by a sigmoid gate, packed next to the query in `attn_q`.
+5. **N-gram embedding**, at layer index 1 only. Hash the last 2 and last 3 tokens (8 hashes each) to 16 table
+   rows, join them into 2048 values, then key, value, gate and a depthwise convolution (kernel 4, dilation 3).
+   An EOS token (248044) resets the window. The table lookup runs on the CPU.
+6. **MTP block.** Its input is the 4-stream residual, and it has its own hyper-connections and indexer.
+
+## GPU kernels
+
+| Kernel | Status |
+|---|---|
+| `matmul_q4k`, `matmul_q8_0`, `matmul_f32`, `moe_gate_up`, `moe_down`, `dn_conv` | exist, reuse |
+| `dn_step` with a sigmoid output gate | small change |
+| `hc_mix`: gate and mean over 4 streams | new |
+| `hc_combine`: weighted add into 4 streams | new |
+| `rmsnorm_rows` per stream | exists, call with 4 rows per token |
+| `qsa_pool`: average, norm and rotate finished blocks | new |
+| `qsa_score` and `qsa_topk`: score blocks, keep 512 | new |
+| `attn_gqa_*` reading a list of cells, not a range | new variant |
+| `ple_gate_conv`: n-gram gate and dilated convolution | new |
+
+BF16 matrices are converted to Q8_0 when loading, to reuse `matmul_q8_0`. This changes the numbers slightly,
+so phase 2 measures the error first.
+
+## Phases
+
+Each phase ends with a check against llama.cpp on the same file, then a stop.
+
+1. **Loader and config.** `omni inspect` and `omni plan` accept the Qwen4 file.
+2. **CPU reference.** A slow, correct forward pass. Check: logits match llama.cpp on a few short prompts.
+3. **GPU kernels, dense attention.** Hyper-connections, DeltaNet gate, n-gram layer. Check: each kernel
+   against the CPU reference, then the full pass, with contexts up to 2,048 tokens.
+4. **Sparse attention.** Check: picked blocks equal the CPU reference, then a long prompt with planted facts.
+5. **Speed.** Expert cache on Qwen4, kernel profiling, then MTP.
+6. **Server.** The Qwen4 chat template and tool-call format, then the systemd service.
+
+Speed is not known yet. The earlier 35B ran at 34 to 41 tokens/s here. Qwen4 has the same expert load plus
+hyper-connections, which also take VRAM from the expert cache (about 5 to 7 fewer experts per layer).

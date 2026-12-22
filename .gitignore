@@ -1,0 +1,6 @@
+target/
+*.gguf
+*.bin
+*.hot
+*.chats/
+__pycache__/

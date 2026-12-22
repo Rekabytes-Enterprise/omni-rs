@@ -1,0 +1,8 @@
+[CPU: 4 threads, Vnni kernel, pinned to CPUs [6, 7, 14, 15]]
+[expert cache: preloaded 3699 experts that were hot last time, from /home/rekabytes/models/Older-35B-Q4_K_M.hot, in 1.0 s]
+[GPU: 359 dense matrices + output head + KV for 11 attention layers incl. the MTP block (1.89 GB) and 69 of 256 experts per layer (5.77 GB); 15.64 GB of experts stay in RAM for the CPU; 7.87 of 8.22 GB VRAM in use; ready in 2.3 s]
+[prompt: 76 tokens in 1.86 s, 40.8 tokens/s, batch 32]
+[generated 127 tokens in 3.3 s, 38.74 tokens/s]
+[RAM: 12.37 GB resident (12.19 GB model file pages, 0.18 GB other); peak 12.38 GB]
+[MTP: 68 drafts, 59/68 tokens accepted (87%), paused for 0 tokens]
+[GPU: 7.34 GB weights + 0.37 GB KV cache resident, 3.93 GB streamed from pinned RAM in 0 layer copies (0.00 GB total over PCIe); expert cache: 69 of 256 experts per layer in VRAM, 57% of lookups hit, 0 filled, 671 swapped, upkeep 273 ms (0.407 ms per load, 824 ms of it copying from RAM); streaming tier: 47 per layer in pinned RAM, 1480 filled, 4798 misses ran on the GPU from it]

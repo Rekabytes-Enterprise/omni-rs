@@ -1,0 +1,615 @@
+//! A conversation: the model state, the token history, and with `--mtp` the
+//! MTP block's own cache, kept in step with each other.
+//!
+//! Each step makes one token `t0` with the main model (greedy). A drafter may
+//! then guess the tokens after it, and the main model checks `[t0, guesses...]`
+//! in one batched pass:
+//!
+//! - **Lookup** (`--lookup N`): if the last 4 tokens appeared earlier in the
+//!   conversation, guess the tokens that followed them. The guess length starts
+//!   at 2, doubles after a fully accepted guess and halves after a rejection
+//!   (at most N). Strong when code or text is copied from earlier on.
+//! - **MTP** (`--mtp`): the model's MTP block guesses the token after t0 from
+//!   (t0, the hidden state before t0), then keeps going: each guess is fed back
+//!   with the MTP block's own output hidden state to guess the next, up to
+//!   `--mtp-depth` tokens, stopping when its confidence falls under `--mtp-min-p`.
+//!   Those chained steps leave temporary entries in the MTP cache, which are
+//!   cut off again before verification.
+//!
+//! The longest run of guesses the main model agrees with is kept; the rest is
+//! undone (DeltaNet states restored, KV caches cut back). The main model chooses
+//! every token, so the text is the same as without drafting.
+//!
+//! Each drafter is adaptive: it tracks a running acceptance rate and pauses
+//! when that drops below break-even, then tries again after a while.
+//!
+//! MTP cache rule: main position j (j >= 1) has one MTP entry, at index j - 1,
+//! built from (token j, hidden state of position j - 1). Entries are queued in
+//! `pending` and computed in one batch the next time a draft is needed.
+
+use anyhow::{anyhow, ensure, Context, Result};
+
+use crate::model::{LayerState, Model, MtpOut, State};
+use crate::persist::{R, W};
+use crate::ops::argmax;
+
+/// Writes one layer's host state. DeltaNet states that are all zero (the
+/// GPU holds the real one) are written as their length only.
+fn write_layer(w: &mut W, l: &LayerState) -> Result<()> {
+    match l {
+        LayerState::Attention { k, v } => {
+            w.u64(0)?;
+            w.slice(k)?;
+            w.slice(v)
+        }
+        LayerState::DeltaNet { s, conv } => {
+            w.u64(1)?;
+            for x in [s, conv] {
+                let zero = x.iter().all(|v| *v == 0.0);
+                w.bool(zero)?;
+                if zero {
+                    w.usize(x.len())?;
+                } else {
+                    w.slice(x)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn read_layer(r: &mut R) -> Result<LayerState> {
+    match r.u64()? {
+        0 => Ok(LayerState::Attention { k: r.vec()?, v: r.vec()? }),
+        1 => {
+            let mut part = || -> Result<Vec<f32>> {
+                if r.bool()? {
+                    let n = r.usize()?;
+                    ensure!(n <= 1 << 28, "a saved DeltaNet state of {n} values is too large");
+                    Ok(vec![0.0; n])
+                } else {
+                    r.vec()
+                }
+            };
+            let s = part()?;
+            Ok(LayerState::DeltaNet { s, conv: part()? })
+        }
+        t => Err(anyhow!("unknown layer kind {t} in the saved chat")),
+    }
+}
+
+/// Checks a loaded layer against a fresh one of this model.
+fn check_layer(fresh: &LayerState, got: &LayerState) -> Result<()> {
+    match (fresh, got) {
+        (LayerState::Attention { .. }, LayerState::Attention { k, v }) => ensure!(k.len() == v.len(), "saved K and V differ in length"),
+        (LayerState::DeltaNet { s: s0, conv: c0 }, LayerState::DeltaNet { s, conv }) => {
+            ensure!(s.len() == s0.len() && conv.len() == c0.len(), "saved DeltaNet state has the wrong size")
+        }
+        _ => anyhow::bail!("saved layer kind doesn't match this model"),
+    }
+    Ok(())
+}
+
+/// The most likely token and its probability.
+fn top_prob(logits: &[f32]) -> (u32, f32) {
+    let i = argmax(logits);
+    let max = logits[i];
+    let sum: f32 = logits.iter().map(|v| (v - max).exp()).sum();
+    (i as u32, 1.0 / sum)
+}
+
+/// Shortest repeated run (in tokens) that lookup drafting acts on.
+const LOOKUP_MATCH: usize = 4;
+/// With MTP on, lookup drafts only while its running rate is above this
+/// (otherwise MTP's cheaper one-token guess wins on average).
+const LOOKUP_OVER_MTP: f64 = 0.6;
+/// Tokens a paused drafter waits before trying again.
+const COOLDOWN: usize = 32;
+/// Weight of the newest result in the running acceptance rate.
+const EMA_RATE: f64 = 0.15;
+
+#[derive(Clone)]
+struct MtpCache {
+    st: LayerState,
+    len: usize,
+    pending: Vec<(u32, Vec<f32>)>,
+}
+
+/// Running acceptance rate and pause state for one drafter.
+#[derive(Debug, Clone, Copy)]
+pub struct Adapt {
+    pub min_rate: f64,
+    pub rate: f64,
+    pub cooldown: usize,
+    pub drafts: u64,
+    pub proposed: u64,
+    pub accepted: u64,
+    pub paused_tokens: u64,
+}
+
+impl Adapt {
+    fn new(min_rate: f64) -> Self {
+        // Start optimistic so the drafter gets a chance to prove itself.
+        Self { min_rate, rate: 1.0, cooldown: 0, drafts: 0, proposed: 0, accepted: 0, paused_tokens: 0 }
+    }
+
+    fn active(&self) -> bool {
+        self.cooldown == 0
+    }
+
+    /// `sample` is this draft's success in 0..=1 (what the pause rule averages).
+    fn record(&mut self, proposed: usize, accepted: usize, sample: f64) {
+        self.drafts += 1;
+        self.proposed += proposed as u64;
+        self.accepted += accepted as u64;
+        self.rate = (1.0 - EMA_RATE) * self.rate + EMA_RATE * sample;
+        if self.rate < self.min_rate {
+            self.cooldown = COOLDOWN;
+        }
+    }
+
+    /// Called once per generated token while paused.
+    fn tick(&mut self) {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            self.paused_tokens += 1;
+            if self.cooldown == 0 {
+                // Try again from just above the threshold.
+                self.rate = self.min_rate + 0.1;
+            }
+        }
+    }
+
+    fn summary(&self, name: &str) -> String {
+        let pct = if self.proposed > 0 { 100.0 * self.accepted as f64 / self.proposed as f64 } else { 0.0 };
+        format!("{name}: {} drafts, {}/{} tokens accepted ({pct:.0}%), paused for {} tokens", self.drafts, self.accepted, self.proposed, self.paused_tokens)
+    }
+}
+
+/// What one `next` call produced.
+pub struct Step {
+    /// Tokens to show, in order. All of them are already in the state.
+    pub tokens: Vec<u32>,
+    /// The model chose a stop token.
+    pub stopped: bool,
+    /// The stop token is already in the state (it was an accepted draft).
+    pub stop_fed: bool,
+}
+
+/// Drafting settings for a session.
+#[derive(Debug, Clone, Copy)]
+pub struct DraftConfig {
+    pub mtp: bool,
+    /// Pause MTP while its running acceptance is below this.
+    pub mtp_min: f64,
+    /// Longest MTP draft chain, in tokens.
+    pub mtp_depth: usize,
+    /// Add another chained MTP guess only when its top probability is at least this.
+    pub mtp_min_p: f32,
+    /// Longest lookup draft, in tokens (0 turns lookup off).
+    pub lookup: usize,
+    pub lookup_min: f64,
+}
+
+pub struct Session<'m, 'a> {
+    m: &'m Model<'a>,
+    pub st: State,
+    history: Vec<u32>,
+    mtp: Option<MtpCache>,
+    logits: Option<Vec<f32>>,
+    h_last: Option<Vec<f32>>,
+    batch: usize,
+    cfg: DraftConfig,
+    pub mtp_stats: Adapt,
+    pub lookup_stats: Adapt,
+    /// Current lookup guess length (adapts between 1 and cfg.lookup).
+    lookup_len: usize,
+}
+
+impl<'m, 'a> Session<'m, 'a> {
+    pub fn new(m: &'m Model<'a>, cfg: DraftConfig, batch: usize) -> Result<Self> {
+        ensure!(batch >= 1, "--batch must be at least 1");
+        ensure!(!cfg.mtp || m.has_mtp(), "--mtp: this model file has no MTP block (blk.{}.nextn)", m.cfg.n_layers);
+        let mtp = cfg.mtp.then(|| MtpCache { st: LayerState::Attention { k: Vec::new(), v: Vec::new() }, len: 0, pending: Vec::new() });
+        Ok(Self {
+            m,
+            st: State::new(&m.cfg),
+            history: Vec::new(),
+            mtp,
+            logits: None,
+            h_last: None,
+            batch,
+            cfg,
+            mtp_stats: Adapt::new(cfg.mtp_min),
+            lookup_stats: Adapt::new(cfg.lookup_min),
+            lookup_len: cfg.lookup.min(2),
+        })
+    }
+
+    pub fn pos(&self) -> usize {
+        self.st.pos
+    }
+
+    /// Writes the session's host-side state. The device state, if any, is
+    /// saved separately (`Accel::park` then `Accel::write_parked`).
+    pub fn save(&self, w: &mut W) -> Result<()> {
+        w.usize(self.st.pos)?;
+        w.usize(self.st.layers.len())?;
+        for l in &self.st.layers {
+            write_layer(w, l)?;
+        }
+        w.slice(&self.history)?;
+        w.bool(self.mtp.is_some())?;
+        if let Some(c) = &self.mtp {
+            write_layer(w, &c.st)?;
+            w.usize(c.len)?;
+            w.usize(c.pending.len())?;
+            for (t, h) in &c.pending {
+                w.u64(*t as u64)?;
+                w.slice(h)?;
+            }
+        }
+        for v in [&self.logits, &self.h_last] {
+            w.bool(v.is_some())?;
+            if let Some(v) = v {
+                w.slice(v)?;
+            }
+        }
+        for a in [&self.mtp_stats, &self.lookup_stats] {
+            for f in [a.min_rate, a.rate] {
+                w.f64(f)?;
+            }
+            for n in [a.cooldown as u64, a.drafts, a.proposed, a.accepted, a.paused_tokens] {
+                w.u64(n)?;
+            }
+        }
+        w.usize(self.lookup_len)
+    }
+
+    /// Reads a session written by `save`, under a new conversation id, with
+    /// this server's drafting settings. Checks that it fits model `m`.
+    pub fn load(m: &'m Model<'a>, cfg: DraftConfig, batch: usize, r: &mut R) -> Result<Self> {
+        let mut s = Self::new(m, cfg, batch)?;
+        let pos = r.usize()?;
+        let n = r.usize()?;
+        ensure!(n == s.st.layers.len(), "the saved chat has {n} layers, this model {}", s.st.layers.len());
+        for i in 0..n {
+            let l = read_layer(r).with_context(|| format!("layer {i}"))?;
+            check_layer(&s.st.layers[i], &l).with_context(|| format!("layer {i}"))?;
+            s.st.layers[i] = l;
+        }
+        s.st.pos = pos;
+        s.history = r.vec()?;
+        ensure!(s.history.len() == pos, "the saved chat has {} tokens of history at position {pos}", s.history.len());
+        let has_mtp = r.bool()?;
+        let mtp = if has_mtp {
+            let st = read_layer(r).context("MTP cache")?;
+            let len = r.usize()?;
+            let mut pending = Vec::new();
+            for _ in 0..r.usize()? {
+                let t = u32::try_from(r.u64()?).context("a pending MTP token is out of range")?;
+                pending.push((t, r.vec()?));
+            }
+            Some(MtpCache { st, len, pending })
+        } else {
+            None
+        };
+        // A chat saved without MTP can't draft with it (its MTP cache would
+        // be missing); one saved with MTP works without, by dropping it.
+        ensure!(!(cfg.mtp && mtp.is_none()), "the chat was saved without --mtp");
+        s.mtp = if cfg.mtp { mtp } else { None };
+        let mut opt = || -> Result<Option<Vec<f32>>> { Ok(if r.bool()? { Some(r.vec()?) } else { None }) };
+        s.logits = opt()?;
+        s.h_last = opt()?;
+        for a in [&mut s.mtp_stats, &mut s.lookup_stats] {
+            a.min_rate = r.f64()?;
+            a.rate = r.f64()?;
+            a.cooldown = r.usize()?;
+            a.drafts = r.u64()?;
+            a.proposed = r.u64()?;
+            a.accepted = r.u64()?;
+            a.paused_tokens = r.u64()?;
+        }
+        // The settings may have changed since; keep this server's thresholds.
+        s.mtp_stats.min_rate = cfg.mtp_min;
+        s.lookup_stats.min_rate = cfg.lookup_min;
+        s.lookup_len = r.usize()?.clamp(1, cfg.lookup.max(1));
+        Ok(s)
+    }
+
+    /// A copy under a new conversation id that continues from the same point.
+    /// On a device that holds conversation state, unpark this session's
+    /// parked state under `fork.st.id` before using the fork.
+    pub fn fork(&self) -> Self {
+        Self {
+            m: self.m,
+            st: self.st.fork(),
+            history: self.history.clone(),
+            mtp: self.mtp.clone(),
+            logits: self.logits.clone(),
+            h_last: self.h_last.clone(),
+            batch: self.batch,
+            cfg: self.cfg,
+            mtp_stats: self.mtp_stats,
+            lookup_stats: self.lookup_stats,
+            lookup_len: self.lookup_len,
+        }
+    }
+
+    fn check_sync(&self) -> Result<()> {
+        ensure!(self.history.len() == self.st.pos, "token history has {} entries but the conversation is at position {}", self.history.len(), self.st.pos);
+        if let Some(c) = &self.mtp {
+            let want = self.st.pos.saturating_sub(1);
+            ensure!(
+                c.len + c.pending.len() == want,
+                "MTP cache out of step: {} entries + {} queued, but the conversation is at position {} (expected {want})",
+                c.len,
+                c.pending.len(),
+                self.st.pos
+            );
+        }
+        Ok(())
+    }
+
+    /// Queues MTP entries for tokens just added at positions `start..`, given
+    /// their hidden states and the hidden state before them.
+    fn queue_mtp(&mut self, tokens: &[u32], hs: &[Vec<f32>], before: Option<Vec<f32>>) {
+        let Some(c) = self.mtp.as_mut() else { return };
+        for (j, &tok) in tokens.iter().enumerate() {
+            let prev = if j == 0 { before.clone() } else { Some(hs[j - 1].clone()) };
+            if let Some(h) = prev {
+                c.pending.push((tok, h));
+            }
+        }
+    }
+
+    /// Computes the queued MTP entries plus `extra`, in batches; returns the
+    /// MTP's guess and output hidden state for the last one.
+    fn mtp_draft(&mut self, extra: (u32, Vec<f32>)) -> Result<MtpOut> {
+        let c = self.mtp.as_mut().context("MTP is off")?;
+        let mut pairs = std::mem::take(&mut c.pending);
+        pairs.push(extra);
+        let n = pairs.len();
+        let mut out = None;
+        for (ci, chunk) in pairs.chunks(self.batch).enumerate() {
+            let toks: Vec<u32> = chunk.iter().map(|p| p.0).collect();
+            let hs: Vec<Vec<f32>> = chunk.iter().map(|p| p.1.clone()).collect();
+            let last = (ci + 1) * self.batch >= n;
+            out = self.m.mtp_forward(&mut c.st, c.len, &toks, &hs, last).with_context(|| format!("MTP block at index {}", c.len))?;
+            c.len += chunk.len();
+        }
+        out.context("MTP returned no logits")
+    }
+
+    /// Adds tokens to the conversation (prompt text, or a forced token), in batches.
+    pub fn feed(&mut self, tokens: &[u32]) -> Result<()> {
+        ensure!(!tokens.is_empty(), "nothing to feed");
+        for chunk in tokens.chunks(self.batch) {
+            let at = self.st.pos;
+            let (hs, _) = self.m.run_layers(&mut self.st, chunk, None).with_context(|| format!("tokens at positions {at}..{}", at + chunk.len()))?;
+            let before = self.h_last.take();
+            self.queue_mtp(chunk, &hs, before);
+            self.history.extend_from_slice(chunk);
+            self.h_last = hs.last().cloned();
+        }
+        let h = self.h_last.as_ref().context("no hidden state after feeding")?;
+        self.logits = Some(self.m.logits(h)?);
+        self.check_sync()
+    }
+
+    /// Finds the last `LOOKUP_MATCH` tokens of history + [t0] earlier on, and
+    /// returns up to `max` tokens that followed them.
+    fn lookup_draft(&self, t0: u32, max: usize) -> Vec<u32> {
+        let n = LOOKUP_MATCH;
+        let h = &self.history;
+        if max == 0 || h.len() < n {
+            return Vec::new();
+        }
+        // The pattern ends with t0, so the tail of history supplies the first n-1.
+        let mut pat: Vec<u32> = h[h.len() - (n - 1)..].to_vec();
+        pat.push(t0);
+        // Scan backwards for the most recent earlier occurrence. Position `s` is
+        // where the match starts; the draft is what followed it.
+        let last_start = h.len() - (n - 1);
+        for s in (0..last_start.saturating_sub(1)).rev() {
+            if s + n <= h.len() && h[s..s + n] == pat[..] {
+                let from = s + n;
+                let end = (from + max).min(h.len());
+                if from < end {
+                    return h[from..end].to_vec();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Produces the next token, plus any accepted draft tokens. `max_new` is how
+    /// many tokens this step may produce (at least 1).
+    pub fn next(&mut self, stop: &[u32], max_new: usize) -> Result<Step> {
+        let logits = self.logits.as_ref().context("next() before any text was fed")?;
+        let t0 = argmax(logits) as u32;
+        if stop.contains(&t0) {
+            return Ok(Step { tokens: vec![], stopped: true, stop_fed: false });
+        }
+        let room = max_new.saturating_sub(1).min(self.m.max_drafts());
+
+        // Pick a drafter: lookup when it finds a match, otherwise MTP.
+        let mut drafts: Vec<u32> = Vec::new();
+        let mut used_lookup = false;
+        let mtp_ready = self.mtp.is_some() && self.mtp_stats.active();
+        let lookup_ok = self.lookup_stats.active() && (!mtp_ready || self.lookup_stats.rate > LOOKUP_OVER_MTP);
+        if self.cfg.lookup > 0 && lookup_ok && room > 0 {
+            drafts = self.lookup_draft(t0, self.lookup_len.min(room));
+            used_lookup = !drafts.is_empty();
+        }
+        let mut t0_in_mtp = false;
+        if drafts.is_empty() && self.mtp.is_some() && self.mtp_stats.active() && room > 0 {
+            let h = self.h_last.clone().context("no hidden state to draft from")?;
+            let first = self.mtp_draft((t0, h))?;
+            drafts.push(argmax(&first.logits) as u32);
+            t0_in_mtp = true;
+            let depth = self.cfg.mtp_depth.min(room);
+            if depth > 1 {
+                self.chain_mtp(&mut drafts, first.hidden, depth)?;
+            }
+        }
+        if !used_lookup {
+            self.lookup_stats.tick();
+        }
+        if drafts.is_empty() {
+            self.mtp_stats.tick();
+            self.feed(&[t0])?;
+            return Ok(Step { tokens: vec![t0], stopped: false, stop_fed: false });
+        }
+
+        let step = self.verify(t0, &drafts, stop, t0_in_mtp)?;
+        let accepted = step.tokens.len() - 1 + usize::from(step.stop_fed);
+        if used_lookup {
+            self.lookup_stats.record(drafts.len(), accepted, accepted as f64 / drafts.len() as f64);
+            self.lookup_len = if accepted == drafts.len() { (self.lookup_len * 2).min(self.cfg.lookup) } else { (self.lookup_len / 2).max(1) };
+            self.mtp_stats.tick();
+        } else {
+            // Judge MTP by its first guess: deeper guesses are less likely by
+            // nature and are already gated by --mtp-min-p.
+            self.mtp_stats.record(drafts.len(), accepted, if accepted > 0 { 1.0 } else { 0.0 });
+        }
+        Ok(step)
+    }
+
+    /// Extends an MTP draft: each guess plus the MTP block's own output hidden
+    /// state gives the next guess. The temporary MTP cache entries are removed
+    /// afterwards, so the cache again holds only real positions.
+    fn chain_mtp(&mut self, drafts: &mut Vec<u32>, mut hidden: Vec<f32>, depth: usize) -> Result<()> {
+        let min_p = self.cfg.mtp_min_p;
+        let row = self.m.cfg.n_head_kv * self.m.cfg.head_dim;
+        let c = self.mtp.as_mut().context("MTP is off")?;
+        let real_len = c.len;
+        let mut result = Ok(());
+        while drafts.len() < depth {
+            let prev = *drafts.last().context("empty draft")?;
+            let out = match self.m.mtp_forward(&mut c.st, c.len, &[prev], std::slice::from_ref(&hidden), true) {
+                Ok(Some(o)) => o,
+                Ok(None) => break,
+                Err(e) => {
+                    result = Err(e).with_context(|| format!("chained MTP guess {}", drafts.len() + 1));
+                    break;
+                }
+            };
+            c.len += 1;
+            let (tok, p) = top_prob(&out.logits);
+            if p < min_p {
+                break;
+            }
+            drafts.push(tok);
+            hidden = out.hidden;
+        }
+        // Remove the chained steps' cache entries, even after an error.
+        if let LayerState::Attention { k, v } = &mut c.st {
+            k.truncate(real_len * row);
+            v.truncate(real_len * row);
+        }
+        c.len = real_len;
+        result
+    }
+
+    /// Runs `[t0, drafts...]` in one pass and keeps t0 plus the longest run of
+    /// drafts the main model agrees with (ending early at a stop token).
+    /// `t0_in_mtp`: the MTP entry for t0 was already computed while drafting.
+    fn verify(&mut self, t0: u32, drafts: &[u32], stop: &[u32], t0_in_mtp: bool) -> Result<Step> {
+        let p = self.st.pos;
+        let mut toks = Vec::with_capacity(drafts.len() + 1);
+        toks.push(t0);
+        toks.extend_from_slice(drafts);
+        let before = self.h_last.take();
+        let (hs, cp) = self.m.run_layers(&mut self.st, &toks, Some(0)).with_context(|| format!("verifying {} draft token(s) at position {p}", drafts.len()))?;
+        let ls = self.m.logits_batch(&hs)?;
+        ensure!(hs.len() == toks.len() && ls.len() == toks.len(), "verification returned {} hidden states and {} logits for {} tokens", hs.len(), ls.len(), toks.len());
+
+        // j = number of drafts accepted; stop at the first stop token.
+        let mut j = 0;
+        let mut hit_stop = false;
+        while j < drafts.len() && argmax(&ls[j]) as u32 == drafts[j] {
+            j += 1;
+            if stop.contains(&drafts[j - 1]) {
+                hit_stop = true;
+                break;
+            }
+        }
+        let kept = &toks[..=j];
+        if j < drafts.len() {
+            let keep_to = p + j + 1;
+            if cp.restores(keep_to) {
+                // The checkpoint holds the state right after the last kept token.
+                self.m.rollback(&mut self.st, cp, keep_to).with_context(|| format!("rolling back rejected drafts to position {keep_to}"))?;
+            } else {
+                // Undo everything after t0, then re-run the accepted drafts to
+                // rebuild the state. Their hidden states and logits from this
+                // pass stay valid.
+                self.m.rollback(&mut self.st, cp, p + 1).with_context(|| format!("rolling back rejected drafts at position {}", p + 1))?;
+                if j > 0 {
+                    self.m.run_layers(&mut self.st, &drafts[..j], None).with_context(|| format!("re-running {j} accepted draft token(s)"))?;
+                }
+            }
+        }
+        ensure!(self.st.pos == p + j + 1, "after verification the conversation is at position {}, expected {}", self.st.pos, p + j + 1);
+        if t0_in_mtp {
+            self.queue_mtp(&kept[1..], &hs[1..=j], Some(hs[0].clone()));
+        } else {
+            self.queue_mtp(kept, &hs[..=j], before);
+        }
+        self.history.extend_from_slice(kept);
+        self.h_last = Some(hs[j].clone());
+        self.logits = Some(ls.into_iter().nth(j).ok_or_else(|| anyhow!("missing logits for position {j}"))?);
+        self.check_sync()?;
+
+        let mut tokens = kept.to_vec();
+        if hit_stop {
+            tokens.pop();
+        }
+        Ok(Step { tokens, stopped: hit_stop, stop_fed: hit_stop })
+    }
+
+    /// One-line drafting summary, if any drafter is on.
+    pub fn draft_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.mtp.is_some() {
+            parts.push(self.mtp_stats.summary("MTP"));
+        }
+        if self.cfg.lookup > 0 {
+            parts.push(self.lookup_stats.summary("lookup"));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapt_pauses_below_threshold_and_resumes() {
+        let mut a = Adapt::new(0.65);
+        for _ in 0..30 {
+            a.record(1, 0, 0.0);
+            if !a.active() {
+                break;
+            }
+        }
+        assert!(!a.active(), "should pause after repeated rejections");
+        for _ in 0..COOLDOWN {
+            a.tick();
+        }
+        assert!(a.active(), "should resume after the cooldown");
+        assert!(a.rate > a.min_rate);
+    }
+
+    #[test]
+    fn adapt_stays_on_when_accepting() {
+        let mut a = Adapt::new(0.65);
+        for _ in 0..100 {
+            a.record(1, 1, 1.0);
+        }
+        assert!(a.active());
+        assert_eq!(a.accepted, 100);
+    }
+}

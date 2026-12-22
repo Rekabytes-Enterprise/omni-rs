@@ -1,0 +1,9 @@
+```python
+from collections import Counter
+
+def top_k_frequent(words, k):
+    counts = Counter(words)
+    return sorted(counts, key=lambda w: (-counts[w], w))[:k]
+```
+
+The function counts word frequencies with `Counter`, then sorts by descending frequency and ascending alphabetical order using a tuple key, and finally slices the first `k` results.

@@ -1,0 +1,232 @@
+//! CPU maths: dequantization, matvec dispatch, norms and activations.
+//!
+//! Matrices follow ggml layout: a weight with dims [cols, rows] stores `rows`
+//! rows of `cols` values each, and `matvec` computes out[r] = sum_c W[r][c] * x[c].
+//! Q8_0 products go to the SIMD kernels in `q8`.
+
+use anyhow::{bail, Result};
+use half::{bf16, f16};
+
+use crate::gguf::GgmlType;
+
+pub const Q8_0_BLOCK: usize = 32;
+pub const Q8_0_BYTES: usize = 34;
+
+/// Dequantises one row of Q8_0 data: per block, an f16 scale and 32 int8 values.
+pub fn dequant_q8_0(src: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(src.len() / Q8_0_BYTES * Q8_0_BLOCK, out.len());
+    for (blk, o) in src.chunks_exact(Q8_0_BYTES).zip(out.chunks_exact_mut(Q8_0_BLOCK)) {
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        for (q, v) in blk[2..].iter().zip(o.iter_mut()) {
+            *v = d * (*q as i8) as f32;
+        }
+    }
+}
+
+/// Reads one row of a weight of any supported dense or Q8_0 type into f32.
+pub fn row_to_f32(ty: GgmlType, data: &[u8], cols: usize, row: usize, out: &mut [f32]) -> Result<()> {
+    match ty {
+        GgmlType::F32 => {
+            let b = &data[row * cols * 4..(row + 1) * cols * 4];
+            for (o, c) in out.iter_mut().zip(b.chunks_exact(4)) {
+                *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        GgmlType::F16 => {
+            let b = &data[row * cols * 2..(row + 1) * cols * 2];
+            for (o, c) in out.iter_mut().zip(b.chunks_exact(2)) {
+                *o = f16::from_le_bytes([c[0], c[1]]).to_f32();
+            }
+        }
+        GgmlType::BF16 => {
+            let b = &data[row * cols * 2..(row + 1) * cols * 2];
+            for (o, c) in out.iter_mut().zip(b.chunks_exact(2)) {
+                *o = bf16::from_le_bytes([c[0], c[1]]).to_f32();
+            }
+        }
+        GgmlType::Q8_0 => {
+            let rb = cols / Q8_0_BLOCK * Q8_0_BYTES;
+            dequant_q8_0(&data[row * rb..(row + 1) * rb], out);
+        }
+        GgmlType::Q4K => {
+            let rb = cols / crate::kquant::QK_K * crate::kquant::Q4K_BYTES;
+            crate::kquant::dequant_q4k(&data[row * rb..(row + 1) * rb], out);
+        }
+        GgmlType::Q6K => {
+            let rb = cols / crate::kquant::QK_K * crate::kquant::Q6K_BYTES;
+            crate::kquant::dequant_q6k(&data[row * rb..(row + 1) * rb], out);
+        }
+        t => bail!("row_to_f32: {t:?} not implemented yet"),
+    }
+    Ok(())
+}
+
+/// out = W x, split across threads by rows.
+pub fn matvec(ty: GgmlType, w: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
+    if x.len() != cols || out.len() != rows {
+        bail!("matvec shape: W {rows}x{cols}, x {}, out {}", x.len(), out.len());
+    }
+    match ty {
+        GgmlType::Q8_0 => crate::q8::matvec(w, rows, cols, x, out)?,
+        GgmlType::Q4K | GgmlType::Q6K => {
+            let y = crate::kquant::matmul(ty == GgmlType::Q6K, w, rows, cols, std::slice::from_ref(&x.to_vec()))?;
+            out.copy_from_slice(&y[0]);
+        }
+        GgmlType::F32 if (w.as_ptr() as usize).is_multiple_of(4) && w.len() == rows * cols * 4 => {
+            // SAFETY: the pointer is 4-byte aligned and the slice holds exactly
+            // rows*cols f32 values in little-endian order (x86 and ARM are LE).
+            let wf = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const f32, rows * cols) };
+            use rayon::prelude::*;
+            out.par_iter_mut().enumerate().with_min_len(32).for_each(|(r, o)| {
+                *o = wf[r * cols..(r + 1) * cols].iter().zip(x).map(|(a, b)| a * b).sum();
+            });
+        }
+        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => {
+            let mut row = vec![0.0f32; cols];
+            for (r, o) in out.iter_mut().enumerate() {
+                row_to_f32(ty, w, cols, r, &mut row)?;
+                *o = row.iter().zip(x).map(|(a, b)| a * b).sum();
+            }
+        }
+        t => bail!("matvec: {t:?} not implemented yet"),
+    }
+    Ok(())
+}
+
+/// RMSNorm: x / rms(x) * w. The GGUF stores w ready to multiply (measured: the
+/// weights are centred near 1).
+pub fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ms + eps).sqrt();
+    for ((o, v), g) in out.iter_mut().zip(x).zip(w) {
+        *o = v * inv * g;
+    }
+}
+
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// gate <- silu(gate) * up
+pub fn swiglu(gate: &mut [f32], up: &[f32]) {
+    for (g, u) in gate.iter_mut().zip(up) {
+        *g = silu(*g) * u;
+    }
+}
+
+pub fn softmax(x: &mut [f32]) {
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for v in x.iter_mut() {
+        *v = (*v - max).exp();
+        sum += *v;
+    }
+    for v in x.iter_mut() {
+        *v /= sum;
+    }
+}
+
+pub fn l2norm(x: &mut [f32], eps: f32) {
+    let n = x.iter().map(|v| v * v).sum::<f32>().sqrt().max(eps);
+    for v in x.iter_mut() {
+        *v /= n;
+    }
+}
+
+/// NeoX-style RoPE on the first `rot_dims` values of one head (pairs i, i + rot_dims/2).
+pub fn rope(head: &mut [f32], pos: usize, rot_dims: usize, base: f32) {
+    let half = rot_dims / 2;
+    for i in 0..half {
+        let theta = pos as f32 * base.powf(-(2.0 * i as f32) / rot_dims as f32);
+        let (s, c) = theta.sin_cos();
+        let (a, b) = (head[i], head[i + half]);
+        head[i] = a * c - b * s;
+        head[i + half] = a * s + b * c;
+    }
+}
+
+pub fn argmax(x: &[f32]) -> usize {
+    x.iter().enumerate().fold((0, f32::NEG_INFINITY), |m, (i, &v)| if v > m.1 { (i, v) } else { m }).0
+}
+
+#[cfg(test)]
+pub(crate) fn quantize_q8_0(x: &[f32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for blk in x.chunks_exact(Q8_0_BLOCK) {
+        let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend(f16::from_f32(d).to_le_bytes());
+        out.extend(blk.iter().map(|v| (v * id).round() as i8 as u8));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f32, b: f32, tol: f32) -> bool {
+        (a - b).abs() <= tol * (1.0 + b.abs())
+    }
+
+    #[test]
+    fn q8_0_roundtrip() {
+        let x: Vec<f32> = (0..64).map(|i| (i as f32 - 31.5) / 10.0).collect();
+        let q = quantize_q8_0(&x);
+        assert_eq!(q.len(), 2 * Q8_0_BYTES);
+        let mut y = vec![0.0; 64];
+        dequant_q8_0(&q, &mut y);
+        for (a, b) in x.iter().zip(&y) {
+            assert!(close(*a, *b, 0.01), "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn matvec_q8_0_matches_f32() {
+        let (rows, cols) = (37, 96);
+        let w: Vec<f32> = (0..rows * cols).map(|i| ((i * 7919) % 101) as f32 / 50.0 - 1.0).collect();
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.37).sin()).collect();
+        let q = quantize_q8_0(&w);
+        let mut out = vec![0.0; rows];
+        matvec(GgmlType::Q8_0, &q, rows, cols, &x, &mut out).unwrap();
+        for r in 0..rows {
+            let exact: f32 = (0..cols).map(|c| w[r * cols + c] * x[c]).sum();
+            assert!(close(out[r], exact, 0.02), "row {r}: {} vs {exact}", out[r]);
+        }
+    }
+
+    #[test]
+    fn rmsnorm_unit_weight_gives_unit_rms() {
+        let x = [1.0, -2.0, 3.0, -4.0];
+        let mut o = [0.0; 4];
+        rmsnorm(&x, &[1.0; 4], 0.0, &mut o);
+        let rms = (o.iter().map(|v| v * v).sum::<f32>() / 4.0).sqrt();
+        assert!(close(rms, 1.0, 1e-5));
+    }
+
+    #[test]
+    fn softmax_sums_to_one() {
+        let mut x = [1.0, 2.0, 3.0, 1000.0];
+        softmax(&mut x);
+        assert!(close(x.iter().sum(), 1.0, 1e-6));
+        assert_eq!(argmax(&x), 3);
+    }
+
+    #[test]
+    fn rope_keeps_length_and_is_identity_at_zero() {
+        let mut h: Vec<f32> = (0..8).map(|i| i as f32 + 1.0).collect();
+        let orig = h.clone();
+        rope(&mut h, 0, 4, 1e7);
+        assert_eq!(h, orig);
+        rope(&mut h, 5, 4, 1e7);
+        let n0: f32 = orig[..4].iter().map(|v| v * v).sum();
+        let n1: f32 = h[..4].iter().map(|v| v * v).sum();
+        assert!(close(n0, n1, 1e-5));
+        assert_eq!(&h[4..], &orig[4..]);
+    }
+}
