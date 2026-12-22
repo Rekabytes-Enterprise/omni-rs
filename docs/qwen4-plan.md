@@ -74,14 +74,16 @@ so phase 2 measures the error first.
 Each phase ends with a check against llama.cpp on the same file, then a stop.
 
 1. **Loader and config. Done 2026-12-23.** `omni inspect` and `omni plan` accept the Qwen4 file. Results below.
-2. **CPU reference.** A slow, correct forward pass. Check: logits match llama.cpp on a few short prompts.
-3. **GPU kernels, dense attention.** Hyper-connections, DeltaNet gate, n-gram layer, 8-bit KV cache in pages.
+2. **CPU reference.** A slow, correct forward pass, with the n-gram table read from the SSD. Check: logits match
+   llama.cpp on a few short prompts. Then run Magnitude on the same file to get a speed target for this card.
+3. **GPU kernels, dense attention.** Hyper-connections, DeltaNet gate, n-gram layer with its row cache, 8-bit KV
+   cache in pages.
    Check: each kernel against the CPU reference, then the full pass, with contexts up to 2,048 tokens.
 4. **Sparse attention and long prompts.** Block selection, then reading prompts layer by layer. Check: picked
    blocks equal the CPU reference, layer-by-layer reading gives the same logits as small batches, then planted
    facts are found in prompts of 32K and 128K tokens.
 5. **Speed.** Expert cache on Qwen4, KV pages and experts sharing VRAM, checkpoints inside long prompts, kernel
-   profiling, then MTP.
+   profiling, measured CPU/GPU split, MTP with cheaper drafting, then expert prediction.
 6. **Server.** The Qwen4 chat template and tool-call format, then the systemd service.
 
 Speed is not known yet. The earlier 35B ran at 34 to 41 tokens/s here. Qwen4 has the same expert load plus
@@ -134,6 +136,33 @@ the last is estimated from Magnitude's format (32-value groups, each with a 16-b
 - *KV cache in RAM.* Keep only the block index in VRAM (84 MB at 128K) and copy the selected tokens over PCIe:
   about 22 MB per token in 8 bits, or 0.9 ms at 25 GB/s. That would leave about 70 experts in VRAM at any length.
   Reading prompts this way may be slow, because every prompt token selects its own blocks.
+
+## Other ideas from Magnitude
+
+Found by comparing the two codebases on 2026-12-23. Omni takes the ideas and writes its own code: Magnitude's
+kernels depend on its own compiler. Speeds below were measured with the older older 35B, not Qwen4.
+
+1. **N-gram table on the SSD (phases 2 and 3).** The table is 11.5 GB and doesn't fit in the RAM budget beside the
+   experts. Each token needs 16 rows of 72 bytes.
+   - Phase 2 reads rows straight from the file.
+   - Phase 3 keeps recently used rows in RAM, and reads a prompt group's rows before the group reaches layer 1.
+   - Check: values equal a direct read of the file. Measure the time spent waiting for rows on a long prompt.
+2. **Measured CPU/GPU split (phase 5).** An expert missing from VRAM can be computed by the CPU, or copied to the
+   GPU and computed there. `--stream-gb` already chooses between them with fixed costs. Measure the costs at start
+   instead, then pick the split where the slower side finishes first.
+   - CPU experts took 12.5 ms of about 29 ms per token. The fixed-cost version gained 3 to 6%, so expect little.
+   - Check: faster than fixed costs on both 500-token test prompts, by more than the usual spread of 2 tokens/s.
+3. **Cheaper drafting (phase 5).** The chain of MTP guesses stays on the GPU, with no trip to the CPU between
+   guesses. While reading a prompt, the MTP block only writes the state it needs later and computes no guesses.
+   - Limit: checking 2 tokens needs about twice the missing experts, and this doesn't change that.
+   - Check: output equals plain decoding with the expert cache frozen, and prompts read as fast as without MTP.
+4. **Expert prediction (phase 5, last).** Rank experts by expected use, from routing history and from the experts
+   that guessed tokens would need, and load them early.
+   - The current policy hits 67 to 72% at 70 experts per layer. The best possible is 88 to 89%.
+   - Test it in `omni cache-sim` first, then for real. A policy that won in the simulator before ran 1 to 2
+     tokens/s slower, so only the real run decides.
+
+Not taken: automatic kernel tuning and other GPU makers (Omni targets one card), and parallel requests (for now).
 
 ## Phase 1 results
 
