@@ -65,9 +65,11 @@ format, Q4_K. The unsloth UD-Q4_K_M file also needs IQ4_XS and Q5_K kernels, so 
 | `head_norm_rope`, `attn_gate`: norm, rotation and output gate of attention heads | done |
 | `kv_store`, `attn_gqa_paged`: 8-bit KV cache in pages | done |
 | `moe_gate_up`, `moe_down` with Q8_0 shared experts, `moe_sum` | done |
-| `qsa_pool`: average, norm and rotate finished blocks | new |
-| `qsa_score` and `qsa_topk`: score blocks, keep 512 | new |
-| `attn_gqa_*` reading a list of cells, not a range | new variant |
+| `qsa_pool`: average, norm and rotate finished blocks | done |
+| `gemm` with `relu4`, `qsa_pick`: score blocks, keep 512 | done |
+| `attn_gqa_picked`: attention over a list of blocks, not a range | done |
+| `gemm`: matrix products for many tokens at once, any weight type | done |
+| `moe_act`, `moe_add`: experts for a whole group of tokens | done |
 | `ple_gate`, `ple_conv`: n-gram gate and dilated convolution | done |
 
 BF16 matrices are converted to Q8_0 when loading, to reuse `matmul_q8_0`. This changes the numbers slightly,
@@ -82,9 +84,9 @@ Each phase ends with a check, then a stop. The CPU reference from phase 2 is wha
    read from the SSD. It matches Qwen's code on a small random model. Results below.
 3. **GPU kernels, dense attention. Done 2026-12-23.** `omni generate --gpu` runs the whole model, for texts of up to
    2,048 tokens. The code is in `src/cuda/qwen4.rs`. Results below.
-4. **Sparse attention and long prompts.** Block selection, then reading prompts layer by layer. Check: picked
+4. **Sparse attention and long prompts. Code written 2026-12-24, 128K check still open.** Block selection, then reading prompts layer by layer. Check: picked
    blocks equal the CPU reference, layer-by-layer reading gives the same logits as small batches, then planted
-   facts are found in prompts of 32K and 128K tokens.
+   facts are found in prompts of 32K and 128K tokens. Results below.
 5. **Speed.** Expert cache on Qwen4, KV pages and experts sharing VRAM, checkpoints inside long prompts, kernel
    profiling, measured CPU/GPU split, MTP with cheaper drafting, then expert prediction.
 6. **Server.** The Qwen4 chat template and tool-call format, then the systemd service.
@@ -272,3 +274,41 @@ file cache, so a cold start can be slower.
 Not covered yet: chat and the server (they need to save and restore Qwen4's state), drafting, and the hot-expert list.
 The older models share changed kernels (`dn_conv`, `dn_step`, `rmsnorm_rows`, the attention body and the expert kernels).
 Their variant of `dn_step` has its own test, but no older model is left on this machine for a full run.
+
+## Phase 4 results (not finished)
+
+**Open.** The 128K run stopped after about 94,000 tokens on 2026-12-24, because the graphics card dropped off the PCIe
+bus (Xid 79 in the kernel log). The driver says the machine needs a reboot before the card can be used again. The
+cause isn't known. Two checks still have to run once the card is back:
+
+- The planted-fact prompt of about 128K tokens.
+- `omni reference --compare-gpu` on a text of over 2,048 tokens, which compares the real weights with the reference.
+
+**What works on the random test model.** The blocks the GPU picks are exactly the reference's, also with many equal
+scores. Experts run for a group of up to 2,048 tokens differ from the reference by about 1e-5, whether they are in
+VRAM or not. Over 4,300 tokens, 6 tokens differ by more than 0.1% when read in groups and 5 when read 33 at a time,
+at most by 2.3%. The likely cause is two blocks that score almost the same, where rounding decides which one gets in.
+
+**Planted facts.** `~/.cache/omni-ref/long/make.py` builds a prompt from the READMEs of Rust crates, hides five facts at
+3, 27, 50, 76 and 96% of the text, and asks for all five at the end.
+
+| Prompt | Facts found | Reading, tokens/s |
+|---|---|---|
+| 7,689 tokens | 5 of 5 | 442 |
+| 30,365 tokens | 5 of 5 | 468 |
+| about 128,000 tokens | not finished | not measured |
+
+These runs had the model's files in RAM already, 8.2 GB of VRAM and 4 threads. The first 8K run after a pause read
+at 211 tokens/s, with groups of 2,048, because it had to wait for the disk.
+
+**How a prompt is read.** Groups of 4,096 tokens go through one layer at a time. Experts that aren't in VRAM pass
+through a small ring there, 8 at a time, and each is copied once per group. Inputs of fewer than 64 tokens still use
+the CPU for missing experts. That limit is an estimate, not a measurement.
+
+**Time per prompt token** in the 30K run: experts 0.95 ms, DeltaNet 0.46, hyper-connections 0.39, attention 0.31.
+
+**Memory.** At most 8.07 of 8.22 GB of VRAM and 13.9 GB of RAM in the 30K run, with 66 experts per layer. At a limit
+of 131,072 tokens there is room for 51, because the whole KV cache is reserved at the start.
+
+**Writing** after these prompts ran at 24 to 29 tokens/s, over 53 tokens. Phase 3 measured 35 to 42 on other texts.
+How much of the difference comes from the new code still has to be measured.

@@ -638,7 +638,7 @@ fn run_model(
     let stop = stop_tokens(&m, &tok)?;
     let close = tok.encode("<|im_end|>\n")?;
     let newline = tok.encode("\n")?;
-    let (dcfg, batch) = (exp.drafts(moe), exp.batch);
+    let (dcfg, batch) = (exp.drafts(moe), exp.batch());
     let new_session = || Session::new(&m, dcfg, batch);
     let fingerprint = std::fs::metadata(path).with_context(|| format!("reading the size of {}", path.display()))?.len();
     let mut slots = Slots { list: Vec::new(), active: None, setup: None, keep, accel: m.accel, dir: path.with_extension("chats"), fingerprint, dirty: false };

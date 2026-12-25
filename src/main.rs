@@ -342,8 +342,9 @@ struct ExpArgs {
     #[arg(long)]
     trace: bool,
     /// Prompt tokens processed together (each weight is read once per batch).
-    #[arg(long, default_value_t = 32)]
-    batch: usize,
+    /// Default: 2048 for Qwen4, 32 for other models.
+    #[arg(long)]
+    batch: Option<usize>,
     /// Print where the time went (GPU and CPU products, DeltaNet, attention).
     #[arg(long)]
     profile: bool,
@@ -388,6 +389,10 @@ struct ExpArgs {
 }
 
 impl ExpArgs {
+    fn batch(self) -> usize {
+        self.batch.unwrap_or(32)
+    }
+
     fn drafts(self, moe: bool) -> DraftConfig {
         let (depth, min) = self.mtp_defaults(moe);
         DraftConfig { mtp: self.mtp, mtp_min: min, mtp_depth: depth, mtp_min_p: self.mtp_min_p, lookup: self.lookup, lookup_min: self.lookup_min }
@@ -436,7 +441,7 @@ fn main() -> Result<()> {
         Cmd::Top { model, text, n, exp, gpu, cpu } => {
             setup_cpu(&cpu)?;
             if is_qwen4(&model)? {
-                return qwen4_gpu(&model, &text, Predict { top: n, max_tokens: 0, batch: exp.batch, score: false, limit: 0 }, exp, gpu);
+                return qwen4_gpu(&model, &text, Predict { top: n, max_tokens: 0, batch: exp.batch(), score: false, limit: 0 }, exp, gpu);
             }
             top(&model, &text, n, exp, gpu)
         }
@@ -449,7 +454,7 @@ fn main() -> Result<()> {
             };
             if is_qwen4(&model)? {
                 let text = if raw { prompt } else { chat_turn_text(&prompt, think) };
-                return qwen4_gpu(&model, &text, Predict { top: 0, max_tokens, batch: exp.batch, score: false, limit: 0 }, exp, gpu);
+                return qwen4_gpu(&model, &text, Predict { top: 0, max_tokens, batch: exp.batch(), score: false, limit: 0 }, exp, gpu);
             }
             generate(&model, &prompt, max_tokens, think, raw, exp, gpu)
         }
@@ -799,6 +804,7 @@ fn qwen4_gpu(path: &std::path::Path, text: &str, mut o: Predict, exp: ExpArgs, g
     let file: &'static GgufFile = Box::leak(Box::new(GgufFile::open(path)?));
     let context = g.ctx.min(omni::cuda::qwen4::max_context(file)?);
     o.limit = context;
+    o.batch = exp.batch.unwrap_or(omni::cuda::qwen4::GROUP);
     let t0 = Instant::now();
     let mut m = Qwen4Gpu::new(file, qwen4_options(&g, context, exp.profile))?;
     eprintln!("[Qwen4 on the GPU: {} of {} experts per layer in VRAM, up to {context} tokens; ready in {:.1} s]", m.experts_per_layer, m.cfg.n_expert, t0.elapsed().as_secs_f64());
@@ -848,12 +854,12 @@ fn qwen4_gpu(_: &std::path::Path, _: &str, _: Predict, _: ExpArgs, _: GpuArgs) -
 /// the reference's input, then the whole model.
 #[cfg(feature = "cuda")]
 fn compare_qwen4(path: &std::path::Path, text: &str, batch: usize) -> Result<()> {
-    use omni::cuda::qwen4::{max_context, Options, MAX_BATCH};
+    use omni::cuda::qwen4::{max_context, Options, GROUP};
     use omni::ops::{argmax, softmax};
-    anyhow::ensure!((1..=MAX_BATCH).contains(&batch), "--batch must be between 1 and {MAX_BATCH}");
+    anyhow::ensure!((1..=GROUP).contains(&batch), "--batch must be between 1 and {GROUP}");
     let file: &'static GgufFile = Box::leak(Box::new(GgufFile::open(path)?));
     let ids = Tokenizer::from_header(&file.header)?.encode(text)?;
-    let context = max_context(file)?;
+    let context = max_context(file)?.min(ids.len());
     let r = Reference::new(file)?.round_like_gpu()?;
     let mut m = Qwen4Gpu::new(file, Options { vram: 8_200_000_000, context, experts: None, profile: false })?;
     let layers = r.cfg.n_layers;
@@ -944,7 +950,7 @@ fn top(path: &std::path::Path, text: &str, n: usize, exp: ExpArgs, g: GpuArgs) -
     m.accel = gpu.as_deref();
     let ids = tok.encode(text)?;
     let mut st = State::new(&m.cfg);
-    let mut p = prefill(&m, &mut st, &ids, exp.batch)?;
+    let mut p = prefill(&m, &mut st, &ids, exp.batch())?;
     omni::ops::softmax(&mut p);
     let mut order: Vec<usize> = (0..p.len()).collect();
     order.sort_unstable_by(|&a, &b| p[b].total_cmp(&p[a]));
@@ -970,8 +976,8 @@ fn generate(path: &std::path::Path, prompt: &str, max_tokens: usize, think: bool
     let text = if raw { prompt.to_string() } else { chat_turn_text(prompt, think) };
     let stop = if raw { m.cfg.eos_token.into_iter().collect() } else { stop_tokens(&m, &tok)? };
     let ids = tok.encode(&text)?;
-    let mut sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch)?;
-    feed_prompt(&mut sess, &ids, exp.batch)?;
+    let mut sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch())?;
+    feed_prompt(&mut sess, &ids, exp.batch())?;
     if exp.profile {
         eprintln!("[profile, prompt] {}", m.profile.summary());
         m.profile.reset();
@@ -1014,7 +1020,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
         if exp.mtp { "on" } else { "off" },
         if exp.lookup > 0 { format!("up to {} tokens", exp.lookup) } else { "off".to_string() }
     );
-    let mut sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch)?;
+    let mut sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch())?;
     let mut turn = 0;
     let mut lines = stdin.lock().lines();
     loop {
@@ -1029,7 +1035,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
             "" => continue,
             "/exit" | "/quit" => break,
             "/reset" => {
-                sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch)?;
+                sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch())?;
                 turn = 0;
                 eprintln!("[conversation cleared]");
                 continue;
@@ -1043,7 +1049,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
         let result = (|| -> Result<(usize, f64)> {
             let ids = tok.encode(&chat_turn_text(msg, think))?;
             eprintln!("[turn {turn}: {} tokens already in the cache, {} new]", sess.pos(), ids.len());
-            feed_prompt(&mut sess, &ids, exp.batch)?;
+            feed_prompt(&mut sess, &ids, exp.batch())?;
             let (n, secs, stop_fed) = respond(&mut sess, &tok, max_tokens, &stop)?;
             // Close the assistant's turn so the next message continues the same
             // conversation. An accepted MTP draft may have fed <|im_end|> already.
@@ -1061,7 +1067,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
                 // rather than continue from something inconsistent.
                 eprintln!("[turn {turn} failed: {e:#}]");
                 eprintln!("[the conversation was cleared so the next message starts fresh]");
-                sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch)?;
+                sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch())?;
                 turn = 0;
             }
         }
@@ -1109,7 +1115,7 @@ fn prefill_check(path: &std::path::Path, text: &str, exp: ExpArgs, g: GpuArgs) -
     drop(a);
     m.profile.reset();
     let mut b = State::new(&m.cfg);
-    let l = prefill(&m, &mut b, &ids, exp.batch)?;
+    let l = prefill(&m, &mut b, &ids, exp.batch())?;
     if exp.profile {
         eprintln!("[profile, batched] {}", m.profile.summary());
     }
@@ -1124,7 +1130,7 @@ fn prefill_check(path: &std::path::Path, text: &str, exp: ExpArgs, g: GpuArgs) -
         o
     };
     let (ta, tb) = (top(&la), top(&lb));
-    println!("tokens: {}   batch: {}", ids.len(), exp.batch);
+    println!("tokens: {}   batch: {}", ids.len(), exp.batch());
     println!("last-token logits differ by {diff:.1e} of the largest; top 5 the same: {}", ta == tb);
     println!("next 16 tokens the same: {}  ({:?})", ga == gb, tok.decode(&gb)?);
     anyhow::ensure!(ta == tb && ga == gb, "batched and one-at-a-time processing disagree");

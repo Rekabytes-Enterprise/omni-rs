@@ -2,7 +2,7 @@
 
 A Rust inference engine for local LLMs, with its own CUDA kernels. It targets **Qwen4-35B-A3B** on an RTX 3060 Ti (8 GB) with 32 GB of RAM.
 
-**Status:** Qwen4 (`qwen4exp`) runs on the GPU with `omni generate --gpu --vram-gb 8.2` and `omni top --gpu`, for texts of up to 2,048 tokens. `omni reference` runs it on the CPU, which is slow and meant for checking. Chat, the server and longer texts are next. The plan and the list of kernels are in [docs/qwen4-plan.md](docs/qwen4-plan.md). The engine runs the older `qwen35` and `qwen35moe` architectures.
+**Status:** Qwen4 (`qwen4exp`) runs on the GPU with `omni generate --gpu --vram-gb 8.2` and `omni top --gpu`, with sparse attention for long texts (tested up to 30,000 tokens so far). `omni reference` runs it on the CPU, which is slow and meant for checking. Chat and the server are next. The plan and the list of kernels are in [docs/qwen4-plan.md](docs/qwen4-plan.md). The engine runs the older `qwen35` and `qwen35moe` architectures.
 
 Omni began as a copy of `earlier-engine` on 2026-12-23. All measurements below come from that engine, with the older models.
 

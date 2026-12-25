@@ -48,7 +48,7 @@ impl Rows {
         Rows { dim: self.dim, data: self.data[self.data.len() - self.dim..].to_vec() }
     }
 
-    fn row_mut(&mut self, t: usize) -> &mut [f32] {
+    pub(crate) fn row_mut(&mut self, t: usize) -> &mut [f32] {
         &mut self.data[t * self.dim..(t + 1) * self.dim]
     }
 
@@ -200,7 +200,7 @@ impl<'a> Reference<'a> {
         Ok(out)
     }
 
-    fn mul(&self, name: &str, x: &Rows) -> Result<Rows> {
+    pub(crate) fn mul(&self, name: &str, x: &Rows) -> Result<Rows> {
         self.mul_slice(name, 0, x)
     }
 
@@ -240,7 +240,7 @@ impl<'a> Reference<'a> {
     }
 
     /// RMSNorm over groups of `size` values. `w` covers one group or all of them.
-    fn norm(&self, name: &str, x: &Rows, size: usize) -> Result<Rows> {
+    pub(crate) fn norm(&self, name: &str, x: &Rows, size: usize) -> Result<Rows> {
         let w = self.vector(name)?;
         ensure!((w.len() == size || w.len() == x.dim) && x.dim.is_multiple_of(size), "{name} has {} weights for {} values", w.len(), x.dim);
         let mut out = Rows::zeros(x.len(), x.dim);
@@ -254,7 +254,7 @@ impl<'a> Reference<'a> {
     }
 
     /// Rotates the first `rope_dims` values of a head.
-    fn rope(&self, head: &mut [f32], pos: usize) {
+    pub(crate) fn rope(&self, head: &mut [f32], pos: usize) {
         let (d, half) = (self.cfg.rope_dims, self.cfg.rope_dims / 2);
         for i in 0..half {
             let freq = 1.0 / self.cfg.rope_base.powf((2 * i) as f32 / d as f32);
@@ -395,6 +395,9 @@ impl<'a> Reference<'a> {
                 open.chunks_exact(id).for_each(|r| mean.data.iter_mut().zip(r).for_each(|(m, v)| *m += v / block as f32));
                 let mut key = self.norm(&n("indexer.k_norm"), &mean, id)?;
                 self.rope(&mut key.data, pos0 + t + 1 - block);
+                if self.kv8 {
+                    key.data.iter_mut().for_each(|v| *v = half::f16::from_f32(*v).to_f32());
+                }
                 index.extend_from_slice(&key.data);
                 open.clear();
             }
@@ -424,7 +427,7 @@ impl<'a> Reference<'a> {
 
     /// The cached tokens a token reads, when `seen` tokens are in the cache with
     /// it: the best-scoring finished blocks, and all of the unfinished one.
-    fn select(&self, query: &[f32], index: &[f32], seen: usize) -> Result<Vec<usize>> {
+    pub(crate) fn select(&self, query: &[f32], index: &[f32], seen: usize) -> Result<Vec<usize>> {
         let (block, id) = (self.q.indexer_block, self.q.indexer_head_dim);
         let (done, budget) = (seen / block, self.q.indexer_top_k / block);
         let mut blocks: Vec<usize> = (0..done).collect();

@@ -59,8 +59,8 @@ fn metadata() -> std::collections::BTreeMap<String, Value> {
         ("hyper_connection.count", 4),
         ("hyper_connection.low_rank", 32),
         ("attention.indexer.head_count", 4),
-        ("attention.indexer.key_length", 64),
-        ("attention.indexer.top_k", 2048),
+        ("attention.indexer.key_length", 128),
+        ("attention.indexer.top_k", 256),
         ("ple.ngram_size", 3),
         ("ple.heads_per_ngram", 2),
         ("ple.conv_kernel", 4),
@@ -164,7 +164,7 @@ fn gpu(experts: usize) -> Option<Qwen4Gpu> {
         eprintln!("no CUDA device: nothing tested");
         return None;
     }
-    let g = Qwen4Gpu::new(model(), Options { vram: 8_000_000_000, context: 2048, experts: Some(experts), profile: false }).unwrap();
+    let g = Qwen4Gpu::new(model(), Options { vram: 8_000_000_000, context: 8192, experts: Some(experts), profile: false }).unwrap();
     {
         let mut ec = g.gpu.experts.lock().unwrap();
         for (layer, e) in (0..4).flat_map(|l| (0..experts).map(move |e| (l, e))) {
@@ -203,11 +203,11 @@ fn hyper_connections() {
         for block in ["attn", "ffn"] {
             let mut x = rng.rows(n, 1024);
             let mut xd = g.send(&x.data).unwrap();
-            let (h, share) = g.mix_block(2, block, &xd, n).unwrap();
+            let (h, share) = g.mix_block(2, block, &xd.slice(..), n).unwrap();
             let (h_want, share_want) = r.mix_block(2, block, &x).unwrap();
             same("mix", &g.fetch(&h).unwrap(), &h_want.data, 1e-5);
             same("shares", &g.fetch(&share).unwrap(), &share_want.data, 1e-5);
-            g.combine(&mut xd, &h, &share, n).unwrap();
+            g.combine(&mut xd.slice_mut(..), &h.slice(..), &share.slice(..), n).unwrap();
             r.combine(&mut x, &h_want, &share_want);
             same("combine", &g.fetch(&xd).unwrap(), &x.data, 1e-5);
         }
@@ -251,9 +251,20 @@ fn attention() {
     for n in CHUNKS.into_iter().chain([512, 512, 440, 1, 33]) {
         let x = rng.rows(n, 256);
         let xd = g.send(&x.data).unwrap();
-        let y = g.attention(3, &xd, n).unwrap();
+        let y = g.attention(3, &xd, g.pos, n).unwrap();
         same(&format!("attention at {}", g.pos), &g.fetch(&y).unwrap(), &r.attention(3, &x, g.pos, &mut st.layers[3]).unwrap().data, 3e-3);
         g.pos += n;
+        // The picked blocks themselves.
+        let Some(picked) = g.pick(3, &xd, g.pos - n, n).unwrap() else { continue };
+        let picked = g.gpu.stream.clone_dtoh(&picked).unwrap();
+        let mut q = r.norm("blk.3.indexer.q_norm.weight", &r.mul("blk.3.indexer.q_proj.weight", &x).unwrap(), 128).unwrap();
+        let crate::reference::LayerState::Attention { index, .. } = &st.layers[3] else { unreachable!() };
+        for (t, got) in picked.chunks_exact(64).enumerate() {
+            let seen = g.pos - n + t + 1;
+            q.row_mut(t).chunks_exact_mut(128).for_each(|h| r.rope(h, seen - 1));
+            let want: Vec<i32> = r.select(q.row(t), index, seen).unwrap().chunks_exact(4).map(|c| c[0] as i32 / 4).collect();
+            assert_eq!(got[..want.len().min(64)], want[..want.len().min(64)], "blocks read at position {}", seen - 1);
+        }
     }
     assert_eq!(g.kv[&3].pages.len(), 2);
     let crate::reference::LayerState::Attention { k, v, .. } = &st.layers[3] else { unreachable!() };
@@ -280,7 +291,7 @@ fn ngram() {
         let mut x = rng.rows(n, 1024);
         let mut xd = g.send(&x.data).unwrap();
         let rows = g.start_ngram(&tokens);
-        g.ngram(&mut xd, n, &rows).unwrap();
+        g.ngram(&mut xd.slice_mut(..), n, &rows).unwrap();
         let add = r.ngram(&cfg, &x, &tokens, &mut st).unwrap();
         x.data.iter_mut().zip(&add.data).for_each(|(a, b)| *a += b);
         same("n-gram", &g.fetch(&xd).unwrap(), &x.data, 1e-4);
@@ -304,6 +315,16 @@ fn ngram_rows_survive_a_small_cache() {
 
 #[test]
 fn experts() {
+    // A group runs every expert on the GPU, whether it is in VRAM or not: exact.
+    for count in [16, 5] {
+        let (Some(g), r) = (gpu(count), reference()) else { return };
+        let mut rng = Rng(11);
+        for n in [64, 700, 2048] {
+            let x = rng.rows(n, 256);
+            let y = g.experts_group(1, &g.send(&x.data).unwrap(), n).unwrap();
+            same(&format!("{count} experts in VRAM, {n} tokens"), &g.fetch(&y).unwrap(), &r.experts(1, &x).unwrap().data, 3e-5);
+        }
+    }
     // All in VRAM: exact. Some on the CPU, which rounds its inputs to 8 bits: close.
     for (count, limit) in [(16, 1e-5), (5, 0.02)] {
         let (Some(g), r) = (gpu(count), reference()) else { return };
@@ -325,19 +346,25 @@ fn run_reference(r: &Reference, st: &mut State, tokens: &[u32]) -> Rows {
 
 #[test]
 fn whole_model() {
-    let (Some(mut g), r) = (gpu(16), reference()) else { return };
+    let r = reference();
     let mut rng = Rng(8);
-    let tokens: Vec<u32> = (0..700).map(|_| rng.next() % 512).collect();
-    let want = run_reference(&r, &mut r.state(), &tokens);
-    // In one go (two batches), then in uneven pieces after a reset.
-    for size in [700, 33] {
+    let tokens: Vec<u32> = (0..4300).map(|_| rng.next() % 512).collect();
+    let mut st = r.state();
+    let want = run_reference(&r, &mut st, &tokens);
+    // Two groups with experts passing through VRAM, then small batches with all of them there.
+    for (experts, size) in [(5, 4300), (16, 33)] {
+        let Some(mut g) = gpu(experts) else { return };
         let got: Vec<f32> = tokens.chunks(size).flat_map(|c| g.forward(c, true).unwrap().data).collect();
-        same(&format!("logits, {size} at a time"), &got, &want.data, 1e-3);
+        let per: Vec<f32> = got.chunks_exact(512).zip(want.data.chunks_exact(512)).map(|(a, b)| error(a, b)).collect();
+        let far = per.iter().filter(|e| **e > 1e-3).count();
+        println!("logits, {size} at a time: {far} of {} tokens off by more than 1e-3, worst {:.1e}", per.len(), per.iter().fold(0.0, |a, b| f32::max(a, *b)));
+        // A block that scores just as well as the last one picked can take its place.
+        assert!(far < 26);
         g.reset().unwrap();
+        let last = g.forward(&tokens[..700], false).unwrap();
+        same("last logits alone", &last.data, &want.data[699 * 512..700 * 512], 1e-3);
+        assert!(g.forward(&vec![0; 7493], false).unwrap_err().to_string().contains("over the limit"));
     }
-    let last = g.forward(&tokens, false).unwrap();
-    same("last logits alone", &last.data, want.last().data.as_slice(), 1e-3);
-    assert!(g.forward(&vec![0; 1349], false).unwrap_err().to_string().contains("over the limit"));
 }
 
 /// The kernel shares its code with older models: check their variant too.
@@ -396,4 +423,61 @@ fn reference_rows(s: &str) -> u64 {
 fn rms_error(got: &[f32], want: &[f32]) -> f32 {
     let sq = |i: &mut dyn Iterator<Item = f32>| i.map(|v| v * v).sum::<f32>().sqrt();
     sq(&mut got.iter().zip(want).map(|(a, b)| a - b)) / sq(&mut want.iter().copied())
+}
+
+/// Speed of products on the real model: `OMNI_BENCH=model cargo test bench_mul -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_mul() {
+    let file: &'static GgufFile = Box::leak(Box::new(GgufFile::open(std::path::Path::new(&std::env::var("OMNI_BENCH").unwrap())).unwrap()));
+    let g = Qwen4Gpu::new(file, Options { vram: 8_000_000_000, context: 2048, experts: Some(8), profile: false }).unwrap();
+    for name in ["blk.0.attn_qkv_gate.weight", "blk.0.ssm_out.weight", "blk.0.hc_attn_up.weight", "blk.0.hc_attn_down_inject.weight", "blk.0.ffn_gate_inp.weight"] {
+        let (rows, cols) = { let t = g.gpu.resident(name).unwrap().1; (t.rows, t.cols) };
+        for n in [16, 24, 32, 128, 512] {
+            let x = g.send(&vec![0.5; n * cols]).unwrap();
+            let run = |old: bool| {
+                let mut best = f64::MAX;
+                for _ in 0..8 {
+                    g.gpu.stream.synchronize().unwrap();
+                    let t0 = Instant::now();
+                    let _y = g.mul_with(name, &x, n, old).unwrap();
+                    g.gpu.stream.synchronize().unwrap();
+                    best = best.min(t0.elapsed().as_secs_f64());
+                }
+                (rows * cols * n) as f64 / best / 1e12
+            };
+            println!("{name:<34} n {n:>3}: old {:.2}  new {:.2}  tera-products/s", run(true), run(false));
+        }
+    }
+}
+
+/// Many ties, more blocks than a thread can count at once, and short texts.
+#[test]
+fn picks_the_best_blocks() {
+    let Some(g) = gpu(1) else { return };
+    let mut rng = Rng(12);
+    let (n, budget, pos0) = (40, 64, 4 * 1200 - 13);
+    for spread in [1, 3, 5000, u32::MAX] {
+        let stride = (pos0 + n) / 4;
+        let scores: Vec<f32> = (0..n * stride).map(|_| (rng.next() % spread) as f32 * 0.37).collect();
+        for pos0 in [pos0, 230] {
+            let mut out = g.gpu.stream.alloc_zeros::<i32>(n * budget).unwrap();
+            let sd = g.send(&scores).unwrap();
+            let (stride_i, budget_i, pos_i) = (stride as i32, budget as i32, pos0 as i32);
+            let mut l = g.gpu.stream.launch_builder(&g.k.qsa_pick);
+            l.arg(&sd).arg(&mut out).arg(&stride_i).arg(&budget_i).arg(&pos_i);
+            // SAFETY: scores and out have the sizes the kernel reads and writes.
+            unsafe { l.launch(grid(n, 1, 1)) }.unwrap();
+            let got = g.gpu.stream.clone_dtoh(&out).unwrap();
+            for t in 0..n {
+                let (row, done) = (&scores[t * stride..], (pos0 + t + 1) / 4);
+                let mut want: Vec<usize> = (0..done).collect();
+                want.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+                want.truncate(budget);
+                want.sort_unstable();
+                let got: Vec<usize> = got[t * budget..][..want.len()].iter().map(|&b| b as usize).collect();
+                assert_eq!(got, want, "token {t} of {spread} different scores");
+            }
+        }
+    }
 }

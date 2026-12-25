@@ -273,12 +273,12 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 // PAGED: kc is a table of page addresses instead (see KV_PAGE), always Q8.
-template <bool Q8, bool PAGED>
+template <bool Q8, bool PAGED, bool PICK = false>
 __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const void* __restrict__ kc,
                                               const void* __restrict__ vc, const unsigned short* __restrict__ ks,
                                               const unsigned short* __restrict__ vs, float* __restrict__ part_o,
                                               float* __restrict__ part_ml, int pos0, int nh, int nkv, float scale,
-                                              int per_split) {
+                                              int per_split, const int* __restrict__ picked = nullptr, int budget = 0) {
     const int HD = 256;
     // Shared rows are padded by one word, so lane j's row starts in bank j
     // and the 32 lanes reading their own rows don't collide.
@@ -290,7 +290,10 @@ __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const
     const int kvh = blockIdx.x, t = blockIdx.y, split = blockIdx.z, T = gridDim.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = kvh * 8 + warp;
-    const int n_pos = pos0 + t + 1;
+    // With PICK, a token reads its picked blocks of 4 positions, then the
+    // unfinished block; j counts through those.
+    const int done = (pos0 + t + 1) / 4, in_picked = min(done, budget) * 4;
+    const int n_pos = PICK ? in_picked + (pos0 + t + 1) % 4 : pos0 + t + 1;
     const int begin = split * per_split;
     const int end = min(n_pos, begin + per_split);
     const float NEG_INF = __int_as_float(0xff800000);
@@ -307,12 +310,14 @@ __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const
         // Load: 8 threads per row, 32 values each. Rows past the end are
         // zeroed, so masked positions multiply zeros, never stale data.
         {
-            const int r = threadIdx.x >> 3, c = threadIdx.x & 7, j = j0 + r;
+            const int r = threadIdx.x >> 3, c = threadIdx.x & 7;
+            int j = j0 + r;
             unsigned int* dk = (unsigned int*)(sk + r * RB + c * (Q8 ? 32 : 64));
             unsigned int* dv = (unsigned int*)(sv + r * RB + c * (Q8 ? 32 : 64));
             const int words = Q8 ? 8 : 16;
             if (j < end) {
                 const unsigned char *kb = (const unsigned char*)kc, *vb = (const unsigned char*)vc;
+                if (PICK) j = j < in_picked ? picked[(size_t)t * budget + j / 4] * 4 + j % 4 : done * 4 + j - in_picked;
                 size_t row = (size_t)j * nkv + kvh;
                 if (PAGED) {
                     kb = ((const unsigned char* const*)kc)[j / KV_PAGE];
@@ -1789,15 +1794,7 @@ impl Gpu {
                 .map_err(cuda_err(format!("copying expert {e} of layer {layer} from the streaming tier into the VRAM cache")))?;
             t.last_dma = Some(self.copy_stream.record_event(None).map_err(cuda_err("recording the tier copy"))?);
         } else {
-            let n_stage = ec.staging.len();
-            ensure!(n_stage > 0, "no expert staging buffers");
-            let i = ec.next_stage;
-            ec.next_stage = (i + 1) % n_stage;
-            let host = ec.staging[i].as_mut_slice().map_err(cuda_err(format!("waiting for staging buffer {i} before loading expert {e} of layer {layer}")))?;
-            ensure!(host.len() == sb, "staging buffer {i} has {} bytes, a slot has {sb}", host.len());
-            let t_copy = Instant::now();
-            fill_image(&ec.parts[layer], &ec.src[layer], layer, e, host)?;
-            ec.copy_ns += t_copy.elapsed().as_nanos() as u64;
+            let i = Self::stage_expert(ec, layer, e)?;
             self.copy_stream
                 .memcpy_htod(&ec.staging[i], &mut ec.arena.slice_mut(base..base + sb))
                 .map_err(cuda_err(format!("copying expert {e} of layer {layer} into the VRAM cache")))?;
@@ -1814,6 +1811,27 @@ impl Gpu {
         ec.owner[layer][slot] = e as i32;
         ec.map[layer][e] = slot as i32;
         Ok(())
+    }
+
+    /// Copies an expert from the file into the next pinned buffer, once that
+    /// buffer's last copy is done. Returns which one.
+    fn stage_expert(ec: &mut ExpertCache, layer: usize, e: usize) -> Result<usize> {
+        let n_stage = ec.staging.len();
+        ensure!(n_stage > 0, "no expert staging buffers");
+        let i = ec.next_stage;
+        ec.next_stage = (i + 1) % n_stage;
+        let host = ec.staging[i].as_mut_slice().map_err(cuda_err(format!("waiting for staging buffer {i} before loading expert {e} of layer {layer}")))?;
+        ensure!(host.len() == ec.slot_bytes, "staging buffer {i} has {} bytes, a slot has {}", host.len(), ec.slot_bytes);
+        let t_copy = Instant::now();
+        fill_image(&ec.parts[layer], &ec.src[layer], layer, e, host)?;
+        ec.copy_ns += t_copy.elapsed().as_nanos() as u64;
+        Ok(i)
+    }
+
+    /// Copies an expert to VRAM outside the cache. Its file pages stay in RAM.
+    fn stream_expert(&self, ec: &mut ExpertCache, layer: usize, e: usize, to: &mut CudaViewMut<u8>) -> Result<()> {
+        let i = Self::stage_expert(ec, layer, e)?;
+        self.copy_stream.memcpy_htod(&ec.staging[i], to).map_err(cuda_err(format!("copying expert {e} of layer {layer} to VRAM")))
     }
 
     /// Runs one MoE layer: cached experts and the shared expert on the GPU, the
