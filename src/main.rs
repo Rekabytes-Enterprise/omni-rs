@@ -14,6 +14,7 @@ use omni::reference::{Reference, Rows};
 use omni::session::{DraftConfig, Session};
 use omni::tokenizer::Tokenizer;
 use omni::plan::{gb, make_plan, Device, PlanOptions};
+use omni::chat::Effort;
 use omni::qwen4::{check_tensors, plan_memory, MemoryOptions, Qwen4Config, RAM_RESERVE, VRAM_RESERVE};
 
 mod serve;
@@ -453,7 +454,7 @@ fn main() -> Result<()> {
                 (None, None) => anyhow::bail!("give --prompt or --prompt-file"),
             };
             if is_qwen4(&model)? {
-                let text = if raw { prompt } else { chat_turn_text(&prompt, think) };
+                let text = if raw { prompt } else { chat_turn_text(&prompt, think, true, true) };
                 return qwen4_gpu(&model, &text, Predict { top: 0, max_tokens, batch: exp.batch(), score: false, limit: 0 }, exp, gpu);
             }
             generate(&model, &prompt, max_tokens, think, raw, exp, gpu)
@@ -473,7 +474,7 @@ fn main() -> Result<()> {
                 (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("reading the text from {}", f.display()))?,
                 (None, None) => anyhow::bail!("give a text or --file"),
             };
-            let text = if chat { chat_turn_text(&text, false) } else { text };
+            let text = if chat { chat_turn_text(&text, false, true, true) } else { text };
             if compare_gpu {
                 return compare_qwen4(&model, &text, batch);
             }
@@ -586,6 +587,7 @@ fn print_plan(h: &Header, cfg: &ModelConfig, opt: &PlanOptions) -> Result<()> {
 
 fn ffn_check(path: &std::path::Path, layer: usize, token: u32) -> Result<()> {
     let file = GgufFile::open(path)?;
+    ModelConfig::from_header(&file.header)?.ensure_runnable()?;
     let m = Model::new(&file, Options::default())?;
     let t0 = Instant::now();
     let x = m.embed(token)?;
@@ -706,7 +708,12 @@ fn feed_prompt(sess: &mut Session, ids: &[u32], batch: usize) -> Result<()> {
     Ok(())
 }
 
-fn chat_turn_text(msg: &str, think: bool) -> String {
+/// One user message as prompt text. `first`: it starts the conversation.
+fn chat_turn_text(msg: &str, think: bool, qwen4: bool, first: bool) -> String {
+    if qwen4 {
+        let setup = if first { omni::chat::qwen4_setup(if think { Effort::High } else { Effort::Off }, None) } else { String::new() };
+        return format!("{setup}<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n<think>{}", if think { "" } else { "</think>" });
+    }
     let mut t = format!("<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n");
     if !think {
         t.push_str("<think>\n\n</think>\n\n");
@@ -968,12 +975,12 @@ fn generate(path: &std::path::Path, prompt: &str, max_tokens: usize, think: bool
     let file = open_static(path)?;
     let tok = Tokenizer::from_header(&file.header)?;
     let moe = ModelConfig::from_header(&file.header)?.is_moe();
-    let hot = HotList::for_model(path, &g)?;
+    let hot = HotList::for_model(path, file, &g);
     let gpu = setup_gpu(file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
 
-    let text = if raw { prompt.to_string() } else { chat_turn_text(prompt, think) };
+    let text = if raw { prompt.to_string() } else { chat_turn_text(prompt, think, false, true) };
     let stop = if raw { m.cfg.eos_token.into_iter().collect() } else { stop_tokens(&m, &tok)? };
     let ids = tok.encode(&text)?;
     let mut sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch())?;
@@ -1005,7 +1012,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
     let file = open_static(path)?;
     let tok = Tokenizer::from_header(&file.header)?;
     let moe = ModelConfig::from_header(&file.header)?.is_moe();
-    let hot = HotList::for_model(path, &g)?;
+    let hot = HotList::for_model(path, file, &g);
     let gpu = setup_gpu(file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
@@ -1047,7 +1054,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
             println!("\n> {msg}");
         }
         let result = (|| -> Result<(usize, f64)> {
-            let ids = tok.encode(&chat_turn_text(msg, think))?;
+            let ids = tok.encode(&chat_turn_text(msg, think, m.cfg.qwen4.is_some(), sess.pos() == 0))?;
             eprintln!("[turn {turn}: {} tokens already in the cache, {} new]", sess.pos(), ids.len());
             feed_prompt(&mut sess, &ids, exp.batch())?;
             let (n, secs, stop_fed) = respond(&mut sess, &tok, max_tokens, &stop)?;
@@ -1144,10 +1151,27 @@ fn prefill_check(path: &std::path::Path, text: &str, exp: ExpArgs, g: GpuArgs) -
 /// `max_drafts`: most draft tokens a verify pass carries (0 without drafting).
 /// `hot`: the hot-expert list to preload (MoE models), with the model's fingerprint.
 fn setup_gpu(file: &'static GgufFile, g: GpuArgs, mtp: bool, max_drafts: usize, hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
+    let cfg = ModelConfig::from_header(&file.header)?;
+    if cfg.qwen4.is_some() {
+        anyhow::ensure!(g.gpu, "Qwen4 needs --gpu here; `omni reference` runs it on the CPU");
+        anyhow::ensure!(!mtp && max_drafts == 0 && g.stream_gb == 0.0, "--mtp, --lookup and --stream-gb don't work with Qwen4 yet");
+        let t0 = Instant::now();
+        let context = g.ctx.min(cfg.context_length);
+        let m = Qwen4Gpu::new(file, qwen4_options(&g, context, false))?;
+        eprintln!("[Qwen4 on the GPU: {} of {} experts per layer in VRAM, up to {context} tokens; ready in {:.1} s]", m.experts_per_layer, m.cfg.n_expert, t0.elapsed().as_secs_f64());
+        let m = omni::cuda::qwen4::Hosted::new(m);
+        if let Some(h) = hot.filter(|h| h.path.exists()) {
+            let t0 = Instant::now();
+            match m.load_hot(&h.path, h.fingerprint) {
+                Ok(n) => eprintln!("[expert cache: preloaded {n} experts that were hot last time, in {:.1} s]", t0.elapsed().as_secs_f64()),
+                Err(e) => eprintln!("[expert cache: not preloading ({e:#}); starting empty]"),
+            }
+        }
+        return Ok(Some(Box::new(m)));
+    }
     if !g.gpu {
         return Ok(None);
     }
-    let cfg = ModelConfig::from_header(&file.header)?;
     if cfg.is_moe() {
         return setup_gpu_moe(file, &cfg, g, mtp, max_drafts, hot);
     }
@@ -1223,7 +1247,8 @@ fn setup_gpu(file: &'static GgufFile, g: GpuArgs, mtp: bool, max_drafts: usize, 
 }
 
 #[cfg(not(feature = "cuda"))]
-fn setup_gpu(_file: &'static GgufFile, g: GpuArgs, _mtp: bool, _max_drafts: usize, _hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
+fn setup_gpu(file: &'static GgufFile, g: GpuArgs, _mtp: bool, _max_drafts: usize, _hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
+    anyhow::ensure!(g.gpu || ModelConfig::from_header(&file.header)?.qwen4.is_none(), "Qwen4 needs --gpu here; `omni reference` runs it on the CPU");
     if g.gpu {
         anyhow::bail!("this build has no CUDA support; rebuild with `cargo build --release --features cuda`");
     }
@@ -1317,12 +1342,8 @@ struct HotList {
 
 impl HotList {
     /// `None` when --no-hot-experts or without --gpu.
-    fn for_model(model: &std::path::Path, g: &GpuArgs) -> Result<Option<Self>> {
-        if g.no_hot_experts || !g.gpu {
-            return Ok(None);
-        }
-        let fingerprint = std::fs::metadata(model).with_context(|| format!("reading the size of {}", model.display()))?.len();
-        Ok(Some(Self { path: model.with_extension("hot"), fingerprint }))
+    fn for_model(model: &std::path::Path, file: &GgufFile, g: &GpuArgs) -> Option<Self> {
+        (!g.no_hot_experts && g.gpu).then(|| Self { path: model.with_extension("hot"), fingerprint: file.fingerprint() })
     }
 }
 
@@ -1336,9 +1357,7 @@ fn save_hot(accel: Option<&dyn Accel>, hot: Option<&HotList>) {
 }
 
 fn open_static(path: &std::path::Path) -> Result<&'static GgufFile> {
-    let file = GgufFile::open(path)?;
-    ModelConfig::from_header(&file.header)?.ensure_runnable()?;
-    Ok(Box::leak(Box::new(file)))
+    Ok(Box::leak(Box::new(GgufFile::open(path)?)))
 }
 
 /// Resident and file-backed RAM of this process, from /proc/self/status (Linux).

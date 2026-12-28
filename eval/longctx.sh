@@ -15,6 +15,6 @@ out=eval/out/long-$label; mkdir -p "$out"
   echo "2. In stream_count, what does the cost of streaming g experts compare, and which g does it return when costs are equal?"
   echo "3. Which function restores GPU DeltaNet states from snapshots during rollback, and what error does it give when no snapshot covers the position?"
 } > "$out/prompt.txt"
-./target/release/omni generate ~/models/Older-35B-Q4_K_M.gguf --prompt-file "$out/prompt.txt" --max-tokens 400 --gpu --threads 4 --cpus 6,7,14,15 --vram-gb 8.2 "$@" > "$out/answer.txt" 2> "$out/log.txt" < /dev/null
+./target/release/omni generate ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf --prompt-file "$out/prompt.txt" --max-tokens 400 --gpu --threads 4 --cpus 6,7,14,15 --vram-gb 8.2 "$@" > "$out/answer.txt" 2> "$out/log.txt" < /dev/null
 grep -E "^\[prompt|generated|RAM:" "$out/log.txt"
 cat "$out/answer.txt"

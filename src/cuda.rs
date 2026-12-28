@@ -844,6 +844,11 @@ struct DnInputs<'a> {
 /// Routed experts cached in VRAM: `slots` per layer, each holding one expert's
 /// gate, up and down matrices. Filled on misses while slots are free, then
 /// swapped by usage: experts the router keeps picking replace unused ones.
+/// A cache slot without an expert.
+const FREE: i32 = -1;
+/// A cache slot that holds a page of a KV cache instead of an expert.
+const LENT: i32 = -2;
+
 struct ExpertCache {
     arena: CudaSlice<u8>,
     slots: usize,
@@ -854,7 +859,7 @@ struct ExpertCache {
     parts: Vec<[ExpertPart; 3]>,
     /// [layer][expert] -> slot, or -1.
     map: Vec<Vec<i32>>,
-    /// [layer][slot] -> expert, or -1.
+    /// [layer][slot] -> expert, or FREE or LENT.
     owner: Vec<Vec<i32>>,
     counts: Vec<Vec<f32>>,
     calls: Vec<u32>,
@@ -1778,6 +1783,39 @@ impl Gpu {
         Ok(())
     }
 
+    /// Takes a slot from the expert cache for other use: from the layer that has
+    /// lent the fewest, a free slot or the one of its least used expert. Returns
+    /// (layer, slot) and the slot's address, zeroed.
+    fn borrow_slot(&self) -> Result<((usize, usize), u64)> {
+        let mut guard = self.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))?;
+        let ec = guard.as_mut().context("the expert cache was never enabled")?;
+        let lent = |l: &usize| ec.owner[*l].iter().filter(|&&o| o == LENT).count();
+        let layer = (0..ec.owner.len()).min_by_key(lent).context("the expert cache has no layers")?;
+        let use_of = |s: usize| match ec.owner[layer][s] {
+            FREE => -1.0,
+            e => ec.counts[layer][e as usize],
+        };
+        let slot = (0..ec.slots).filter(|&s| ec.owner[layer][s] != LENT).min_by(|&a, &b| use_of(a).total_cmp(&use_of(b))).context("every expert slot is lent already")?;
+        let old = std::mem::replace(&mut ec.owner[layer][slot], LENT);
+        if old >= 0 {
+            ec.map[layer][old as usize] = -1;
+        }
+        // Clearing it on this stream waits for a copy that may still be landing there.
+        let at = (layer * ec.slots + slot) * ec.slot_bytes;
+        self.stream.memset_zeros(&mut ec.arena.slice_mut(at..at + ec.slot_bytes)).map_err(cuda_err("clearing a lent expert slot"))?;
+        let base = ec.arena.device_ptr(&self.stream).0;
+        Ok(((layer, slot), base + at as u64))
+    }
+
+    /// Gives a lent slot back to the experts.
+    fn return_slot(&self, (layer, slot): (usize, usize)) -> Result<()> {
+        let mut guard = self.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))?;
+        let ec = guard.as_mut().context("the expert cache was never enabled")?;
+        ensure!(ec.owner[layer][slot] == LENT, "expert slot {slot} of layer {layer} was not lent");
+        ec.owner[layer][slot] = FREE;
+        Ok(())
+    }
+
     /// Copies expert `e` of `layer` into `slot` and drops its file pages from RAM.
     /// The host side is a parallel memcpy into a pinned buffer; the PCIe copy
     /// runs on the copy stream. cudarc's event tracking orders it after the
@@ -2119,7 +2157,7 @@ impl Gpu {
         match cache_policy() {
             CachePolicy::Rounds { every, count } => {
                 for &e in missed.iter().take(FILL_PER_CALL) {
-                    let Some(free) = ec.owner[layer].iter().position(|&o| o < 0) else { break };
+                    let Some(free) = ec.owner[layer].iter().position(|&o| o == FREE) else { break };
                     self.load_expert(ec, layer, e, free)?;
                     ec.fills += 1;
                 }
@@ -2143,7 +2181,7 @@ impl Gpu {
             }
             CachePolicy::Lfu { margin, loads, .. } => {
                 for &e in missed.iter().take(loads) {
-                    if let Some(free) = ec.owner[layer].iter().position(|&o| o < 0) {
+                    if let Some(free) = ec.owner[layer].iter().position(|&o| o == FREE) {
                         self.load_expert(ec, layer, e, free)?;
                         ec.fills += 1;
                         continue;
@@ -2241,7 +2279,7 @@ impl Gpu {
                 if ec.map[l][e] >= 0 {
                     continue;
                 }
-                let Some(free) = ec.owner[l].iter().position(|&o| o < 0) else { break };
+                let Some(free) = ec.owner[l].iter().position(|&o| o == FREE) else { break };
                 self.load_expert(ec, l, e, free).with_context(|| format!("preloading expert {e} of layer {l}"))?;
                 ec.counts[l][e] = c;
                 loaded += 1;

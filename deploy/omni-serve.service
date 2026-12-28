@@ -1,5 +1,5 @@
 [Unit]
-Description=omni serve: OpenAI-compatible older 35B server on port 8090
+Description=omni serve: OpenAI-compatible Qwen4 35B server on port 8090
 # Stop retrying if it fails 5 times in 10 minutes (for example, GPU gone).
 StartLimitIntervalSec=600
 StartLimitBurst=5
@@ -7,10 +7,9 @@ StartLimitBurst=5
 [Service]
 Type=simple
 ExecStart=/home/rekabytes/projects/omni/target/release/omni serve \
-  older-35B=/home/rekabytes/models/Older-35B-Q4_K_M.gguf \
-  older-35B=/home/rekabytes/models/Older-35B-Q4_K_M.gguf \
+  qwen4-35b=/home/rekabytes/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
   --port 8090 --think --gpu --threads 4 --cpus 6,7,14,15 \
-  --vram-gb 8.2 --mtp --stream-gb 4 --kv8 --ctx 262144
+  --vram-gb 8.2 --kv8 --ctx 131072 --park-gb 2
 # Wait for the GPU driver at boot: nvidia-smi fails until the card is ready.
 ExecStartPre=/bin/sh -c "for i in $(seq 1 30); do nvidia-smi -L >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1"
 Restart=on-failure

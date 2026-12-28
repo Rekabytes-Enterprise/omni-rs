@@ -5,7 +5,7 @@ set -u
 cd "$(dirname "$0")/.."
 label=$1; shift
 out=eval/out/$label; mkdir -p "$out"
-M=~/models/Older-35B-Q4_K_M.gguf
+M=~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
 python3 -c 'import json; [print(t["id"] + "\t" + t["prompt"]) for t in json.load(open("eval/tasks/tasks.json"))]' | while IFS=$'\t' read -r id prompt; do
   full="$prompt Reply with one python code block that contains only the code (no tests or example usage), then at most two sentences of explanation."
   ./target/release/omni generate "$M" --prompt "$full" --max-tokens 900 --gpu --threads 4 --cpus 6,7,14,15 --vram-gb 8.2 "$@" > "$out/$id.txt" 2> "$out/$id.log" < /dev/null

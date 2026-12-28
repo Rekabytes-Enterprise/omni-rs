@@ -293,6 +293,120 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, think: bool, exact: &
     Ok(Prompt { text: out, answer_start, setup_end })
 }
 
+/// How long Qwen4 thinks before it answers. Older models only know on and off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    Off,
+    Low,
+    High,
+    XHigh,
+}
+
+impl Effort {
+    /// From the `reasoning_effort` of a request. Clients use more names than Qwen4 has.
+    pub fn from_name(s: &str) -> Self {
+        match s {
+            "none" | "off" => Self::Off,
+            "minimal" | "low" => Self::Low,
+            "xhigh" | "max" => Self::XHigh,
+            _ => Self::High,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+}
+
+/// The system turn that starts every Qwen4 chat: thinking effort, then the tools.
+pub fn qwen4_setup(effort: Effort, tools: Option<&[Value]>) -> String {
+    let mut out = format!("<|im_start|>system\nReasoning effort is set to {}.", effort.name());
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for t in tools {
+            let whole = t.get("function").is_some() && t.get("type").and_then(Value::as_str) == Some("function");
+            let t = if whole { t.clone() } else { json!({ "type": "function", "function": t.get("function").unwrap_or(t) }) };
+            out.push_str(&py_json(&t));
+            out.push('\n');
+        }
+        out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    out.push_str("<|im_end|>\n");
+    out
+}
+
+/// Puts each run of tool results in the order of the calls they answer. A run
+/// with a result that names no known call keeps its order.
+fn tool_results_in_order(messages: &[Value]) -> Vec<&Value> {
+    let is_tool = |m: &Value| m.get("role").and_then(Value::as_str) == Some("tool");
+    let mut out: Vec<&Value> = Vec::with_capacity(messages.len());
+    let mut ids: Vec<&str> = Vec::new();
+    for run in messages.chunk_by(|a, b| is_tool(a) && is_tool(b)) {
+        if is_tool(&run[0]) {
+            let place = |m: &Value| m.get("tool_call_id").and_then(Value::as_str).and_then(|id| ids.iter().position(|i| *i == id));
+            let mut sorted: Vec<(Option<usize>, &Value)> = run.iter().map(|m| (place(m), m)).collect();
+            if sorted.iter().all(|(p, _)| p.is_some()) {
+                sorted.sort_by_key(|(p, _)| *p);
+            }
+            out.extend(sorted.into_iter().map(|(_, m)| m));
+        } else {
+            if run[0].get("role").and_then(Value::as_str) == Some("assistant") {
+                let calls = run[0].get("tool_calls").and_then(Value::as_array);
+                ids = calls.into_iter().flatten().filter_map(|c| c.get("id").and_then(Value::as_str)).collect();
+            }
+            out.extend(run);
+        }
+    }
+    out
+}
+
+/// [`render`] for Qwen4, following the template in its GGUF.
+pub fn render_qwen4(messages: &[Value], tools: Option<&[Value]>, effort: Effort, exact: &HashMap<String, String>) -> Result<Prompt> {
+    ensure!(!messages.is_empty(), "messages is empty");
+    let mut out = qwen4_setup(effort, tools);
+    let setup_end = tools.is_some_and(|t| !t.is_empty()).then_some(out.len());
+    for (i, msg) in tool_results_in_order(messages).into_iter().enumerate() {
+        let r = msg.get("role").and_then(Value::as_str).with_context(|| format!("message {i} has no role"))?;
+        let what = format!("message {i} ({r})");
+        let content = content_text(msg.get("content"), &what)?;
+        match r {
+            "system" | "developer" => out.push_str(&format!("<|im_start|>system\n{content}<|im_end|>\n")),
+            "user" => out.push_str(&format!("<|im_start|>user\n{content}<|im_end|>\n")),
+            "tool" => out.push_str(&format!("<|im_start|>tool\n{content}\n<|im_end|>\n")),
+            "assistant" => {
+                let calls = message_tool_calls(msg, &what)?;
+                if let Some(text) = exact.get(&signature(&content, &calls)) {
+                    out.push_str(text);
+                    continue;
+                }
+                let reasoning = ["reasoning_content", "reasoning"].iter().find_map(|k| msg.get(*k).and_then(Value::as_str)).unwrap_or("");
+                out.push_str(&format!("<|im_start|>assistant\n<think>{}</think>{}", reasoning.trim(), content.trim()));
+                for c in &calls {
+                    out.push_str(&format!("<tool_call>\n<function={}>\n", c.name));
+                    for (k, v) in c.arguments.as_object().with_context(|| format!("{what}: the arguments of {} must be a JSON object", c.name))? {
+                        let v = v.as_str().map_or_else(|| py_json(v), str::to_string);
+                        out.push_str(&format!("<parameter={k}>\n{v}\n</parameter>\n"));
+                    }
+                    out.push_str("</function>\n</tool_call>");
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            other => bail!("{what}: unknown role {other:?} (expected system, developer, user, assistant or tool)"),
+        }
+    }
+    let answer_start = out.len();
+    out.push_str("<|im_start|>assistant\n<think>");
+    if effort == Effort::Off {
+        out.push_str("</think>");
+    }
+    Ok(Prompt { text: out, answer_start, setup_end })
+}
+
 /// A piece of streamed output.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta {
@@ -592,5 +706,18 @@ mod tests {
         let m = msgs(json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]));
         let e = render(&m, None, false, &HashMap::new()).unwrap_err().to_string();
         assert!(e.contains("images"), "{e}");
+    }
+
+    /// The expected texts come from the template in the GGUF, run by Jinja
+    /// (`tools/render_qwen4_template.py`).
+    #[test]
+    fn qwen4_matches_its_template() {
+        let cases: Value = serde_json::from_str(include_str!("../tests/data/qwen4_chats.json")).unwrap();
+        for c in cases.as_array().unwrap() {
+            let tools = c["tools"].as_array().map(Vec::as_slice);
+            let p = render_qwen4(c["messages"].as_array().unwrap(), tools, Effort::from_name(c["effort"].as_str().unwrap()), &HashMap::new()).unwrap();
+            assert_eq!(p.text, c["text"].as_str().unwrap(), "{}", c["name"]);
+            assert_eq!(p.setup_end.is_some(), tools.is_some());
+        }
     }
 }

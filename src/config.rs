@@ -120,7 +120,7 @@ impl ModelConfig {
 
     /// An error for models that can be inspected and planned but not run yet.
     pub fn ensure_runnable(&self) -> Result<()> {
-        ensure!(self.qwen4.is_none(), "{:?} models only run with `omni generate --gpu`, `omni top --gpu` and `omni reference` so far (see docs/qwen4-plan.md)", self.arch);
+        ensure!(self.qwen4.is_none(), "this command doesn't run {:?} models; `omni serve`, `chat`, `generate` and `top` do with --gpu, and `omni reference` does on the CPU", self.arch);
         Ok(())
     }
 

@@ -84,12 +84,13 @@ Each phase ends with a check, then a stop. The CPU reference from phase 2 is wha
    read from the SSD. It matches Qwen's code on a small random model. Results below.
 3. **GPU kernels, dense attention. Done 2026-12-23.** `omni generate --gpu` runs the whole model, for texts of up to
    2,048 tokens. The code is in `src/cuda/qwen4.rs`. Results below.
-4. **Sparse attention and long prompts. Code written 2026-12-24, 128K check still open.** Block selection, then reading prompts layer by layer. Check: picked
+4. **Sparse attention and long prompts. Done 2026-12-28.** Block selection, then reading prompts layer by layer. Check: picked
    blocks equal the CPU reference, layer-by-layer reading gives the same logits as small batches, then planted
    facts are found in prompts of 32K and 128K tokens. Results below.
-5. **Speed.** Expert cache on Qwen4, KV pages and experts sharing VRAM, checkpoints inside long prompts, kernel
+5. **Speed. Partly done 2026-12-28:** the hot-expert list, and KV pages sharing VRAM with experts. The rest is open.
+   Full list: expert cache on Qwen4, KV pages and experts sharing VRAM, checkpoints inside long prompts, kernel
    profiling, measured CPU/GPU split, MTP with cheaper drafting, then expert prediction.
-6. **Server.** The Qwen4 chat template and tool-call format, then the systemd service.
+6. **Server. Done 2026-12-28.** The Qwen4 chat template and tool-call format, then the systemd service. Results below.
 
 The earlier 35B ran at 34 to 41 tokens/s here. Qwen4 has the same expert load plus hyper-connections. Phase 3 measured
 35 to 42 tokens/s.
@@ -195,7 +196,7 @@ Found on the way:
 - This file has no MTP block. ggml-org ships it separately (`mtp-Qwen4-35B-A3B-*.gguf`), so phase 5 must load
   a second model file.
 - The hot-expert list and saved chats identify a model by the size of the opened file. For a split model that is
-  only the first part, which doesn't identify it well. Fix this before phase 5 uses them.
+  only the first part, which doesn't identify it well. Fixed 2026-12-28: they use the total size of all parts.
 
 ## Phase 2 results
 
@@ -271,18 +272,19 @@ every token in the comparison took 8.17 GB, which is close to the limit.
 for them in total, because reading starts before layer 0 runs. Part of the table may already have been in the system's
 file cache, so a cold start can be slower.
 
-Not covered yet: chat and the server (they need to save and restore Qwen4's state), drafting, and the hot-expert list.
+Not covered in this phase: chat, the server and the hot-expert list (added in phases 5 and 6), and drafting.
 The older models share changed kernels (`dn_conv`, `dn_step`, `rmsnorm_rows`, the attention body and the expert kernels).
 Their variant of `dn_step` has its own test, but no older model is left on this machine for a full run.
 
-## Phase 4 results (not finished)
+## Phase 4 results
 
-**Open.** The 128K run stopped after about 94,000 tokens on 2026-12-24, because the graphics card dropped off the PCIe
-bus (Xid 79 in the kernel log). The driver says the machine needs a reboot before the card can be used again. The
-cause isn't known. Two checks still have to run once the card is back:
+The first 128K run, on 2026-12-24, stopped after about 94,000 tokens because the graphics card dropped off the PCIe bus
+(Xid 79). The cause isn't known. The checks were finished on 2026-12-28 with the card limited to 140 W and 1,600 MHz,
+and it stayed on the bus. Those limits reset at every restart of the machine.
 
-- The planted-fact prompt of about 128K tokens.
-- `omni reference --compare-gpu` on a text of over 2,048 tokens, which compares the real weights with the reference.
+**The real weights match the reference past 2,048 tokens.** On a 3,385-token text, `omni reference --compare-gpu` gives
+the same first choice for 3,319 tokens (98%), with a mean KL divergence of 0.0038. Perplexity is 3.151 against 3.149.
+A single layer is off by at most 0.23% of what it adds.
 
 **What works on the random test model.** The blocks the GPU picks are exactly the reference's, also with many equal
 scores. Experts run for a group of up to 2,048 tokens differ from the reference by about 1e-5, whether they are in
@@ -296,9 +298,10 @@ at most by 2.3%. The likely cause is two blocks that score almost the same, wher
 |---|---|---|
 | 7,689 tokens | 5 of 5 | 442 |
 | 30,365 tokens | 5 of 5 | 468 |
-| about 128,000 tokens | not finished | not measured |
+| 130,370 tokens | 5 of 5 | 434 |
 
-These runs had the model's files in RAM already, 8.2 GB of VRAM and 4 threads. The first 8K run after a pause read
+The first two runs are from 2026-12-24, the last from 2026-12-28 with the limits above. They had the model's files in
+RAM already, 8.2 GB of VRAM and 4 threads. The first 8K run after a pause read
 at 211 tokens/s, with groups of 2,048, because it had to wait for the disk.
 
 **How a prompt is read.** Groups of 4,096 tokens go through one layer at a time. Experts that aren't in VRAM pass
@@ -307,8 +310,42 @@ the CPU for missing experts. That limit is an estimate, not a measurement.
 
 **Time per prompt token** in the 30K run: experts 0.95 ms, DeltaNet 0.46, hyper-connections 0.39, attention 0.31.
 
-**Memory.** At most 8.07 of 8.22 GB of VRAM and 13.9 GB of RAM in the 30K run, with 66 experts per layer. At a limit
-of 131,072 tokens there is room for 51, because the whole KV cache is reserved at the start.
+**Memory.** At most 8.07 of 8.22 GB of VRAM and 13.9 GB of RAM in the 30K run, and 8.14 GB and 16.0 GB in the 128K run.
 
-**Writing** after these prompts ran at 24 to 29 tokens/s, over 53 tokens. Phase 3 measured 35 to 42 on other texts.
-How much of the difference comes from the new code still has to be measured.
+**Writing** ran at 24 to 29 tokens/s after the shorter prompts and 20 after 128K. That is not a loss from the new code:
+a 300-token answer to a short question ran at 36 tokens/s in two runs on 2026-12-28, as in phase 3.
+
+## Phase 5 results so far
+
+**KV pages share VRAM with experts.** A chat takes room from the expert cache as it grows and gives it back when it
+ends. With a limit of 131,072 tokens, an empty chat now has 72 experts per layer in VRAM, where reserving the whole KV
+cache left 51.
+
+**Hot-expert list.** The experts used most are saved when the program stops and loaded at the next start, in about 1 s.
+
+Open: MTP drafting (needs the separate MTP file), the measured CPU/GPU split, expert prediction, and checkpoints
+inside long prompts.
+
+PCIe copies ran at about 7.6 GB/s on 2026-12-28, against 25 GB/s before. The card's IOMMU group is back on `DMA-FQ`
+since the restart. What this costs in tokens/s hasn't been measured.
+
+## Phase 6 results
+
+`omni serve` and `omni chat` run Qwen4. The rendered prompts equal the output of Qwen's own template on 28 test chats
+(`tools/render_qwen4_template.py`, `tests/data/qwen4_chats.json`), with tools, tool results and thinking levels.
+
+Checked through the server, at a limit of 131,072 tokens:
+
+| Check | Result |
+|---|---|
+| 8 coding tasks in `eval/tasks`, no thinking | 8 of 8 pass their tests, 29 to 35 tokens/s |
+| The same with thinking | 7 of 8; one program rejected valid Roman numerals |
+| Tool call, and an answer that uses its result | correct |
+| Planted facts in 130,381 tokens, running as the systemd service | 5 of 5, read at 457 tokens/s, written at 22 |
+| Back to that chat after another one | 130,437 tokens reused, answer in 1.3 s |
+| A 30K-token chat after a server restart | 30,465 tokens reused, answer in 0.5 s |
+
+The process used at most 17.7 GB of RAM, and the card reached 74 C and 116 W.
+
+Known limits: answers always take the most likely token (`temperature` is ignored), and now and then a word is written
+twice. Images aren't supported.

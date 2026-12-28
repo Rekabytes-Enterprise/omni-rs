@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 
-use super::{cuda_err, DevTensor, DnInputs, Gpu, Loc, WType};
+use super::{cuda_err, DevTensor, DnInputs, Gpu, Loc, WType, FREE};
 use crate::config::{LayerKind, ModelConfig};
 use crate::gguf::GgufFile;
-use crate::model::{experts_cpu, top_experts};
+use crate::model::{experts_cpu, top_experts, Accel, Parked};
+use crate::persist::{R, W};
 use crate::ops::{row_to_f32, sigmoid};
 use crate::qwen4::{bf16_to_q8_0, check_tensors, ngram_rows, NgramConfig, Qwen4Config};
 use crate::reference::Rows;
@@ -414,6 +415,8 @@ const JOBS: usize = 2048;
 /// Experts copied to VRAM at once. There is room for two such rounds, so one
 /// can be copied while the other runs.
 const ROUND: usize = 8;
+/// Experts per layer that must still fit beside the longest text.
+const LEAST_EXPERTS: usize = 16;
 
 fn grid(x: usize, y: usize, z: usize) -> LaunchConfig {
     LaunchConfig { grid_dim: (x as u32, y as u32, z as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
@@ -470,14 +473,58 @@ fn layout(ty: WType, cols: usize) -> Result<(i32, usize)> {
     })
 }
 
+/// Room for one page of a KV cache.
+enum Page {
+    Own(CudaSlice<u8>),
+    /// A slot of the expert cache: (layer, slot) and its address.
+    Lent((usize, usize), u64),
+}
+
 /// One attention layer's 8-bit KV cache. Pages are added as the text grows.
 #[derive(Default)]
 struct PagedKv {
-    pages: Vec<CudaSlice<u8>>,
+    pages: Vec<Page>,
     /// The pages' addresses, for the kernels.
     table: Option<CudaSlice<u64>>,
     /// Raw block keys of the unfinished block's tokens, up to 3 of them.
     open: Option<CudaSlice<f32>>,
+}
+
+impl Page {
+    fn at(&self, gpu: &Gpu) -> u64 {
+        match self {
+            Page::Own(p) => p.device_ptr(&gpu.stream).0,
+            Page::Lent(_, at) => *at,
+        }
+    }
+
+    fn read(&self, gpu: &Gpu, bytes: usize) -> Result<Vec<u8>> {
+        let s = &gpu.stream;
+        match self {
+            Page::Own(p) => s.clone_dtoh(p).map_err(cuda_err("copying a KV page to RAM")),
+            Page::Lent((layer, slot), _) => {
+                let ec = gpu.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))?;
+                let ec = ec.as_ref().context("the expert cache was never enabled")?;
+                let from = (layer * ec.slots + slot) * ec.slot_bytes;
+                s.clone_dtoh(&ec.arena.slice(from..from + bytes)).map_err(cuda_err("copying a KV page to RAM"))
+            }
+        }
+    }
+
+    fn write(&mut self, gpu: &Gpu, from: &[u8]) -> Result<()> {
+        let s = &gpu.stream;
+        match self {
+            Page::Own(p) => s.memcpy_htod(from, p),
+            Page::Lent((layer, slot), _) => {
+                let mut ec = gpu.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))?;
+                let ec = ec.as_mut().context("the expert cache was never enabled")?;
+                let to = (*layer * ec.slots + *slot) * ec.slot_bytes;
+                ensure!(from.len() <= ec.slot_bytes, "a KV page of {} bytes doesn't fit an expert slot", from.len());
+                s.memcpy_htod(from, &mut ec.arena.slice_mut(to..to + from.len()))
+            }
+        }
+        .map_err(cuda_err("copying a KV page to VRAM"))
+    }
 }
 
 /// Rows of the n-gram table, read from the disk ahead of their use. Rows used
@@ -586,6 +633,8 @@ pub struct Qwen4Gpu {
     ring: Mutex<[CudaSlice<u8>; 2]>,
     pos: usize,
     context: usize,
+    /// KV pages take slots of the expert cache.
+    share: bool,
     pub experts_per_layer: usize,
     profile: bool,
     times: Vec<(&'static str, Duration)>,
@@ -663,9 +712,9 @@ impl Qwen4Gpu {
             shared_gates.push(w);
         }
 
-        // Experts get the VRAM that is left once the cache is full.
         let attention = kind(LayerKind::Attention);
-        let kv = (attention.len() * o.context.div_ceil(PAGE_TOKENS) * page_bytes(cfg.n_head_kv, dim)) as u64;
+        let page = page_bytes(cfg.n_head_kv, dim) as u64;
+        let pages = attention.len() * o.context.div_ceil(PAGE_TOKENS);
         let mut slot = 0;
         for part in ["gate", "up", "down"] {
             let sizes = (0..cfg.n_layers).map(|i| file.header.tensor(&format!("blk.{i}.ffn_{part}_exps.weight")).context("an expert tensor is missing")?.size_bytes());
@@ -676,15 +725,20 @@ impl Qwen4Gpu {
         gpu.stream.synchronize().map_err(cuda_err("waiting for the weights"))?;
         let (free, total) = gpu.mem_info()?;
         let used = (total - free) as u64;
+        // Experts get all VRAM that is left when the KV cache can use their slots,
+        // and otherwise what a full KV cache leaves.
+        let share = o.experts.is_none() && slot >= page;
+        let kv = if share { 0 } else { pages as u64 * page };
         let room = o.vram.min(total as u64).saturating_sub(used + kv + SCRATCH);
         let fits = (room / (slot * cfg.n_layers as u64)) as usize;
         let experts = o.experts.unwrap_or(fits).min(cfg.n_expert);
         ensure!(experts >= 1 && experts <= fits.max(1), "{experts} experts per layer don't fit in {:.2} GB of VRAM; there is room for {fits}", o.vram as f64 / 1e9);
+        ensure!(!share || pages + LEAST_EXPERTS * cfg.n_layers <= experts * cfg.n_layers, "a text of {} tokens leaves fewer than {LEAST_EXPERTS} experts per layer in {:.2} GB of VRAM; lower --ctx", o.context, o.vram as f64 / 1e9);
         gpu.enable_experts(file, cfg.n_layers, experts, 0, 0)?;
         let recent = q.ngram.as_ref().map_or(vec![], |g| vec![g.eos_token; g.size - 1]);
         let kv = attention.into_iter().map(|i| (i, PagedKv::default())).collect();
         let least_free = gpu.mem_info()?.0.into();
-        Ok(Self { gpu, file, cfg, q, k, kv, freqs, ngram, recent, shared_gates, ring, pos: 0, context: o.context, experts_per_layer: experts, profile: o.profile, times: vec![], since: Instant::now(), least_free })
+        Ok(Self { gpu, file, cfg, q, k, kv, freqs, ngram, recent, shared_gates, ring, pos: 0, context: o.context, share, experts_per_layer: experts, profile: o.profile, times: vec![], since: Instant::now(), least_free })
     }
 
     pub fn pos(&self) -> usize {
@@ -699,7 +753,11 @@ impl Qwen4Gpu {
     /// Forgets the text and gives its KV pages back.
     pub fn reset(&mut self) -> Result<()> {
         self.pos = 0;
-        self.kv.values_mut().for_each(|c| *c = PagedKv::default());
+        for page in self.kv.values_mut().flat_map(|c| std::mem::take(c).pages) {
+            if let Page::Lent(slot, _) = page {
+                self.gpu.return_slot(slot)?;
+            }
+        }
         let s = &self.gpu.stream;
         if let Some(g) = &mut self.ngram {
             s.memset_zeros(&mut g.past).map_err(cuda_err("clearing the n-gram history"))?;
@@ -859,13 +917,14 @@ impl Qwen4Gpu {
     pub fn report(&self) -> Result<String> {
         let gb = |b: usize| b as f64 / 1e9;
         let (free, total) = self.gpu.mem_info()?;
+        let pages = self.kv.values().map(|c| c.pages.len()).sum::<usize>();
         let mut s = format!(
             "VRAM: {:.2} GB in use, {:.2} GB at most, of {:.2} GB; KV cache {:.1} MB in {} pages",
             gb(total - free),
             gb(total - self.least_free.get()),
             gb(total),
-            self.kv.values().flat_map(|c| &c.pages).map(|p| p.len()).sum::<usize>() as f64 / 1e6,
-            self.kv.values().map(|c| c.pages.len()).sum::<usize>()
+            (pages * page_bytes(self.cfg.n_head_kv, self.q.indexer_head_dim)) as f64 / 1e6,
+            pages
         );
         if let Some(e) = self.gpu.expert_stats() {
             s += &format!("\n{e}");
@@ -1041,11 +1100,17 @@ impl Qwen4Gpu {
         let want = len.div_ceil(PAGE_TOKENS);
         if want > kv.pages.len() {
             while kv.pages.len() < want {
-                let page = s.alloc_zeros::<u8>(page_bytes(self.cfg.n_head_kv, self.q.indexer_head_dim)).map_err(cuda_err(format!("adding KV page {} to layer {layer} (out of VRAM?)", kv.pages.len())))?;
+                let what = || format!("adding KV page {} to layer {layer}", kv.pages.len());
+                let page = if self.share {
+                    let (slot, at) = self.gpu.borrow_slot().with_context(what)?;
+                    Page::Lent(slot, at)
+                } else {
+                    Page::Own(s.alloc_zeros::<u8>(page_bytes(self.cfg.n_head_kv, self.q.indexer_head_dim)).map_err(cuda_err(what() + " (out of VRAM?)"))?)
+                };
                 kv.pages.push(page);
             }
             // The kernels run on this stream only, so later work can't pass the pages' setup.
-            let ptrs: Vec<u64> = kv.pages.iter().map(|p| p.device_ptr(s).0).collect();
+            let ptrs: Vec<u64> = kv.pages.iter().map(|p| p.at(&self.gpu)).collect();
             kv.table = Some(s.clone_htod(&ptrs).map_err(cuda_err("copying the KV page table"))?);
         }
         Ok(())
@@ -1103,7 +1168,7 @@ impl Qwen4Gpu {
         let mut picked = unsafe { s.alloc::<i32>(n * budget) }.map_err(cuda_err("allocating the picked blocks"))?;
         let step = 4 * TILE / heads;
         let mut scores = self.gpu.scratch(step.min(n) * blocks, "block scores")?;
-        let pages = self.kv[&layer].pages.iter().map(|p| p.device_ptr(&s).0).collect::<Vec<_>>();
+        let pages = self.kv[&layer].pages.iter().map(|p| p.at(&self.gpu)).collect::<Vec<_>>();
         for from in (0..n).step_by(step) {
             let here = step.min(n - from);
             {
@@ -1296,9 +1361,9 @@ impl Qwen4Gpu {
         let mut swaps = 4;
         for &e in &missing {
             let owner = &ec.owner[layer];
-            let slot = owner.iter().position(|&o| o < 0).or_else(|| {
+            let slot = owner.iter().position(|&o| o == FREE).or_else(|| {
                 let used = |s: usize| users[owner[s] as usize].len();
-                (0..ec.slots).min_by_key(|&s| used(s)).filter(|&s| swaps > 0 && users[e].len() > 2 * used(s) + 8).inspect(|_| swaps -= 1)
+                (0..ec.slots).filter(|&s| owner[s] >= 0).min_by_key(|&s| used(s)).filter(|&s| swaps > 0 && users[e].len() > 2 * used(s) + 8).inspect(|_| swaps -= 1)
             });
             let Some(slot) = slot else { break };
             self.gpu.load_expert(ec, layer, e, slot)?;
@@ -1446,6 +1511,200 @@ impl Qwen4Gpu {
             unsafe { l.launch(grid(hidden.div_ceil(256), touched.len(), 1)) }.map_err(cuda_err("launching moe_add"))?;
         }
         Ok(())
+    }
+}
+
+/// A chat's state copied to RAM.
+struct Copied {
+    pos: usize,
+    recent: Vec<u32>,
+    /// The last inputs of the n-gram convolution.
+    past: Vec<f32>,
+    /// Layer, state and convolution history of each DeltaNet layer.
+    deltanet: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    /// Layer, pages and unfinished block of each attention layer.
+    kv: Vec<(usize, Vec<Vec<u8>>, Vec<f32>)>,
+}
+
+impl Copied {
+    fn bytes(&self) -> usize {
+        let dn: usize = self.deltanet.iter().map(|(_, a, b)| a.len() + b.len()).sum();
+        let kv: usize = self.kv.iter().map(|(_, p, o)| p.iter().map(Vec::len).sum::<usize>() + o.len() * 4).sum();
+        (self.past.len() + dn + self.recent.len()) * 4 + kv
+    }
+}
+
+impl Qwen4Gpu {
+    fn copy_out(&self) -> Result<Copied> {
+        let dn = self.gpu.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
+        let mut deltanet = Vec::new();
+        for (&l, (st, conv)) in &dn.as_ref().context("GPU DeltaNet was never enabled")?.layers {
+            deltanet.push((l, self.fetch(st)?, self.fetch(conv)?));
+        }
+        let page = page_bytes(self.cfg.n_head_kv, self.q.indexer_head_dim);
+        let mut kv = Vec::new();
+        for (&l, c) in &self.kv {
+            let pages = c.pages.iter().map(|p| p.read(&self.gpu, page)).collect::<Result<_>>().with_context(|| format!("copying the KV pages of layer {l}"))?;
+            kv.push((l, pages, c.open.as_ref().map_or(Ok(vec![]), |o| self.fetch(o))?));
+        }
+        deltanet.sort_by_key(|d| d.0);
+        kv.sort_by_key(|k| k.0);
+        let past = self.ngram.as_ref().map_or(Ok(vec![]), |g| self.fetch(&g.past))?;
+        Ok(Copied { pos: self.pos, recent: self.recent.clone(), past, deltanet, kv })
+    }
+
+    fn copy_in(&mut self, c: &Copied) -> Result<()> {
+        self.check_copy(c)?;
+        self.reset()?;
+        for (l, pages, open) in &c.kv {
+            self.grow(*l, c.pos)?;
+            let s = self.gpu.stream.clone();
+            let kv = self.kv.get_mut(l).with_context(|| format!("layer {l} has no KV cache"))?;
+            for (from, to) in pages.iter().zip(&mut kv.pages) {
+                to.write(&self.gpu, from).with_context(|| format!("restoring the KV pages of layer {l}"))?;
+            }
+            kv.open = if open.is_empty() { None } else { Some(s.clone_htod(open).map_err(cuda_err("restoring block keys"))?) };
+        }
+        let s = &self.gpu.stream;
+        if let Some(g) = &mut self.ngram {
+            s.memcpy_htod(&c.past, &mut g.past).map_err(cuda_err("restoring the n-gram history"))?;
+        }
+        let mut dn = self.gpu.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
+        let dn = dn.as_mut().context("GPU DeltaNet was never enabled")?;
+        for (l, st, conv) in &c.deltanet {
+            let (sd, cd) = dn.layers.get_mut(l).with_context(|| format!("layer {l} has no DeltaNet state"))?;
+            s.memcpy_htod(st, sd).map_err(cuda_err("restoring a DeltaNet state"))?;
+            s.memcpy_htod(conv, cd).map_err(cuda_err("restoring a DeltaNet history"))?;
+        }
+        s.synchronize().map_err(cuda_err("finishing the restore"))?;
+        self.recent.clone_from(&c.recent);
+        self.pos = c.pos;
+        Ok(())
+    }
+
+    /// Checks that a copy fits this model, as one read from a file may not.
+    fn check_copy(&self, c: &Copied) -> Result<()> {
+        ensure!(c.pos <= self.context, "the saved chat has {} tokens, over the limit of {}", c.pos, self.context);
+        ensure!(c.recent.len() == self.recent.len() && c.past.len() == self.ngram.as_ref().map_or(0, |g| g.past.len()), "the saved chat's n-gram state has the wrong size");
+        let (page, dim) = (page_bytes(self.cfg.n_head_kv, self.q.indexer_head_dim), self.q.indexer_head_dim);
+        ensure!(c.kv.len() == self.kv.len(), "the saved chat has {} KV caches, the model {}", c.kv.len(), self.kv.len());
+        for (l, pages, open) in &c.kv {
+            let fits = self.kv.contains_key(l) && pages.len() == c.pos.div_ceil(PAGE_TOKENS) && pages.iter().all(|p| p.len() == page);
+            ensure!(fits && (open.is_empty() || open.len() == 3 * dim), "the saved KV cache of layer {l} doesn't fit {} tokens", c.pos);
+            // Blocks can only be picked if their keys were kept while the text was read.
+            ensure!(self.context <= self.q.indexer_top_k || c.pos.is_multiple_of(4) || !open.is_empty(), "the saved chat has no block keys; it was saved with a shorter --ctx");
+        }
+        let dn = self.gpu.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
+        let layers = &dn.as_ref().context("GPU DeltaNet was never enabled")?.layers;
+        ensure!(c.deltanet.len() == layers.len(), "the saved chat has {} DeltaNet states, the model {}", c.deltanet.len(), layers.len());
+        for (l, st, conv) in &c.deltanet {
+            ensure!(layers.get(l).is_some_and(|(a, b)| a.len() == st.len() && b.len() == conv.len()), "the saved DeltaNet state of layer {l} has the wrong size");
+        }
+        Ok(())
+    }
+}
+
+/// The model behind the interface that chats and the server use. It holds one
+/// conversation at a time.
+pub struct Hosted(Mutex<(Option<u64>, Qwen4Gpu)>);
+
+impl Hosted {
+    pub fn new(m: Qwen4Gpu) -> Self {
+        Self(Mutex::new((None, m)))
+    }
+
+    /// Loads the experts that were used most last time. Returns how many.
+    pub fn load_hot(&self, path: &std::path::Path, fingerprint: u64) -> Result<usize> {
+        self.lock()?.1.gpu.load_hot(path, fingerprint)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, (Option<u64>, Qwen4Gpu)>> {
+        self.0.lock().map_err(|_| anyhow!("the model's lock is poisoned"))
+    }
+}
+
+impl Accel for Hosted {
+    fn matvec(&self, _: &str, _: &[f32]) -> Option<Result<Vec<f32>>> {
+        None
+    }
+
+    fn run_model(&self, seq: u64, pos0: usize, tokens: &[u32]) -> Result<Vec<f32>> {
+        let mut g = self.lock()?;
+        let (owner, m) = &mut *g;
+        if *owner != Some(seq) {
+            ensure!(pos0 == 0, "the GPU no longer holds this conversation");
+            m.reset()?;
+        }
+        ensure!(m.pos == pos0, "the GPU is at position {}, the conversation at {pos0}", m.pos);
+        // A failed run leaves the state half done, so nobody owns it until it succeeds.
+        *owner = None;
+        let out = m.forward(tokens, false)?;
+        *owner = Some(seq);
+        Ok(out.data)
+    }
+
+    fn save_hot(&self, path: &std::path::Path, fingerprint: u64) -> Result<Option<usize>> {
+        self.lock()?.1.gpu.save_hot(path, fingerprint).map(Some)
+    }
+
+    fn park(&self, seq: u64) -> Result<Option<Parked>> {
+        let g = self.lock()?;
+        ensure!(g.0 == Some(seq), "the GPU no longer holds this conversation");
+        let c = g.1.copy_out()?;
+        Ok(Some(Parked { bytes: c.bytes(), data: Box::new(c) }))
+    }
+
+    fn unpark(&self, seq: u64, p: &Parked) -> Result<()> {
+        let c = p.data.downcast_ref::<Copied>().context("the saved state is from another kind of model")?;
+        let mut g = self.lock()?;
+        g.0 = None;
+        g.1.copy_in(c)?;
+        g.0 = Some(seq);
+        Ok(())
+    }
+
+    fn write_parked(&self, p: &Parked, w: &mut W) -> Result<()> {
+        let c = p.data.downcast_ref::<Copied>().context("the saved state is from another kind of model")?;
+        w.usize(c.pos)?;
+        w.slice(&c.recent)?;
+        w.slice(&c.past)?;
+        w.usize(c.deltanet.len())?;
+        for (l, st, conv) in &c.deltanet {
+            w.usize(*l)?;
+            w.slice(st)?;
+            w.slice(conv)?;
+        }
+        w.usize(c.kv.len())?;
+        for (l, pages, open) in &c.kv {
+            w.usize(*l)?;
+            w.usize(pages.len())?;
+            pages.iter().try_for_each(|p| w.slice(p))?;
+            w.slice(open)?;
+        }
+        Ok(())
+    }
+
+    fn read_parked(&self, r: &mut R) -> Result<Parked> {
+        let (pos, recent, past) = (r.usize()?, r.vec()?, r.vec()?);
+        let (mut deltanet, mut kv) = (Vec::new(), Vec::new());
+        for _ in 0..r.usize()? {
+            deltanet.push((r.usize()?, r.vec()?, r.vec()?));
+        }
+        for _ in 0..r.usize()? {
+            let l = r.usize()?;
+            let mut pages = Vec::new();
+            for _ in 0..r.usize()? {
+                pages.push(r.vec()?);
+            }
+            kv.push((l, pages, r.vec()?));
+        }
+        let c = Copied { pos, recent, past, deltanet, kv };
+        self.lock()?.1.check_copy(&c)?;
+        Ok(Parked { bytes: c.bytes(), data: Box::new(c) })
+    }
+
+    fn report(&self) -> Option<String> {
+        self.lock().ok()?.1.report().ok()
     }
 }
 

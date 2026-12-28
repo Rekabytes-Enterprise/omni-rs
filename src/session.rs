@@ -384,6 +384,15 @@ impl<'m, 'a> Session<'m, 'a> {
     /// Adds tokens to the conversation (prompt text, or a forced token), in batches.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<()> {
         ensure!(!tokens.is_empty(), "nothing to feed");
+        if self.m.cfg.qwen4.is_some() {
+            let device = self.m.accel.context("Qwen4 needs --gpu")?;
+            let at = self.st.pos;
+            let logits = device.run_model(self.st.id, at, tokens).with_context(|| format!("tokens at positions {at}..{}", at + tokens.len()))?;
+            self.logits = Some(logits);
+            self.st.pos += tokens.len();
+            self.history.extend_from_slice(tokens);
+            return self.check_sync();
+        }
         for chunk in tokens.chunks(self.batch) {
             let at = self.st.pos;
             let (hs, _) = self.m.run_layers(&mut self.st, chunk, None).with_context(|| format!("tokens at positions {at}..{}", at + chunk.len()))?;

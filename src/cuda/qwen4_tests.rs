@@ -230,7 +230,7 @@ fn cached(g: &Qwen4Gpu, layer: usize) -> [Vec<f32>; 2] {
     let row = 2 * HEAD;
     let mut out = [vec![], vec![]];
     for (p, page) in g.kv[&layer].pages.iter().enumerate() {
-        let b = g.gpu.stream.clone_dtoh(page).unwrap();
+        let b = page.read(&g.gpu, page_bytes(2, 128)).unwrap();
         let here = (g.pos - p * PAGE_TOKENS).min(PAGE_TOKENS);
         for (z, out) in out.iter_mut().enumerate() {
             for i in z * PAGE_TOKENS * row..(z * PAGE_TOKENS + here) * row {
@@ -480,4 +480,40 @@ fn picks_the_best_blocks() {
             }
         }
     }
+}
+
+/// A chat goes on the same after others used the GPU, also through a file.
+#[test]
+fn chats_take_turns() {
+    let Some(g) = gpu(16) else { return };
+    let host = Hosted::new(g);
+    let mut rng = Rng(31);
+    let mut text = |n: usize| (0..n).map(|_| rng.next() % 512).collect::<Vec<u32>>();
+    // Past a page of the KV cache, past the block budget and inside a block.
+    let (a, b, next) = (text(1701), text(90), text(6));
+    host.run_model(1, 0, &a).unwrap();
+    let parked = host.park(1).unwrap().unwrap();
+    let want: Vec<Vec<f32>> = next.iter().enumerate().map(|(i, t)| host.run_model(1, a.len() + i, &[*t]).unwrap()).collect();
+
+    host.run_model(2, 0, &b).unwrap();
+    assert!(host.run_model(1, a.len(), &next).is_err(), "chat 1 is not on the GPU");
+    assert!(host.park(1).is_err());
+
+    let mut file = Vec::new();
+    host.write_parked(&parked, &mut W::new(&mut file)).unwrap();
+    let mut read = std::io::Cursor::new(&file);
+    let mut r = R::new(&mut read, file.len() as u64);
+    let loaded = host.read_parked(&mut r).unwrap();
+    r.finish().unwrap();
+    assert_eq!(loaded.bytes, parked.bytes);
+    for (seq, p) in [(1, &parked), (3, &loaded)] {
+        host.run_model(9, 0, &b).unwrap();
+        host.unpark(seq, p).unwrap();
+        for (i, t) in next.iter().enumerate() {
+            assert_eq!(host.run_model(seq, a.len() + i, &[*t]).unwrap(), want[i], "token {i} after restoring");
+        }
+    }
+    // A failed run leaves the chat unusable instead of wrong.
+    assert!(host.run_model(3, a.len() + next.len(), &[9999]).is_err());
+    assert!(host.run_model(3, a.len() + next.len(), &next).is_err());
 }

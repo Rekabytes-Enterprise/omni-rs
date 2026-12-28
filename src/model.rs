@@ -211,6 +211,11 @@ pub trait Accel: Sync {
     fn moe(&self, _layer: usize, _xs: &[Vec<f32>], _routes: &[Routes], _shared_scale: &[f32], _cpu: &CpuExperts) -> Option<Result<Vec<Vec<f32>>>> {
         None
     }
+    /// Runs tokens at `pos0..` of conversation `seq` through a whole model that
+    /// lives on the device. Returns next-token scores after the last one.
+    fn run_model(&self, _seq: u64, _pos0: usize, _tokens: &[u32]) -> Result<Vec<f32>> {
+        bail!("this device doesn't run whole models")
+    }
     /// Starts a resident pass: the device keeps these hidden states between
     /// layers (norms, DeltaNet and residual adds run there). `None` when the
     /// device can't run one; then the model uses the per-layer path.
@@ -491,10 +496,13 @@ impl State {
     }
 
     pub fn new(cfg: &ModelConfig) -> Self {
+        // Qwen4's state is all on the device.
+        let on_device = cfg.qwen4.is_some();
         let dv = cfg.ssm_inner / cfg.ssm_dt_rank;
         let layers = (0..cfg.n_layers)
             .map(|i| match cfg.layer_kind(i) {
                 LayerKind::Attention => LayerState::Attention { k: Vec::new(), v: Vec::new() },
+                _ if on_device => LayerState::DeltaNet { s: Vec::new(), conv: Vec::new() },
                 _ => {
                     let conv_ch = 2 * cfg.ssm_groups * cfg.ssm_state + cfg.ssm_inner;
                     LayerState::DeltaNet {
@@ -522,7 +530,6 @@ impl State {
 impl<'a> Model<'a> {
     pub fn new(file: &'a GgufFile, opt: Options) -> Result<Self> {
         let cfg = ModelConfig::from_header(&file.header)?;
-        cfg.ensure_runnable()?;
         ensure!(cfg.ssm_inner % cfg.ssm_dt_rank == 0, "ssm.inner_size {} is not divisible by {} value heads", cfg.ssm_inner, cfg.ssm_dt_rank);
         ensure!(cfg.ssm_dt_rank % cfg.ssm_groups == 0, "{} value heads cannot share {} key heads evenly", cfg.ssm_dt_rank, cfg.ssm_groups);
         ensure!(cfg.n_head % cfg.n_head_kv == 0, "{} query heads cannot share {} KV heads evenly", cfg.n_head, cfg.n_head_kv);
@@ -1025,6 +1032,7 @@ impl<'a> Model<'a> {
     /// tokens after it can be undone with `rollback`.
     pub fn run_layers(&self, state: &mut State, tokens: &[u32], save_after: Option<usize>) -> Result<(Vec<Vec<f32>>, Checkpoint)> {
         ensure!(!tokens.is_empty(), "run_layers got no tokens");
+        self.cfg.ensure_runnable()?;
         ensure!(state.layers.len() == self.cfg.n_layers, "state has {} layers, model has {}", state.layers.len(), self.cfg.n_layers);
         if let Some(i) = save_after {
             ensure!(i < tokens.len(), "checkpoint after token {i} of a batch of {}", tokens.len());

@@ -2,9 +2,9 @@
 
 A Rust inference engine for local LLMs, with its own CUDA kernels. It targets **Qwen4-35B-A3B** on an RTX 3060 Ti (8 GB) with 32 GB of RAM.
 
-**Status:** Qwen4 (`qwen4exp`) runs on the GPU with `omni generate --gpu --vram-gb 8.2` and `omni top --gpu`, with sparse attention for long texts (tested up to 30,000 tokens so far). `omni reference` runs it on the CPU, which is slow and meant for checking. Chat and the server are next. The plan and the list of kernels are in [docs/qwen4-plan.md](docs/qwen4-plan.md). The engine runs the older `qwen35` and `qwen35moe` architectures.
+**Status:** Qwen4 (`qwen4exp`) runs on the GPU in `omni generate`, `omni chat` and `omni serve`, with up to 131,072 tokens of context. The server section below has the command. `omni reference` runs the model on the CPU, which is slow and meant for checking. The plan and all measurements are in [docs/qwen4-plan.md](docs/qwen4-plan.md). The engine also runs the older `qwen35` and `qwen35moe` architectures.
 
-Omni began as a copy of `earlier-engine` on 2026-12-23. All measurements below come from that engine, with the older models.
+Omni began as a copy of `earlier-engine` on 2026-12-23. Unless they name Qwen4, the measurements below come from that engine, with the older models, which are no longer on rkb.
 
 This project is separate from Omni System One (`~/github/omni`), which is a decision model.
 
@@ -389,13 +389,13 @@ use the model:
 
 ```sh
 ./target/release/omni serve \
-  older-35B=$HOME/models/Older-35B-Q4_K_M.gguf \
-  older-35B=$HOME/models/Older-35B-Q4_K_M.gguf \
-  --port 8090 --gpu --threads 4 --cpus 6,7,14,15 \
-  --vram-gb 8.2 --mtp --stream-gb 4 --kv8 --ctx 32768
+  qwen4-35b=$HOME/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
+  --port 8090 --think --gpu --threads 4 --cpus 6,7,14,15 \
+  --vram-gb 8.2 --kv8 --ctx 131072 --park-gb 2
 ```
 
-With a single model, give the path alone (plus `--name` to set its name).
+For a model split into parts, give the first part. With a single model, the path alone is enough (plus `--name` to set
+its name). `--mtp`, `--lookup` and `--stream-gb` don't work with Qwen4 yet, and the server says so and stops.
 
 To keep it running across reboots and crashes, install it as a systemd user
 service (`deploy/omni-serve.service`, with the 19 GB RAM cap and a restart
@@ -471,13 +471,14 @@ How it works:
   strings; others are parsed as JSON.
 - **Thinking** is off unless `--think` is given or the request sets
   `chat_template_kwargs.enable_thinking`, `enable_thinking`, or a
-  `reasoning_effort` other than `none`.
+  `reasoning_effort` other than `none`. Qwen4 has three levels, `low`, `high` and `xhigh`, and uses `high` when the
+  request names none.
 - **Sampling** is greedy. `temperature` and `top_p` are ignored.
 - While a model loads or a long prompt is read, the stream sends SSE comments
   (`: loading the model`, `: reading prompt 512/4000`) to keep the connection
   alive.
 
-Measured on rkb (35B, the command above): 37.3 tokens/s warm on a 500-token
+Measured on rkb with older 35B, `--mtp --stream-gb 4`: 37.3 tokens/s warm on a 500-token
 answer, the same as `generate`. A tool-call round trip where the client sent
 the answer back without its reasoning reused 397 of 447 prompt tokens.
 

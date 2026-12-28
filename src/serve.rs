@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use omni::chat::{self, Delta, OutputParser, ToolCall};
+use omni::chat::{self, Effort, Delta, OutputParser, ToolCall};
 use omni::config::ModelConfig;
 use omni::gguf::GgufFile;
 use omni::model::{Model, Parked};
@@ -36,6 +36,8 @@ use crate::{open_static, ram_report, save_hot, setup_gpu, stop_tokens, ExpArgs, 
 /// Prompt tokens fed per step while reading a prompt; progress is reported
 /// (and the client kept alive) between steps.
 const FEED_STEP: usize = 512;
+/// The same for Qwen4, which reads prompts in groups of this size.
+const FEED_STEP_QWEN4: usize = 4096;
 /// Largest request body accepted.
 const MAX_BODY: usize = 64 << 20;
 /// Answers remembered for re-use (see `chat::signature`).
@@ -61,7 +63,7 @@ struct Job {
     model: usize,
     messages: Vec<Value>,
     tools: Option<Vec<Value>>,
-    think: bool,
+    effort: Effort,
     max_tokens: usize,
     events: Sender<Event>,
 }
@@ -630,7 +632,7 @@ fn run_model(
     let t_load = Instant::now();
     let tok = Tokenizer::from_header(&file.header)?;
     let moe = ModelConfig::from_header(&file.header)?.is_moe();
-    let hot = HotList::for_model(path, &g)?;
+    let hot = HotList::for_model(path, file, &g);
     let gpu = setup_gpu(file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
@@ -640,7 +642,7 @@ fn run_model(
     let newline = tok.encode("\n")?;
     let (dcfg, batch) = (exp.drafts(moe), exp.batch());
     let new_session = || Session::new(&m, dcfg, batch);
-    let fingerprint = std::fs::metadata(path).with_context(|| format!("reading the size of {}", path.display()))?.len();
+    let fingerprint = file.fingerprint();
     let mut slots = Slots { list: Vec::new(), active: None, setup: None, keep, accel: m.accel, dir: path.with_extension("chats"), fingerprint, dirty: false };
     // The exact text of each answer given (see `chat::signature`), for all chats.
     let mut exact: HashMap<String, String> = HashMap::new();
@@ -677,7 +679,7 @@ fn run_model(
             return Ok(After::Switch(job));
         }
         let t0 = Instant::now();
-        let r = run_job(&job, &mut slots, &mut exact, &tok, &stop, &close, &newline, &new_session, g.ctx);
+        let r = run_job(&job, &mut slots, &mut exact, &tok, &stop, &close, &newline, &new_session, g.ctx, m.cfg.qwen4.is_some());
         match r {
             Ok(Some(f)) => {
                 let secs = t0.elapsed().as_secs_f64();
@@ -738,8 +740,10 @@ fn run_job<'m, 'a>(
     newline: &[u32],
     new_session: &dyn Fn() -> Result<Session<'m, 'a>>,
     ctx: usize,
+    qwen4: bool,
 ) -> Result<Option<Finished>> {
-    let prompt = chat::render(&job.messages, job.tools.as_deref(), job.think, exact).map_err(|e| BadRequest(format!("{e:#}")))?;
+    let think = job.effort != Effort::Off;
+    let prompt = if qwen4 { chat::render_qwen4(&job.messages, job.tools.as_deref(), job.effort, exact) } else { chat::render(&job.messages, job.tools.as_deref(), think, exact) }.map_err(|e| BadRequest(format!("{e:#}")))?;
 
     // Pick where to start, and what is left to read. Nothing changes until
     // the context check has passed.
@@ -797,12 +801,13 @@ fn run_job<'m, 'a>(
     slots.list[i].clean = false;
     let t_read = Instant::now();
     let mut done = 0usize;
+    let feed_step = if qwen4 { FEED_STEP_QWEN4 } else { FEED_STEP };
     // If the client leaves while the prompt is read (a harness's request
     // timeout on a long chat), the read goes on to the end and the chat is
     // kept: the client's retry has the same prompt and only waits for the rest.
     let mut gone = false;
     for (k, part) in parts.iter().enumerate() {
-        for step in part.chunks(FEED_STEP) {
+        for step in part.chunks(feed_step) {
             let at = cached + done;
             slots.list[i].sess.feed(step).with_context(|| format!("reading prompt tokens {at}..{} of {prompt_tokens}", at + step.len()))?;
             done += step.len();
@@ -811,7 +816,7 @@ fn run_job<'m, 'a>(
                 eprintln!("[request: the client left at {done} of {n_new} new tokens; reading the rest so its retry can go on from there]");
             }
             // The log shows long reads moving (every 4096 tokens).
-            if n_new > 4096 && done % 4096 < FEED_STEP && done < n_new {
+            if n_new > 4096 && done % 4096 < feed_step && done < n_new {
                 let secs = t_read.elapsed().as_secs_f64();
                 eprintln!("[reading the prompt: {done} of {n_new} new tokens, {:.1} tokens/s]", done as f64 / secs.max(1e-9));
             }
@@ -845,7 +850,7 @@ fn run_job<'m, 'a>(
 
     // Answer.
     let t_gen = Instant::now();
-    let mut parser = OutputParser::new(job.think);
+    let mut parser = OutputParser::new(think);
     let mut generated = String::new();
     let mut pending: Vec<u8> = Vec::new();
     let mut n = 0;
@@ -1100,12 +1105,15 @@ fn chat_completions(stream: &TcpStream, req: &Request, sh: &Shared) -> Result<()
     };
     let tool_choice_none = body.get("tool_choice").and_then(Value::as_str) == Some("none");
     let tools = body.get("tools").and_then(Value::as_array).filter(|t| !t.is_empty() && !tool_choice_none).cloned();
-    let think = body
-        .pointer("/chat_template_kwargs/enable_thinking")
-        .or_else(|| body.get("enable_thinking"))
-        .and_then(Value::as_bool)
-        .or_else(|| body.get("reasoning_effort").and_then(Value::as_str).map(|e| e != "none"))
-        .unwrap_or(sh.think);
+    let think = body.pointer("/chat_template_kwargs/enable_thinking").or_else(|| body.get("enable_thinking")).and_then(Value::as_bool);
+    let named = body.get("reasoning_effort").and_then(Value::as_str).map(Effort::from_name);
+    let effort = match (think, named) {
+        (Some(false), _) => Effort::Off,
+        (Some(true), None | Some(Effort::Off)) => Effort::High,
+        (_, Some(e)) => e,
+        (None, None) if sh.think => Effort::High,
+        (None, None) => Effort::Off,
+    };
     let max_tokens = body
         .get("max_completion_tokens")
         .or_else(|| body.get("max_tokens"))
@@ -1131,7 +1139,7 @@ fn chat_completions(stream: &TcpStream, req: &Request, sh: &Shared) -> Result<()
     let model = requested.unwrap_or(&sh.names[0]).to_string();
 
     let (tx, rx) = channel();
-    let job = Job { model: index, messages, tools, think, max_tokens, events: tx };
+    let job = Job { model: index, messages, tools, effort, max_tokens, events: tx };
     let sent = sh.jobs.lock().map_err(|_| anyhow::anyhow!("the job queue lock is poisoned"))?.send(job);
     if sent.is_err() {
         return send_json(stream, 503, &error_body("server_error", "the model worker has stopped; see the server log"));

@@ -355,6 +355,12 @@ impl GgufFile {
     }
 
     /// Offset of a tensor's data, counting all parts end to end (see `release`).
+    /// Size of the model in bytes, all parts together. Saved chats and hot-expert
+    /// lists carry it to recognise the model they belong to.
+    pub fn fingerprint(&self) -> u64 {
+        self.parts.iter().map(|p| p.len() as u64).sum()
+    }
+
     pub fn tensor_offset(&self, name: &str) -> Result<usize> {
         let t = self.header.tensor(name).with_context(|| format!("tensor {name} not in file"))?;
         Ok(self.bases[t.part] + (self.header.data_offsets[t.part] + t.offset) as usize)
