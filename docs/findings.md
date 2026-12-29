@@ -6,19 +6,13 @@ Everything here was measured on one PC in December 2026: RTX 3060 Ti with 8 GB, 
 
 Copies from RAM to the card ran at 7.6 GB/s. A Linux setting (the card's IOMMU group was on `DMA-FQ`) was slowing them down. With `identity` they run at 25.3 GB/s. Nothing in Omni changed, and reading got 34% faster. Our goal was 1,200 tokens per second.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/reading-speed-dark.svg">
-  <img src="images/reading-speed-light.svg" width="640" alt="Reading a 30,400-token text. Before, 28 December: 569; With new card programs for groups of tokens: 889; With the PCIe link fixed: 1,190">
-</picture>
+![Reading speed: 569, 889, then 1,190 tokens per second](images/reading-speed.png)
 
 ## 2. Guessing ahead only paid off after another fix
 
 A small extra block guesses the next two tokens, and the model checks them in one go. Alone, that gained nothing we could measure. Checking three tokens needs more experts, and the CPU had to compute the ones missing from the card. Once the card took a share of them, guessing helped.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/writing-speed-dark.svg">
-  <img src="images/writing-speed-light.svg" width="640" alt="Writing, one change at a time. Plain: 38; Guessing 2 tokens ahead: 39; + card and CPU share missed experts: 44; + better choice of experts to keep on the card: 50">
-</picture>
+![Writing speed: 38, 39, 44, then 50 tokens per second](images/writing-speed.png)
 
 Two later changes were tested on other prompts. Letting the card pick its own experts took writing from 50.4 to 52 tokens/s, and the faster link took it to 55.
 
@@ -26,10 +20,7 @@ Two later changes were tested on other prompts. Letting the card pick its own ex
 
 In 30 of the 40 layers the model keeps a running state that can't be wound back. Without a copy of it, one edited word means reading the whole text again. Omni saves a 66 MB copy every 4,096 tokens, which takes 28 ms.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/first-word-dark.svg">
-  <img src="images/first-word-light.svg" width="640" alt="Wait for the first word, 30,400-token text. Reading all of it: 34.7 s; Another question about the same text: 3.2 s; The last message edited: 1.3 s; After a stopped answer: 1.2 s; The same prompt again: 0.31 s">
-</picture>
+![Wait for the first word: 34.7 s for a full read, 0.31 to 3.2 s after](images/first-word.png)
 
 ## 4. Predicting experts wasn't worth building
 

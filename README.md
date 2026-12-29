@@ -1,3 +1,5 @@
+![Omni: a 35B model on an 8 GB card](docs/images/banner.png)
+
 # Omni
 
 Omni runs a 35-billion-parameter AI model, Qwen4-35B-A3B, on a home PC with an 8 GB graphics card. It's written in Rust, with its own programs for the card (CUDA), and serves the OpenAI chat API.
@@ -18,10 +20,7 @@ The model file is 32.9 GB, four times the card's memory. Omni keeps the busiest 
 
 Each layer of the model has 256 small parts called experts, and each token uses 8 of them. Only the experts move around. The other layers stay on the card.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg">
-  <img src="docs/images/memory-light.svg" width="640" alt="Where the model lives. Graphics card, 8 GB: 67 of 256 experts per layer, the shared layers and the chat. RAM: 110 more experts per layer that the card can copy at 25.3 GB per second, the rest for the CPU, and other chats. SSD: the 32.9 GB model file with an 11.5 GB word table.">
-</picture>
+![Where the 256 experts of a layer are kept](docs/images/memory.png)
 
 When a token needs an expert that isn't on the card, there are two ways to go on. The card copies it from RAM, or the CPU computes it. Omni measures what both cost on your PC and splits the work so they finish together.
 
