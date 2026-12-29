@@ -2483,7 +2483,7 @@ impl Qwen4Gpu {
     }
 }
 
-/// A chat's state copied to RAM.
+/// A chat's state copied to RAM. A save point has no pages.
 struct Copied {
     pos: usize,
     recent: Vec<u32>,
@@ -2506,7 +2506,7 @@ impl Copied {
 }
 
 impl Qwen4Gpu {
-    fn copy_out(&self) -> Result<Copied> {
+    fn copy_out(&self, with_pages: bool) -> Result<Copied> {
         let dn = self.gpu.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
         let mut deltanet = Vec::new();
         for (&l, (st, conv)) in &dn.as_ref().context("GPU DeltaNet was never enabled")?.layers {
@@ -2516,7 +2516,7 @@ impl Qwen4Gpu {
         let mut kv = Vec::new();
         for (&l, c) in &self.kv {
             // A guess that was taken back can leave an empty page behind.
-            let used = self.kv_len(l, self.pos).div_ceil(PAGE_TOKENS);
+            let used = if with_pages { self.kv_len(l, self.pos).div_ceil(PAGE_TOKENS) } else { 0 };
             let pages = c.pages.iter().take(used).map(|p| p.read(&self.gpu, page)).collect::<Result<_>>().with_context(|| format!("copying the KV pages of layer {l}"))?;
             kv.push((l, pages, c.open.as_ref().map_or(Ok(vec![]), |o| self.fetch(o))?));
         }
@@ -2527,10 +2527,11 @@ impl Qwen4Gpu {
         Ok(Copied { pos: self.pos, recent: self.recent.clone(), past, deltanet, kv, last })
     }
 
-    fn copy_in(&mut self, c: &Copied) -> Result<()> {
-        self.check_copy(c)?;
+    /// Restores `c`, with the KV pages of `from`: the same copy, or a later one of the same text.
+    fn copy_in(&mut self, c: &Copied, from: &Copied) -> Result<()> {
+        self.check_copy(c, from)?;
         self.reset()?;
-        for (l, pages, open) in &c.kv {
+        for ((l, _, open), (_, pages, _)) in c.kv.iter().zip(&from.kv) {
             self.grow(*l, self.kv_len(*l, c.pos))?;
             let s = self.gpu.stream.clone();
             let kv = self.kv.get_mut(l).with_context(|| format!("layer {l} has no KV cache"))?;
@@ -2560,14 +2561,15 @@ impl Qwen4Gpu {
     }
 
     /// Checks that a copy fits this model, as one read from a file may not.
-    fn check_copy(&self, c: &Copied) -> Result<()> {
+    fn check_copy(&self, c: &Copied, from: &Copied) -> Result<()> {
         ensure!(c.pos <= self.context, "the saved chat has {} tokens, over the limit of {}", c.pos, self.context);
+        ensure!(c.pos <= from.pos, "the save point is at {} tokens, the chat only at {}", c.pos, from.pos);
         ensure!(c.recent.len() == self.recent.len() && c.past.len() == self.ngram.as_ref().map_or(0, |g| g.past.len()), "the saved chat's n-gram state has the wrong size");
         let (page, dim) = (page_bytes(self.cfg.n_head_kv, self.q.indexer_head_dim), self.q.indexer_head_dim);
-        ensure!(c.kv.len() == self.kv.len(), "the saved chat has {} KV caches, the model {}", c.kv.len(), self.kv.len());
-        for (l, pages, open) in &c.kv {
+        ensure!(c.kv.len() == self.kv.len() && from.kv.len() == self.kv.len(), "the saved chat has {} KV caches, the model {}", c.kv.len(), self.kv.len());
+        for ((l, _, open), (other, pages, _)) in c.kv.iter().zip(&from.kv) {
             let len = self.kv_len(*l, c.pos);
-            let fits = self.kv.contains_key(l) && pages.len() == len.div_ceil(PAGE_TOKENS) && pages.iter().all(|p| p.len() == page);
+            let fits = l == other && self.kv.contains_key(l) && pages.len() == self.kv_len(*l, from.pos).div_ceil(PAGE_TOKENS) && pages.iter().all(|p| p.len() == page);
             ensure!(fits && (open.is_empty() || open.len() == 3 * dim), "the saved KV cache of layer {l} doesn't fit {} tokens", c.pos);
             // Blocks can only be picked if their keys were kept while the text was read.
             ensure!(self.context <= self.q.indexer_top_k || len.is_multiple_of(4) || !open.is_empty(), "the saved chat has no block keys; it was saved with a shorter --ctx");
@@ -2647,15 +2649,28 @@ impl Accel for Hosted {
     fn park(&self, seq: u64) -> Result<Option<Parked>> {
         let g = self.lock()?;
         ensure!(g.0 == Some(seq), "the GPU no longer holds this conversation");
-        let c = g.1.copy_out()?;
+        let c = g.1.copy_out(true)?;
+        Ok(Some(Parked { bytes: c.bytes(), data: Box::new(c) }))
+    }
+
+    fn mark(&self, seq: u64) -> Result<Option<Parked>> {
+        let g = self.lock()?;
+        ensure!(g.0 == Some(seq), "the GPU no longer holds this conversation");
+        let c = g.1.copy_out(false)?;
         Ok(Some(Parked { bytes: c.bytes(), data: Box::new(c) }))
     }
 
     fn unpark(&self, seq: u64, p: &Parked) -> Result<()> {
-        let c = p.data.downcast_ref::<Copied>().context("the saved state is from another kind of model")?;
+        self.unpark_at(seq, p, p)
+    }
+
+    fn unpark_at(&self, seq: u64, p: &Parked, mark: &Parked) -> Result<()> {
+        let wrong = "the saved state is from another kind of model";
+        let from = p.data.downcast_ref::<Copied>().context(wrong)?;
+        let c = mark.data.downcast_ref::<Copied>().context(wrong)?;
         let mut g = self.lock()?;
         g.0 = None;
-        g.1.copy_in(c)?;
+        g.1.copy_in(c, from)?;
         g.0 = Some(seq);
         Ok(())
     }
@@ -2702,7 +2717,7 @@ impl Accel for Hosted {
         let g = self.lock()?;
         let last = if g.1.mtp.is_some() && pos > 0 { r.vec().context("saved without --mtp")? } else { vec![] };
         let c = Copied { pos, recent, past, deltanet, kv, last };
-        g.1.check_copy(&c)?;
+        g.1.check_copy(&c, &c)?;
         Ok(Parked { bytes: c.bytes(), data: Box::new(c) })
     }
 

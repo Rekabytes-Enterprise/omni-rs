@@ -708,6 +708,56 @@ fn chats_take_turns() {
     assert!(host.run_model(3, a.len() + next.len(), &next).is_err());
 }
 
+/// A chat can go back to a save point after it has gone on, with the same scores and
+/// guesses as the first time. Also under another id, and from an earlier point again.
+#[test]
+fn chats_go_back_to_save_points() {
+    let Some(g) = gpu_mtp(16) else { return };
+    let host = Hosted::new(g);
+    let mut rng = Rng(53);
+    let mut text = |n: usize| (0..n).map(|_| rng.next() % 512).collect::<Vec<u32>>();
+    let play = |seq: u64, at: usize, t: &[u32]| {
+        let first: Vec<Vec<f32>> = t.iter().enumerate().map(|(i, t)| host.run_model(seq, at + i, &[*t]).unwrap()).collect();
+        let at = at + t.len();
+        let made = host.draft(seq, at, 7, 3, &mut |_| Verdict::More).unwrap();
+        let best = host.run_drafts(seq, at, &[&[7], &made[..]].concat()).unwrap();
+        host.rollback_kv(seq, at + 1).unwrap();
+        (first, made, best)
+    };
+    // Inside a block, at the end of a page, and one past it, where the MTP block's cache has a page less.
+    let (parts, next) = ([text(91), text(1445), text(1), text(900)], text(6));
+    let (mut at, mut marks) = (0, vec![]);
+    for p in &parts {
+        host.run_model(1, at, p).unwrap();
+        at += p.len();
+        marks.push((at, host.mark(1).unwrap().unwrap()));
+    }
+    let parked = host.park(1).unwrap().unwrap();
+    assert!(marks.iter().all(|(_, m)| m.bytes < parked.bytes));
+    let mut want = vec![];
+    for (k, (at, m)) in marks.iter().enumerate() {
+        // The first time: read as far as the save point, and go on from there.
+        let mut pos = 0;
+        for p in &parts[..=k] {
+            host.run_model(2, pos, p).unwrap();
+            pos += p.len();
+        }
+        want.push(play(2, *at, &next));
+        host.run_model(9, 0, &[1, 2, 3]).unwrap();
+        host.unpark_at(3, &parked, m).unwrap();
+        assert!(play(3, *at, &next) == want[k], "from {at}");
+        host.run_model(9, 0, &[1, 2, 3]).unwrap();
+    }
+    // From a branch that itself went back, to a point before that.
+    host.unpark_at(4, &parked, &marks[2].1).unwrap();
+    play(4, marks[2].0, &next);
+    let branch = host.park(4).unwrap().unwrap();
+    host.unpark_at(5, &branch, &marks[0].1).unwrap();
+    assert!(play(5, marks[0].0, &next) == want[0]);
+    // A save point past the end of the chat doesn't fit.
+    assert!(host.unpark_at(6, &branch, &marks[3].1).is_err());
+}
+
 /// The MTP block on the CPU, for tokens given with the streams before them.
 /// Returns its streams and its scores for the last one.
 fn reference_guess(r: &Reference, st: &mut crate::reference::LayerState, pos: usize, tokens: &[u32], before: &Rows) -> (Rows, Rows) {
@@ -835,7 +885,7 @@ fn undone_guesses_leave_no_trace() {
             }
             pos += kept;
             assert_eq!((g.pos, &g.recent), (plain.pos, &plain.recent));
-            let (a, b) = (g.copy_out().unwrap(), plain.copy_out().unwrap());
+            let (a, b) = (g.copy_out(true).unwrap(), plain.copy_out(true).unwrap());
             let close = |what: &str, a: &[f32], b: &[f32]| {
                 let e = if b.iter().all(|v| *v == 0.0) { a.iter().fold(0.0, |m, v| f32::max(m, v.abs())) } else { error(a, b) };
                 assert!(e < 5e-3, "{what} at {pos}: off by {e:.1e}");

@@ -434,8 +434,16 @@ How it works:
   other's are copied back, which takes well under a second instead of reading
   the whole chat again. Parked chats use up to `--park-gb` (default 3) of RAM;
   the least recently used chat is dropped past that or past `--chats`. A
-  request that extends no kept chat starts a new one. 30 of the 40 layers keep
-  a running state, so a chat can't be cut back to an earlier point.
+  request that extends no kept chat starts a new one.
+- **Save points (Qwen4).** 30 of the 40 layers keep a running state that can't
+  be cut back, so the server copies it to RAM on the way: every 4096 tokens of
+  a prompt, at its end, and before each new message (at least 512 tokens
+  apart, 66 MB each). A prompt that is the same up to a save point goes on from
+  there, for example with an edited message or another question about the same
+  text. The chat it came from is kept too. When the client stops an answer, the
+  chat goes back to the save point before it. A chat keeps up to 8, closer
+  together near its end. They count towards `--park-gb` and aren't saved to
+  disk, so after a restart a kept chat can only be continued.
 - **Saved tool block.** With tools, the prompt starts with the tool list and
   its rules, the same in every chat of a harness. The first chat reads it and
   saves the state at its end; later new chats with the same tools start from a

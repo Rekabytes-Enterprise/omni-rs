@@ -284,6 +284,17 @@ pub trait Accel: Sync {
     fn unpark(&self, _seq: u64, _p: &Parked) -> Result<()> {
         Ok(())
     }
+    /// Copies what `unpark_at` needs to bring conversation `seq` back to where it
+    /// is now, later on: all but the KV caches, which only grow. `None`: the
+    /// device can't go back.
+    fn mark(&self, _seq: u64) -> Result<Option<Parked>> {
+        Ok(None)
+    }
+    /// Like `unpark`, but as the conversation was at `mark`, which must have been
+    /// made on the way to `p`.
+    fn unpark_at(&self, _seq: u64, _p: &Parked, _mark: &Parked) -> Result<()> {
+        bail!("this device can't go back in a conversation")
+    }
     /// Writes a parked state made by this device (to save a chat to disk).
     fn write_parked(&self, _p: &Parked, _w: &mut crate::persist::W) -> Result<()> {
         bail!("this device has no parked state to write")

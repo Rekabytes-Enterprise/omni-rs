@@ -358,10 +358,24 @@ Three prompts in one chat (code, an explanation, a story; 300 tokens each at mos
 Runs differ by about 5%. Through the server: code 59, an explanation 49, a short Malay answer 39, and 46 after a prompt
 of 30,402 tokens, which it read at 569 tokens/s.
 
+**Save points inside prompts** (2026-12-29). A save point holds everything but the KV pages, which only grow: 66 MB,
+copied in 28 ms. Time to the first word through the server, in seconds:
+
+| Request after a long text was read | 7,700 tokens | 30,400 tokens |
+|---|---|---|
+| Whole text read (before, for all but the follow-up) | 8.7 | 34.7 |
+| Another question about the same text | 4.2 | 3.2 |
+| The same prompt again | 0.15 | 0.31 |
+| Follow-up with its message edited | 1.1 | 1.3 |
+| Follow-up after an answer was stopped | 1.1 | 1.2 |
+
+On the real model, scores after going back differ from the first reading by as much as those of a second full reading do:
+59 of 61 next tokens agree either way.
+
 The kernel that picks experts left jobs unwritten when a score was NaN, and the next kernel then read from a stray
 address. NaN now ranks last, so the pass ends in an error as intended.
 
-Open: checkpoints inside long prompts, and expert prediction.
+Open: expert prediction.
 
 PCIe copies ran at about 7.6 GB/s on 2026-12-28, against 25 GB/s before. The card's IOMMU group is back on `DMA-FQ`
 since the restart. What this costs in tokens/s hasn't been measured.

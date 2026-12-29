@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::rc::Rc;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -214,6 +215,16 @@ struct Slot<'m, 'a> {
     file: Option<String>,
     /// The file matches the slot.
     saved: bool,
+    /// Places in `text` it can go back to, in order. Not saved to disk.
+    marks: Vec<Rc<Mark<'m, 'a>>>,
+}
+
+/// A save point: a prompt that is the same up to here goes on from it.
+struct Mark<'m, 'a> {
+    /// Bytes of the chat's text read so far.
+    len: usize,
+    sess: Session<'m, 'a>,
+    state: Parked,
 }
 
 /// The tool block (see `chat::Prompt::setup_end`) already read: new chats
@@ -257,9 +268,67 @@ impl<'m, 'a> Slots<'m, 'a> {
             .map(|(i, _)| i)
     }
 
+    /// The save point furthest into `text`, and the chat it belongs to.
+    fn find_mark(&self, text: &str) -> Option<(usize, Rc<Mark<'m, 'a>>)> {
+        let mut best: Option<(usize, Rc<Mark<'m, 'a>>)> = None;
+        for (i, s) in self.list.iter().enumerate() {
+            if !s.clean || (self.active != Some(i) && s.parked.is_none()) {
+                continue;
+            }
+            let same = s.text.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+            if let Some(m) = s.marks.iter().rev().find(|m| m.len <= same) {
+                if best.as_ref().is_none_or(|(_, b)| m.len > b.len) {
+                    best = Some((i, m.clone()));
+                }
+            }
+        }
+        best
+    }
+
+    /// Adds a save point to the active chat `i`, which has read `len` bytes of its text.
+    fn mark(&mut self, i: usize, len: usize) -> Result<()> {
+        let (Some(acc), sess) = (self.accel, &self.list[i].sess) else { return Ok(()) };
+        if sess.pos() < self.list[i].marks.last().map_or(0, |m| m.sess.pos()) + MARKS_APART {
+            return Ok(());
+        }
+        let Some(state) = acc.mark(sess.st.id).context("making a save point")? else { return Ok(()) };
+        let mark = Rc::new(Mark { len, sess: sess.fork(), state });
+        let marks = &mut self.list[i].marks;
+        marks.push(mark);
+        if marks.len() > MAX_MARKS {
+            drop_mark(marks);
+        }
+        self.trim();
+        Ok(())
+    }
+
+    /// Takes the active chat `i` back to its last save point, after its answer was abandoned.
+    fn go_back(&mut self, i: usize) -> Result<()> {
+        let slot = &mut self.list[i];
+        let (Some(acc), Some(mark)) = (self.accel, slot.marks.last()) else { return Ok(()) };
+        let now = acc.park(slot.sess.st.id).context("copying the abandoned chat")?.context("the device holds no chat")?;
+        let sess = mark.sess.fork();
+        acc.unpark_at(sess.st.id, &now, &mark.state).context("going back to a save point")?;
+        slot.text.truncate(mark.len);
+        slot.sess = sess;
+        slot.clean = true;
+        slot.saved = false;
+        slot.used = Instant::now();
+        self.dirty = true;
+        eprintln!("[chat: went back to {} tokens, before the abandoned answer]", self.list[i].sess.pos());
+        Ok(())
+    }
+
     /// Copies the active conversation's device state to host memory, so
     /// another one can use the device. An unclean active slot is dropped.
     fn park_active(&mut self) -> Result<()> {
+        self.copy_active()?;
+        self.trim();
+        Ok(())
+    }
+
+    /// `park_active`, however much RAM that takes.
+    fn copy_active(&mut self) -> Result<()> {
         let Some(a) = self.active.take() else { return Ok(()) };
         if !self.list[a].clean {
             self.list.remove(a);
@@ -273,19 +342,33 @@ impl<'m, 'a> Slots<'m, 'a> {
                 eprintln!("[chat: parked a {}-token chat ({:.0} MB) in {:.2} s]", slot.sess.pos(), p.bytes as f64 / 1e6, t.elapsed().as_secs_f64());
             }
         }
-        self.trim();
         Ok(())
     }
 
-    /// Drops the least recently used parked chats while over the RAM budget.
+    /// Frees RAM while over the budget: other chats' save points first, then most
+    /// of the active chat's, then the least recently used parked chats.
     fn trim(&mut self) {
         loop {
-            let total: usize = self.list.iter().filter_map(|s| s.parked.as_ref()).map(|p| p.bytes).sum();
-            if total <= self.keep.park_bytes {
+            // Chats that branched off each other share save points.
+            let marks: HashMap<*const Mark<'m, 'a>, usize> = self.list.iter().flat_map(|s| &s.marks).map(|m| (Rc::as_ptr(m), m.state.bytes)).collect();
+            let chats: usize = self.list.iter().filter_map(|s| s.parked.as_ref()).map(|p| p.bytes).sum();
+            if chats + marks.values().sum::<usize>() <= self.keep.park_bytes {
                 return;
             }
+            let idle = self.list.iter().enumerate().filter(|(i, s)| self.active != Some(*i) && !s.marks.is_empty()).min_by_key(|(_, s)| s.used).map(|(i, _)| i);
+            if let Some(i) = idle.or(self.active.filter(|&a| self.list[a].marks.len() > 2)) {
+                drop_mark(&mut self.list[i].marks);
+                continue;
+            }
             let lru = self.list.iter().enumerate().filter(|(i, s)| self.active != Some(*i) && s.parked.is_some()).min_by_key(|(_, s)| s.used).map(|(i, _)| i);
-            let Some(i) = lru else { return };
+            let Some(i) = lru else {
+                // Only the active chat is left.
+                match self.active {
+                    Some(a) if !self.list[a].marks.is_empty() => drop_mark(&mut self.list[a].marks),
+                    _ => return,
+                }
+                continue;
+            };
             eprintln!("[chat: dropped a {}-token chat to stay under --park-gb]", self.list[i].sess.pos());
             self.remove(i);
         }
@@ -319,6 +402,30 @@ impl<'m, 'a> Slots<'m, 'a> {
         Ok(())
     }
 
+    /// Adds a copy of chat `i` as it was at `mark`, and puts it on the device.
+    fn branch(&mut self, i: usize, mark: &Mark<'m, 'a>) -> Result<usize> {
+        let id = self.list[i].sess.st.id;
+        // The chat must outlive the copy, so RAM is only freed after it.
+        self.copy_active()?;
+        let from = self.list.iter().find(|s| s.sess.st.id == id).context("the chat to go back in was dropped")?;
+        let (acc, parked) = (self.accel.context("save points need a device")?, from.parked.as_ref().context("the chat to go back in isn't in RAM")?);
+        let sess = mark.sess.fork();
+        acc.unpark_at(sess.st.id, parked, &mark.state).context("going back to a save point")?;
+        let marks = from.marks.iter().filter(|m| m.len <= mark.len).cloned().collect();
+        let text = from.text[..mark.len].to_string();
+        self.list.push(Slot { sess, text, clean: true, parked: None, used: Instant::now(), file: None, saved: false, marks });
+        self.dirty = true;
+        self.active = Some(self.list.len() - 1);
+        if self.list.len() > self.keep.chats.max(1) {
+            if let Some(i) = self.list.iter().enumerate().filter(|(i, _)| self.active != Some(*i)).min_by_key(|(_, s)| s.used).map(|(i, _)| i) {
+                eprintln!("[chat: dropped the least recently used chat ({} tokens) to make room (--chats {})]", self.list[i].sess.pos(), self.keep.chats);
+                self.remove(i);
+            }
+        }
+        self.trim();
+        self.active.context("no active chat after going back")
+    }
+
     /// Adds a new conversation and puts it on the device: a copy of the saved
     /// setup when `from_setup`, else an empty one.
     fn add(&mut self, fresh: Session<'m, 'a>, from_setup: bool) -> Result<usize> {
@@ -339,7 +446,7 @@ impl<'m, 'a> Slots<'m, 'a> {
             }
             _ => (fresh, String::new()),
         };
-        self.list.push(Slot { sess, text, clean: true, parked: None, used: Instant::now(), file: None, saved: false });
+        self.list.push(Slot { sess, text, clean: true, parked: None, used: Instant::now(), file: None, saved: false, marks: Vec::new() });
         self.dirty = true;
         self.active = Some(self.list.len() - 1);
         Ok(self.list.len() - 1)
@@ -433,7 +540,7 @@ impl<'m, 'a> Slots<'m, 'a> {
                 Ok((KIND_CHAT, text, sess, parked)) => {
                     bytes += parked.as_ref().map_or(0, |p| p.bytes);
                     // Older files first, so the newest one counts as most recently used.
-                    self.list.push(Slot { sess, text, clean: true, parked, used: Instant::now(), file: Some(name), saved: true });
+                    self.list.push(Slot { sess, text, clean: true, parked, used: Instant::now(), file: Some(name), saved: true, marks: Vec::new() });
                 }
                 Ok(_) => eprintln!("[chat: {} isn't a chat file; skipped]", path.display()),
                 Err(e) => {
@@ -470,6 +577,26 @@ impl<'m, 'a> Slots<'m, 'a> {
         }
         self.trim();
     }
+}
+
+/// Save points a chat keeps, each about 66 MB for Qwen4 35B.
+const MAX_MARKS: usize = 8;
+/// Tokens from one save point to the next, at least.
+const MARKS_APART: usize = 512;
+
+/// Drops the save point that is missed least.
+fn drop_mark(marks: &mut Vec<Rc<Mark<'_, '_>>>) {
+    let at: Vec<usize> = marks.iter().map(|m| m.sess.pos()).collect();
+    marks.remove(least_useful(&at));
+}
+
+/// Which of these positions (in order) to give up: one close to its neighbours,
+/// and rather far from the end, as prompts mostly change near the end. The last
+/// one stays.
+fn least_useful(at: &[usize]) -> usize {
+    let end = at.last().copied().unwrap_or(0);
+    let cost = |i: usize| (at[i + 1] - if i > 0 { at[i - 1] } else { 0 }) as f64 / (end - at[i] + FEED_STEP_QWEN4) as f64;
+    (0..at.len().saturating_sub(1)).min_by(|&a, &b| cost(a).total_cmp(&cost(b))).unwrap_or(0)
 }
 
 const CHAT_MAGIC: u64 = u64::from_le_bytes(*b"ORNCHAT1");
@@ -700,7 +827,7 @@ fn run_model(
                     eprintln!("[request: the client left before the end]");
                 }
             }
-            Ok(None) => eprintln!("[request: the client left; a chat left in the middle of an answer starts over next time]"),
+            Ok(None) => eprintln!("[request: the client left]"),
             Err(e) => {
                 // A bad request fails before anything changes. Any other
                 // failure may leave the device state half-updated.
@@ -718,14 +845,15 @@ fn run_model(
 }
 
 /// Where a request's conversation comes from.
-enum Start {
+enum Start<'m, 'a> {
     /// A kept chat that the prompt continues.
     Continue(usize),
+    /// A new chat from a save point of a kept one.
+    Branch(usize, Rc<Mark<'m, 'a>>),
     /// A new chat from a copy of the saved setup.
     FromSetup,
-    /// A new chat from nothing; with `Some(b)`, the setup ends at byte `b`
-    /// and is saved on the way.
-    Fresh(Option<usize>),
+    /// A new chat from nothing.
+    Fresh,
 }
 
 /// Runs one request. `Ok(None)`: the client went away.
@@ -752,21 +880,32 @@ fn run_job<'m, 'a>(
         Some(i) => Start::Continue(i),
         None => match (&slots.setup, setup_text) {
             (Some(s), Some(t)) if s.text == t => Start::FromSetup,
-            (_, Some(t)) => Start::Fresh(Some(t.len())),
-            _ => Start::Fresh(None),
+            _ => Start::Fresh,
         },
     };
+    let from = match &start {
+        Start::Continue(i) => slots.list[*i].text.len(),
+        Start::FromSetup => slots.setup.as_ref().map_or(0, |s| s.text.len()),
+        _ => 0,
+    };
+    let start = match slots.find_mark(&prompt.text) {
+        Some((i, m)) if m.len > from => Start::Branch(i, m),
+        _ => start,
+    };
     let (base_text, cached) = match &start {
+        Start::Branch(_, m) => (m.len, m.sess.pos()),
         Start::Continue(i) => (slots.list[*i].text.len(), slots.list[*i].sess.pos()),
         Start::FromSetup => {
             let s = slots.setup.as_ref().context("the saved setup disappeared")?;
             (s.text.len(), s.sess.pos())
         }
-        Start::Fresh(_) => (0, 0),
+        Start::Fresh => (0, 0),
     };
-    // A fresh chat with a tool block reads it first, then saves the state.
-    let parts: Vec<Vec<u32>> = match start {
-        Start::Fresh(Some(b)) => vec![tok.encode(&prompt.text[..b]).context("encoding the tool block")?, tok.encode(&prompt.text[b..]).context("encoding the prompt")?],
+    // A tool block that isn't read yet is read on its own, then its state is saved.
+    let parts: Vec<Vec<u32>> = match (&start, prompt.setup_end) {
+        (Start::Fresh | Start::Branch(..), Some(b)) if b > base_text => {
+            vec![tok.encode(&prompt.text[base_text..b]).context("encoding the tool block")?, tok.encode(&prompt.text[b..]).context("encoding the prompt")?]
+        }
         _ => vec![tok.encode(&prompt.text[base_text..]).context("encoding the prompt")?],
     };
     let n_new: usize = parts.iter().map(Vec::len).sum();
@@ -786,14 +925,21 @@ fn run_job<'m, 'a>(
     let i = match start {
         Start::Continue(i) => {
             slots.activate(i)?;
-            slots.active.context("no active chat after restoring one")?
+            let i = slots.active.context("no active chat after restoring one")?;
+            slots.mark(i, base_text)?;
+            i
+        }
+        Start::Branch(i, m) => {
+            let i = slots.branch(i, &m)?;
+            eprintln!("[chat: went back to a save point ({cached} tokens not read again)]");
+            i
         }
         Start::FromSetup => {
             let i = slots.add(new_session()?, true)?;
             eprintln!("[chat: new chat from the saved setup ({cached} tokens not read again)]");
             i
         }
-        Start::Fresh(_) => slots.add(new_session()?, false)?,
+        Start::Fresh => slots.add(new_session()?, false)?,
     };
     slots.list[i].used = Instant::now();
 
@@ -801,6 +947,8 @@ fn run_job<'m, 'a>(
     slots.list[i].clean = false;
     let t_read = Instant::now();
     let mut done = 0usize;
+    // Bytes of the prompt read, while the tokens spell out its text.
+    let mut read = Some(base_text);
     let feed_step = if qwen4 { FEED_STEP_QWEN4 } else { FEED_STEP };
     // If the client leaves while the prompt is read (a harness's request
     // timeout on a long chat), the read goes on to the end and the chat is
@@ -811,6 +959,11 @@ fn run_job<'m, 'a>(
             let at = cached + done;
             slots.list[i].sess.feed(step).with_context(|| format!("reading prompt tokens {at}..{} of {prompt_tokens}", at + step.len()))?;
             done += step.len();
+            let spelled = step.iter().map(|&t| tok.token_bytes(t)).collect::<Result<Vec<_>>>()?.concat();
+            read = read.filter(|&r| prompt.text.as_bytes()[r..].starts_with(&spelled)).map(|r| r + spelled.len());
+            if let Some(r) = read.filter(|&r| prompt.text.is_char_boundary(r)) {
+                slots.mark(i, r)?;
+            }
             if !gone && job.events.send(Event::Progress { done, total: n_new }).is_err() {
                 gone = true;
                 eprintln!("[request: the client left at {done} of {n_new} new tokens; reading the rest so its retry can go on from there]");
@@ -874,6 +1027,7 @@ fn run_job<'m, 'a>(
         generated.push_str(&text);
         for d in parser.push(&text) {
             if job.events.send(Event::Delta(d)).is_err() {
+                slots.go_back(i)?;
                 return Ok(None);
             }
         }
@@ -888,6 +1042,7 @@ fn run_job<'m, 'a>(
         generated.push_str(&text);
         for d in parser.push(&text) {
             if job.events.send(Event::Delta(d)).is_err() {
+                slots.go_back(i)?;
                 return Ok(None);
             }
         }
@@ -895,6 +1050,7 @@ fn run_job<'m, 'a>(
     let (rest, tool_calls) = parser.finish(job.tools.as_deref());
     for d in rest {
         if job.events.send(Event::Delta(d)).is_err() {
+            slots.go_back(i)?;
             return Ok(None);
         }
     }
@@ -1257,5 +1413,24 @@ mod tests {
         assert!(model_list(&[format!("m={a_s}"), format!("m={b_s}")], None).is_err(), "duplicate names");
         assert!(model_list(&[format!("m={}", dir.join("missing.gguf").display())], None).is_err(), "missing file");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Save points of a long prompt stay close together near its end and further apart before.
+    #[test]
+    fn save_points_spread_out() {
+        let mut at: Vec<usize> = Vec::new();
+        for p in (4096..=131072).step_by(4096) {
+            at.push(p);
+            if at.len() > MAX_MARKS {
+                at.remove(least_useful(&at));
+            }
+        }
+        let gaps: Vec<usize> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!((at.len(), at.last()), (MAX_MARKS, Some(&131072)));
+        assert!(at[0] <= 65536 && gaps[MAX_MARKS - 2] <= 8192, "{at:?}");
+        // Going back anywhere rereads at most as much again as follows it, or two steps.
+        assert!(at.windows(2).all(|w| w[1] - w[0] <= (131072 - w[0]).max(8192)), "{at:?}");
+        assert_eq!(least_useful(&[700]), 0);
+        println!("{at:?}");
     }
 }
