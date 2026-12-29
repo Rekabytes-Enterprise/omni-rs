@@ -513,6 +513,8 @@ fn bad_expert_inputs_are_errors() {
         let mut x = rng.rows(3, 256);
         assert!(g.experts(1, &g.send(&x.data).unwrap(), 3).is_ok());
         x.row_mut(1)[17] = bad;
+        // Leave memory full of odd values behind for the jobs, which aren't cleared.
+        drop([1, 2, 3, 4].map(|k| g.gpu.stream.clone_htod(&vec![0x5bad_beefu32; k * 512]).unwrap()));
         assert!(g.experts(1, &g.send(&x.data).unwrap(), 3).unwrap_err().to_string().contains("NaN or infinity"));
     }
 }

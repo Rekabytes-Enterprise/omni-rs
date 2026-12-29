@@ -892,12 +892,14 @@ extern "C" __global__ void moe_route(const float* __restrict__ scores, const flo
     __shared__ float s[256], red[8];
     const int t = blockIdx.x, id = threadIdx.x;
     const bool real = id < p.experts;
-    const float v = real ? scores[(size_t)t * p.experts + id] : 0.0f;
+    const float score = real ? scores[(size_t)t * p.experts + id] : 0.0f;
+    // NaN ranks last: every rank must have one expert, or jobs stay unwritten.
+    const float v = score == score ? score : -3.4e38f;
     s[id] = v;
     float g = 0.0f;
     for (int i = id; i < p.hidden; i += 256) g += x[(size_t)t * p.hidden + i] * gate[i];
     g = block_sum256(g, red);
-    const float bad = block_sum256(v * 0.0f, red);
+    const float bad = block_sum256(score * 0.0f, red);
     int rank = 0;
     float top = s[0];
     for (int i = 0; i < p.experts; ++i) { rank += s[i] > v || (s[i] == v && i < id); top = fmaxf(top, s[i]); }

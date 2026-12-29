@@ -358,6 +358,9 @@ Three prompts in one chat (code, an explanation, a story; 300 tokens each at mos
 Runs differ by about 5%. Through the server: code 59, an explanation 49, a short Malay answer 39, and 46 after a prompt
 of 30,402 tokens, which it read at 569 tokens/s.
 
+The kernel that picks experts left jobs unwritten when a score was NaN, and the next kernel then read from a stray
+address. NaN now ranks last, so the pass ends in an error as intended.
+
 Open: checkpoints inside long prompts, and expert prediction.
 
 PCIe copies ran at about 7.6 GB/s on 2026-12-28, against 25 GB/s before. The card's IOMMU group is back on `DMA-FQ`
