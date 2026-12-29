@@ -14,11 +14,12 @@ use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, 
 
 use super::{cuda_err, DevTensor, DnInputs, Gpu, Loc, WType, FREE};
 use crate::config::{LayerKind, ModelConfig};
-use crate::gguf::GgufFile;
+use crate::gguf::{GgmlType, GgufFile};
 use crate::model::{experts_cpu, top_experts, Accel, Parked};
 use crate::persist::{R, W};
 use crate::ops::{row_to_f32, sigmoid};
-use crate::qwen4::{bf16_to_q8_0, check_tensors, ngram_rows, NgramConfig, Qwen4Config};
+use crate::pace::Verdict;
+use crate::qwen4::{bf16_to_q8_0, check_mtp, check_tensors, ngram_rows, NgramConfig, Qwen4Config};
 use crate::reference::Rows;
 
 /// Compiled together with the kernels in cuda.rs, whose helpers they use.
@@ -161,6 +162,310 @@ extern "C" __global__ void gemm(const Tile* __restrict__ tiles) {
         for (int i = 0; i < 8; ++i)
             if (g + j < t.n && r + i < t.rows) y[(size_t)(g + j) * t.stride + r + i] = acc[i][j];
 }
+// ---- The same products on the tensor cores, for many inputs. They multiply 16-bit
+// values and add in 32 bits, so weights and inputs are rounded to 11 bits: much finer
+// than the 4 to 8 bits of the weights in the file. Fragment layouts of mma.m16n8k16:
+// PTX ISA, "Matrix Fragments for mma.m16n8k16 with floating point type".
+struct Tile16 {
+    unsigned long long w;      // the tile's first row of weights
+    unsigned long long x;      // inputs from half_rows, a row of `cols` values per token
+    unsigned long long scale;  // what half_rows divided each input row by
+    unsigned long long tok;    // which input rows to use, or 0 for the first n
+    unsigned long long y;      // the output of token 0, first row
+    int rows, n, cols, stride;
+    int from, to;              // the columns to sum over
+    int type;                  // as in Tile; 0 = f32
+    int pad;
+};
+#define HK 32
+// Weights are multiplied by this, so that small ones keep their precision in 16 bits.
+// It leaves room for weights up to 255.
+#define UP 256.0f
+__device__ __forceinline__ unsigned int half2(float a, float b) {
+    return (unsigned int)float_to_half(a) | ((unsigned int)float_to_half(b) << 16);
+}
+__device__ __forceinline__ void mma16(float* c, const unsigned int* a, const unsigned int* b) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ unsigned int twice(float v) { return float_to_half(v) * 0x10001u; }
+// Two bytes u, in the low byte of each half, as 16-bit (u - 128) * scale. 1024 + u has u
+// in its last bits, so no conversion is needed.
+__device__ __forceinline__ unsigned int small2(unsigned int u, unsigned int scale) {
+    unsigned int v;
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(v) : "r"(u | 0x64006400u), "r"(0x64806480u));  // 1024 + 128
+    asm("mul.f16x2 %0, %0, %1;" : "+r"(v) : "r"(scale));
+    return v;
+}
+// 16 weights of a row from column c, as stored, and the words that hold their scale.
+template <int TYPE> struct Raw;
+template <> struct Raw<0> { unsigned int v[8]; };
+template <> struct Raw<1> { uint4 head, v; };
+template <> struct Raw<3> { unsigned int v[5], head; };
+__device__ __forceinline__ void load16(const unsigned char* w, int row, int cols, int c, Raw<3>& r) {
+    const unsigned char* b = w + ((size_t)row * (cols >> 5) + (c >> 5)) * 34;
+    r.head = *(const unsigned short*)b;
+    const unsigned int* q = (const unsigned int*)((size_t)(b + 2 + (c & 31)) & ~(size_t)3);
+    #pragma unroll
+    for (int i = 0; i < 5; ++i) r.v[i] = q[i];
+}
+__device__ __forceinline__ void load16(const unsigned char* w, int row, int cols, int c, Raw<1>& r) {
+    const unsigned char* b = w + ((size_t)row * (cols >> 8) + (c >> 8)) * 144;
+    r.head = *(const uint4*)b;
+    r.v = *(const uint4*)(b + 16 + 32 * ((c & 255) >> 6) + (c & 31));
+}
+__device__ __forceinline__ void load16(const unsigned char* w, int row, int cols, int c, Raw<0>& r) {
+    const float4* f = (const float4*)((const float*)w + (size_t)row * cols + c);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 a = f[i];
+        r.v[2 * i] = half2(a.x * UP, a.y * UP);
+        r.v[2 * i + 1] = half2(a.z * UP, a.w * UP);
+    }
+}
+// The same weights as 16-bit values, times UP.
+__device__ __forceinline__ void weights16(const Raw<0>& r, const unsigned char* w, int row, int cols, int c, unsigned int* out) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) out[i] = r.v[i];
+}
+__device__ __forceinline__ void weights16(const Raw<3>& r, const unsigned char* w, int row, int cols, int c, unsigned int* out) {
+    // Blocks are 34 bytes, so every other one starts in the middle of a word.
+    const int shift = (int)(((size_t)w + ((size_t)row * (cols >> 5) + (c >> 5)) * 34 + 2) & 2) * 8;
+    const unsigned int d = twice(half_to_float((unsigned short)r.head) * UP);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned int q = __funnelshift_r(r.v[i], r.v[i + 1], shift) ^ 0x80808080u;
+        out[2 * i] = small2((q & 255u) | ((q << 8) & 0xff0000u), d);
+        out[2 * i + 1] = small2(((q >> 16) & 255u) | ((q >> 8) & 0xff0000u), d);
+    }
+}
+__device__ __forceinline__ void weights16(const Raw<1>& r, const unsigned char* w, int row, int cols, int c, unsigned int* out) {
+    const int v = c & 255, j = v >> 5;
+    // The six-bit scales and lows of the eight groups are packed in 12 bytes.
+    const unsigned int a = r.head.y >> (8 * (j & 3)), b = r.head.z >> (8 * (j & 3)), e = r.head.w >> (8 * (j & 3));
+    const int s = j < 4 ? a & 63u : (e & 15u) | (((a >> 6) & 3u) << 4);
+    const int m = j < 4 ? b & 63u : ((e >> 4) & 15u) | (((b >> 6) & 3u) << 4);
+    const float d = half_to_float((unsigned short)(r.head.x & 0xffff)) * s * UP;
+    const float low = half_to_float((unsigned short)(r.head.x >> 16)) * m * UP;
+    const int shift = (v & 32) ? 4 : 0;
+    const unsigned int q[4] = {r.v.x, r.v.y, r.v.z, r.v.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        // Rounded once, as scale and low can nearly cancel.
+        const unsigned int u = q[i] >> shift;
+        #define W4(at) (d * (float)((u >> (at)) & 15u) - low)
+        out[2 * i] = half2(W4(0), W4(8));
+        out[2 * i + 1] = half2(W4(16), W4(24));
+        #undef W4
+    }
+}
+template <int TYPE> __device__ __forceinline__ void gemm16(const Tile16& t) {
+    // Two halves per word: [row or token][column / 2]. Groups of four words change places
+    // from row to row (`turn`), so that eight rows are read at once from 32 different banks.
+    __shared__ __align__(16) unsigned int sw[GT][HK / 2], sx[GT][HK / 2];
+    const int id = threadIdx.x, warp = id >> 5, lane = id & 31, grp = lane >> 2, q = lane & 3;
+    const int line = id >> 1, half = (id & 1) * 16, to = half / 2, put = (line << 1) & 12, turn = (grp << 1) & 12;
+    // A warp computes 32 rows x 64 tokens, as 2 x 8 fragments.
+    const int row0 = (warp & 3) * 32, tok0 = (warp >> 2) * 64;
+    const bool work = row0 < t.rows && tok0 < t.n;
+    const unsigned char* w = (const unsigned char*)t.w;
+    const unsigned short* x = nullptr;
+    if (line < t.n) {
+        const size_t at = t.tok ? ((const int*)t.tok)[line] : line;
+        x = (const unsigned short*)t.x + at * t.cols;
+    }
+    const uint4 none = make_uint4(0, 0, 0, 0);
+    if (line >= t.rows) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) *(uint4*)&sw[line][(to + 4 * i) ^ put] = none;
+    }
+    if (!x) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) *(uint4*)&sx[line][(to + 4 * i) ^ put] = none;
+    }
+    float acc[2][8][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc[i][j][k] = 0.0f;
+    // The next columns are on their way while the ones before are multiplied.
+    Raw<TYPE> raw;
+    uint4 xr[2];
+    for (int c = t.from; c <= t.to; c += HK) {
+        if (c > t.from) {
+            // Columns c - HK are in registers now.
+            if (line < t.rows) {
+                unsigned int v[8];
+                weights16(raw, w, line, t.cols, c - HK + half, v);
+                *(uint4*)&sw[line][to ^ put] = make_uint4(v[0], v[1], v[2], v[3]);
+                *(uint4*)&sw[line][(to + 4) ^ put] = make_uint4(v[4], v[5], v[6], v[7]);
+            }
+            if (x) {
+                #pragma unroll
+                for (int p = 0; p < 2; ++p) *(uint4*)&sx[line][(to + 4 * p) ^ put] = xr[p];
+            }
+        }
+        if (c < t.to) {
+            if (line < t.rows) load16(w, line, t.cols, c + half, raw);
+            if (x) {
+                #pragma unroll
+                for (int p = 0; p < 2; ++p) xr[p] = *(const uint4*)(x + c + half + 8 * p);
+            }
+        }
+        if (c == t.from) continue;
+        __syncthreads();
+        if (work) {
+            unsigned int a[2][2][4];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int r = row0 + 16 * i + grp;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    a[i][k][0] = sw[r][(8 * k + q) ^ turn]; a[i][k][1] = sw[r + 8][(8 * k + q) ^ turn];
+                    a[i][k][2] = sw[r][(8 * k + q + 4) ^ turn]; a[i][k][3] = sw[r + 8][(8 * k + q + 4) ^ turn];
+                }
+            }
+            // No branches here, so that the products overlap.
+            #pragma unroll
+            for (int k = 0; k < 2; ++k)
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int u = tok0 + 8 * j + grp;
+                    const unsigned int b[2] = {sx[u][(8 * k + q) ^ turn], sx[u][(8 * k + q + 4) ^ turn]};
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) mma16(acc[i][j], a[i][k], b);
+                }
+        }
+        __syncthreads();
+    }
+    float* y = (float*)t.y;
+    const float* scale = (const float*)t.scale;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            int k = tok0 + 8 * j + 2 * q + e;
+            if (k >= t.n) continue;
+            float d = scale[t.tok ? ((const int*)t.tok)[k] : k] * (1.0f / UP);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i)
+                #pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    int r = row0 + 16 * i + grp + 8 * l;
+                    if (r < t.rows) y[(size_t)k * t.stride + r] = acc[i][j][2 * l + e] * d;
+                }
+        }
+}
+extern "C" __global__ void gemm16_f32(const Tile16* __restrict__ tiles) { gemm16<0>(tiles[blockIdx.x]); }
+extern "C" __global__ void gemm16_q4(const Tile16* __restrict__ tiles) { gemm16<1>(tiles[blockIdx.x]); }
+extern "C" __global__ void gemm16_q8(const Tile16* __restrict__ tiles) { gemm16<3>(tiles[blockIdx.x]); }
+// half_rows: each row of x divided by its largest size, as 16-bit values. One block per row.
+extern "C" __global__ void half_rows(const float* __restrict__ x, unsigned short* __restrict__ out,
+                                     float* __restrict__ scale, int cols) {
+    __shared__ float red[8];
+    const float* r = x + (size_t)blockIdx.x * cols;
+    unsigned short* o = out + (size_t)blockIdx.x * cols;
+    float m = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += 256) m = fmaxf(m, fabsf(r[i]));
+    m = warp_max(m);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
+    __syncthreads();
+    m = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, red[i]);
+    if (threadIdx.x == 0) scale[blockIdx.x] = m;
+    float inv = m > 0.0f ? 1.0f / m : 0.0f;
+    for (int i = threadIdx.x; i < cols; i += 256) o[i] = float_to_half(r[i] * inv);
+}
+// ---- Products of Q8_0 weights with up to 8 inputs. A warp takes one row, or one of
+// `parts` ranges of its columns, so that matrices with few rows fill the card too.
+#define RT 8
+extern "C" __global__ void rows_q8(const unsigned char* __restrict__ w, const float* __restrict__ x,
+                                   float* __restrict__ y, int rows, int cols, int T, int parts) {
+    __shared__ float red[8][RT];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, unit = blockIdx.x * 8 + warp;
+    const int row = unit / parts, part = unit % parts, chunks = cols >> 8;
+    if (row < rows) {
+        const unsigned char* r = w + (size_t)row * chunks * 272 + (lane >> 2) * 34;
+        float sum[RT];
+        #pragma unroll
+        for (int t = 0; t < RT; ++t) sum[t] = 0.0f;
+        for (int b = chunks * part / parts, to = chunks * (part + 1) / parts; b < to; ++b) {
+            const unsigned char* blk = r + (size_t)b * 272;
+            const float d = half_to_float(*(const unsigned short*)blk);
+            const unsigned short* q = (const unsigned short*)(blk + 2 + (lane & 3) * 8);
+            float v[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                unsigned short c = q[i];
+                v[2 * i] = d * (float)(signed char)(c & 0xff);
+                v[2 * i + 1] = d * (float)(signed char)(c >> 8);
+            }
+            const float* xb = x + b * 256 + lane * 8;
+            #pragma unroll
+            for (int t = 0; t < RT; ++t) {
+                if (t < T) {
+                    const float4* f = (const float4*)(xb + (size_t)t * cols);
+                    float4 a = f[0], c = f[1];
+                    sum[t] += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < RT; ++t)
+            if (t < T) {
+                float s = warp_sum(sum[t]);
+                if (lane == 0) red[warp][t] = s;
+            }
+    }
+    __syncthreads();
+    if (lane < T && part == 0 && row < rows) {
+        float s = 0.0f;
+        for (int p = 0; p < parts; ++p) s += red[warp + p][lane];
+        y[(size_t)lane * rows + row] = s;
+    }
+}
+// best_part: each block's share of a row of scores: its largest score, where that is
+// (the first of equals), and the sum of exp(score - largest).
+extern "C" __global__ void best_part(const float* __restrict__ x, float* __restrict__ out, int cols, int per) {
+    __shared__ float red[8], sum[8];
+    __shared__ int at[8];
+    int b = blockIdx.x, t = blockIdx.y, id = threadIdx.x, lane = id & 31, warp = id >> 5;
+    const float* r = x + (size_t)t * cols;
+    const int from = b * per, to = min(cols, from + per);
+    float m = -3.4e38f;
+    int i = 0x7fffffff;
+    // A NaN makes the sum NaN, which the caller checks.
+    for (int c = from + id; c < to; c += 256) if (r[c] > m) { m = r[c]; i = c; }
+    for (int o = 16; o > 0; o >>= 1) {
+        float m2 = __shfl_down_sync(0xffffffffu, m, o);
+        int i2 = __shfl_down_sync(0xffffffffu, i, o);
+        if (m2 > m || (m2 == m && i2 < i)) { m = m2; i = i2; }
+    }
+    if (lane == 0) { red[warp] = m; at[warp] = i; }
+    __syncthreads();
+    m = red[0]; i = at[0];
+    #pragma unroll
+    for (int k = 1; k < 8; ++k) if (red[k] > m || (red[k] == m && at[k] < i)) { m = red[k]; i = at[k]; }
+    float s = 0.0f;
+    for (int c = from + id; c < to; c += 256) s += expf(r[c] - m);
+    s = block_sum256(s, sum);
+    if (id == 0) {
+        float* o = out + ((size_t)t * gridDim.x + b) * 3;
+        o[0] = m; o[1] = (float)i; o[2] = s;
+    }
+}
+// add_parts: y[i] = the sum of `parts` buffers of `len` values, one after the other.
+extern "C" __global__ void add_parts(const float* __restrict__ in, float* __restrict__ y, int len, int parts) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) return;
+    float s = 0.0f;
+    for (int p = 0; p < parts; ++p) s += in[(size_t)p * len + i];
+    y[i] = s;
+}
 // ---- Hyper-connections.
 // hc_split: in is [n][rank + inject]. low = silu(in / S) for the first `rank`
 // values, share = 2 sigmoid(in / S) for the other `inject`.
@@ -229,16 +534,207 @@ extern "C" __global__ void kv_store(const float* __restrict__ k, const float* __
     ((signed char*)page)[(z * all + row) * HD + d] = (signed char)(int)q;
     if ((d & 31) == 0) ((unsigned short*)(page + 2 * all * HD))[(z * all + row) * 8 + (d >> 5)] = scale;
 }
-extern "C" __global__ void attn_gqa_paged(const float* __restrict__ q, const unsigned char* const* __restrict__ pages,
-                                          float* __restrict__ part_o, float* __restrict__ part_ml, int pos0, int nh,
-                                          int nkv, float scale, int per_split) {
-    attn_gqa_body<true, true>(q, pages, nullptr, nullptr, nullptr, part_o, part_ml, pos0, nh, nkv, scale, per_split);
+// Attention on the tensor cores. A block takes one token, one KV head with its 8 query
+// heads, and one range of positions, AT positions at a time. The order of the values in
+// a dot product is free, so each thread reads its keys and values from VRAM in one piece:
+//   scores: a warp takes 16 positions. Thread (g, q) holds the keys of positions g and
+//   g + 8, values 64q to 64q + 63.
+//   outputs: a warp takes 32 of the 256 values. Thread (g, q) holds values 4g to 4g + 3
+//   at positions 16k + 4q to 16k + 4q + 3, for k below 8.
+#define AT 128
+// Keeps small values and small shares of the softmax precise in 16 bits.
+#define VUP 1024.0f
+// Two signed bytes, given as u = byte + 128 in the low byte of each half, as 16-bit values.
+__device__ __forceinline__ unsigned int bytes2(unsigned int u) {
+    unsigned int v;
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(v) : "r"(u | 0x64006400u), "r"(0x64806480u));
+    return v;
 }
-// The same, over picked blocks: `picked` lists up to `budget` for each token.
-extern "C" __global__ void attn_gqa_picked(const float* __restrict__ q, unsigned char* const* __restrict__ pages,
+__device__ __forceinline__ unsigned int mul2(unsigned int a, unsigned int b) {
+    unsigned int v;
+    asm("mul.f16x2 %0, %1, %2;" : "=r"(v) : "r"(a), "r"(b));
+    return v;
+}
+template <bool PICK>
+__device__ __forceinline__ void attn_tiles(const float* __restrict__ q, const unsigned char* const* __restrict__ pages,
                                            float* __restrict__ part_o, float* __restrict__ part_ml, int pos0, int nh,
                                            int nkv, float scale, int per_split, const int* __restrict__ picked, int budget) {
-    attn_gqa_body<true, true, true>(q, pages, nullptr, nullptr, nullptr, part_o, part_ml, pos0, nh, nkv, scale, per_split, picked, budget);
+    const int HD = 256;
+    const float NEG_INF = __int_as_float(0xff800000);
+    __shared__ __align__(16) uint2 sq[16][32];     // queries: [k][thread], four values each
+    __shared__ __align__(16) float sp[8][32][4];   // scores, then softmax: [k][thread][position]
+    __shared__ __align__(16) float sv[8][AT];      // scale of the values: [warp][position]
+    __shared__ unsigned int skr[8][AT];            // scale of the keys over the row's largest, twice
+    __shared__ float skm[AT];                      // that largest scale
+    __shared__ unsigned long long at[AT], sc[AT];  // addresses of a position's keys and scales
+    __shared__ float red[8][8];
+    const int kvh = blockIdx.x, t = blockIdx.y, split = blockIdx.z, T = gridDim.y;
+    const int id = threadIdx.x, warp = id >> 5, lane = id & 31, g = lane >> 2, qq = lane & 3;
+    // With PICK, a token reads its picked blocks of 4 positions, then the unfinished
+    // block; j counts through those.
+    const int done = (pos0 + t + 1) / 4, in_picked = min(done, budget) * 4;
+    const int n_pos = PICK ? in_picked + (pos0 + t + 1) % 4 : pos0 + t + 1;
+    const int begin = split * per_split, end = min(n_pos, begin + per_split);
+    const size_t all = (size_t)KV_PAGE * nkv;
+    {
+        // 2048 query values, 8 a thread: k = 2 (id / 32) and the next one.
+        const float* mine = q + (((size_t)t * nh + kvh * 8 + g) * HD + 64 * qq);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int k = 2 * warp + i;
+            const float4 v = *(const float4*)(mine + 4 * k);
+            sq[k][lane] = make_uint2(half2(v.x, v.y), half2(v.z, v.w));
+        }
+    }
+    // For the thread's two heads, 2 qq and 2 qq + 1: the softmax so far.
+    float m[2] = {NEG_INF, NEG_INF}, l[2] = {0.0f, 0.0f}, acc[2][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) acc[0][i] = acc[1][i] = 0.0f;
+
+    for (int j0 = begin; j0 < end; j0 += AT) {
+        __syncthreads();
+        if (id < AT) {
+            // Rows past the end read the first one, and get no share.
+            int j = j0 + id < end ? j0 + id : j0;
+            if (PICK) j = j < in_picked ? picked[(size_t)t * budget + j / 4] * 4 + j % 4 : done * 4 + j - in_picked;
+            const unsigned char* page = pages[j / KV_PAGE];
+            const size_t row = (size_t)(j % KV_PAGE) * nkv + kvh;
+            at[id] = (unsigned long long)(page + row * HD);
+            sc[id] = (unsigned long long)(page + 2 * all * HD + row * 16);
+        }
+        __syncthreads();
+        uint4 key[2][4];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const uint4* k = (const uint4*)(at[16 * warp + g + 8 * r] + 64 * qq);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) key[r][i] = k[i];
+        }
+        unsigned int val[8][4];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                val[k][i] = *(const unsigned int*)(at[16 * k + 4 * qq + i] + all * HD + 32 * warp + 4 * g);
+        {
+            const int r = id & (AT - 1);
+            const uint4 h = *(const uint4*)(sc[r] + (id < AT ? 0 : all * 16));
+            const unsigned int w[4] = {h.x, h.y, h.z, h.w};
+            float d[8], top = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { d[i] = half_to_float((unsigned short)(w[i >> 1] >> (16 * (i & 1)))); top = fmaxf(top, d[i]); }
+            if (id < AT) {
+                const float inv = top > 0.0f ? 1.0f / top : 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) skr[i][r] = twice(d[i] * inv);
+                skm[r] = top * scale;
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) sv[i][r] = d[i] * VUP;
+            }
+        }
+        __syncthreads();
+        // Scores of positions g and g + 8 of the warp's 16, for two heads.
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const int p0 = 16 * warp + g;
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const unsigned int r0 = skr[2 * qq + half][p0], r1 = skr[2 * qq + half][p0 + 8];
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int k = 8 * half + c;
+                const uint4 x0 = key[0][k >> 2], x1 = key[1][k >> 2];
+                const unsigned int u0 = ((k & 3) == 0 ? x0.x : (k & 3) == 1 ? x0.y : (k & 3) == 2 ? x0.z : x0.w) ^ 0x80808080u;
+                const unsigned int u1 = ((k & 3) == 0 ? x1.x : (k & 3) == 1 ? x1.y : (k & 3) == 2 ? x1.z : x1.w) ^ 0x80808080u;
+                const unsigned int a[4] = {
+                    mul2(bytes2((u0 & 255u) | ((u0 << 8) & 0xff0000u)), r0), mul2(bytes2((u1 & 255u) | ((u1 << 8) & 0xff0000u)), r1),
+                    mul2(bytes2(((u0 >> 16) & 255u) | ((u0 >> 8) & 0xff0000u)), r0), mul2(bytes2(((u1 >> 16) & 255u) | ((u1 >> 8) & 0xff0000u)), r1)};
+                const uint2 qs = sq[k][lane];
+                const unsigned int b[2] = {qs.x, qs.y};
+                mma16(s, a, b);
+            }
+        }
+        float top[2];
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            s[e] = j0 + p0 < end ? s[e] * skm[p0] : NEG_INF;
+            s[2 + e] = j0 + p0 + 8 < end ? s[2 + e] * skm[p0 + 8] : NEG_INF;
+            top[e] = fmaxf(s[e], s[2 + e]);
+            #pragma unroll
+            for (int o = 16; o > 2; o >>= 1) top[e] = fmaxf(top[e], __shfl_xor_sync(0xffffffffu, top[e], o));
+            if (g == 0) red[warp][2 * qq + e] = top[e];
+        }
+        __syncthreads();
+        float corr[2];
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            float mn = m[e];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) mn = fmaxf(mn, red[i][2 * qq + e]);
+            corr[e] = expf(m[e] - mn);
+            m[e] = mn;
+            // exp(-inf) is 0.
+            float sum = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const float p = expf(s[2 * r + e] - mn);
+                const int pos = g + 8 * r;
+                sp[warp][(2 * qq + e) * 4 + (pos >> 2)][pos & 3] = p;
+                sum += p;
+            }
+            #pragma unroll
+            for (int o = 16; o > 2; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            top[e] = sum;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) if (g == 0) red[warp][2 * qq + e] = top[e];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) acc[i][c] *= corr[c & 1];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float4 p = *(const float4*)sp[k][lane], d = *(const float4*)&sv[warp][16 * k + 4 * qq];
+            const unsigned int b[2] = {half2(p.x * d.x, p.y * d.y), half2(p.z * d.z, p.w * d.w)};
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                // Bytes 2i and 2i + 1 of the four positions.
+                #define V2(x, y, by) bytes2(((((x) >> (8 * (by))) & 255u) | ((((y) >> (8 * (by))) & 255u) << 16)) ^ 0x800080u)
+                const unsigned int a[4] = {V2(val[k][0], val[k][1], 2 * i), V2(val[k][0], val[k][1], 2 * i + 1),
+                                           V2(val[k][2], val[k][3], 2 * i), V2(val[k][2], val[k][3], 2 * i + 1)};
+                #undef V2
+                mma16(acc[i], a, b);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sum += red[i][2 * qq + e];
+            l[e] = l[e] * corr[e] + sum;
+        }
+    }
+    const size_t base = ((size_t)split * T + t) * nh + kvh * 8 + 2 * qq;
+    #pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        float* o = part_o + (base + e) * HD + 32 * warp + 4 * g;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) { o[2 * i] = acc[i][e] * (1.0f / VUP); o[2 * i + 1] = acc[i][2 + e] * (1.0f / VUP); }
+        if (warp == 0 && g == 0) { part_ml[(base + e) * 2] = m[e]; part_ml[(base + e) * 2 + 1] = l[e]; }
+    }
+}
+extern "C" __global__ __launch_bounds__(256, 2) void attn_all(const float* __restrict__ q, const unsigned char* const* __restrict__ pages,
+                                          float* __restrict__ part_o, float* __restrict__ part_ml, int pos0, int nh,
+                                          int nkv, float scale, int per_split) {
+    attn_tiles<false>(q, pages, part_o, part_ml, pos0, nh, nkv, scale, per_split, nullptr, 0);
+}
+// The same, over picked blocks: `picked` lists up to `budget` for each token.
+extern "C" __global__ __launch_bounds__(256, 2) void attn_picked(const float* __restrict__ q, const unsigned char* const* __restrict__ pages,
+                                             float* __restrict__ part_o, float* __restrict__ part_ml, int pos0, int nh,
+                                             int nkv, float scale, int per_split, const int* __restrict__ picked, int budget) {
+    attn_tiles<true>(q, pages, part_o, part_ml, pos0, nh, nkv, scale, per_split, picked, budget);
 }
 // attn_gate: o[t][h] *= sigmoid(gate). qg is [n][nh][query, gate].
 extern "C" __global__ void attn_gate(float* __restrict__ o, const float* __restrict__ qg, int nh) {
@@ -328,6 +824,17 @@ extern "C" __global__ void qsa_pick(const unsigned int* __restrict__ scores, int
         else if (s[i] == last && take) { out[o++] = i; --take; }
     }
 }
+// mtp_join: out[t][s] = the token's embedding, then its stream s.
+extern "C" __global__ void mtp_join(const float* __restrict__ e, const float* __restrict__ h,
+                                    float* __restrict__ out, int streams, int hidden) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= hidden) return;
+    for (int s = 0; s < streams; ++s) {
+        size_t row = (size_t)t * streams + s;
+        out[2 * row * hidden + i] = e[(size_t)t * hidden + i];
+        out[(2 * row + 1) * hidden + i] = h[row * hidden + i];
+    }
+}
 // ---- N-gram embedding.
 // ple_gate: one block per (stream, token). m = key . query / sqrt(D), and
 // out = value * sigmoid(sign(m) sqrt(max(|m|, 1e-6))). key and query are [n][S][D].
@@ -400,9 +907,12 @@ extern "C" __global__ void moe_add(const float* __restrict__ ys, const float* __
 const PAGE_TOKENS: usize = 1536;
 const HEAD: usize = 256;
 /// Tokens from which the batched matrix kernel is used.
-const GEMM_FROM: usize = 24;
+const GEMM_FROM: usize = 9;
 /// VRAM left for the buffers of a pass.
 const SCRATCH: u64 = 250_000_000;
+/// Pinned RAM takes a hundredth of its size in VRAM: the driver keeps a page
+/// table there.
+const PIN_SHARE: u64 = 100;
 /// Tokens that DeltaNet, attention and the residual streams take at once.
 const MAX_BATCH: usize = 512;
 /// Tokens run through the model at once. Longer texts are read group by group.
@@ -424,13 +934,19 @@ fn grid(x: usize, y: usize, z: usize) -> LaunchConfig {
 
 struct Kernels {
     gemm: CudaFunction,
+    /// For f32, Q4 and Q8 weights.
+    gemm16: [CudaFunction; 3],
+    half_rows: CudaFunction,
+    add_parts: CudaFunction,
+    rows_q8: CudaFunction,
+    best_part: CudaFunction,
     hc_split: CudaFunction,
     hc_mix: CudaFunction,
     hc_combine: CudaFunction,
     head_norm_rope: CudaFunction,
     kv_store: CudaFunction,
-    attn_gqa_paged: CudaFunction,
-    attn_gqa_picked: CudaFunction,
+    attn_all: CudaFunction,
+    attn_picked: CudaFunction,
     qsa_pool: CudaFunction,
     qsa_pick: CudaFunction,
     attn_gate: CudaFunction,
@@ -439,6 +955,7 @@ struct Kernels {
     moe_sum: CudaFunction,
     moe_act: CudaFunction,
     moe_add: CudaFunction,
+    mtp_join: CudaFunction,
 }
 
 /// Rows and tokens in one tile of the `gemm` kernel.
@@ -463,13 +980,57 @@ struct Tile {
 // SAFETY: plain numbers in C layout, the same as the kernel's struct.
 unsafe impl cudarc::driver::DeviceRepr for Tile {}
 
+/// One block's work in the `gemm16` kernel. Addresses are in VRAM.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Tile16 {
+    w: u64,
+    x: u64,
+    scale: u64,
+    tok: u64,
+    y: u64,
+    rows: i32,
+    n: i32,
+    cols: i32,
+    stride: i32,
+    from: i32,
+    to: i32,
+    ty: i32,
+    pad: i32,
+}
+
+// SAFETY: plain numbers in C layout, the same as the kernel's struct.
+unsafe impl cudarc::driver::DeviceRepr for Tile16 {}
+
+/// Rows of inputs as 16-bit values, and what each row was divided by.
+struct Halves {
+    x: CudaSlice<u16>,
+    scale: CudaSlice<f32>,
+}
+
+/// Kernels for a product: by rows for up to 8 inputs, the older ones for few inputs,
+/// and tiles for many.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Rows,
+    #[cfg(test)]
+    Few,
+    Tiles,
+}
+
+/// Rows are split over their columns while there are no more pieces than this.
+const ROW_PARTS: usize = 4096;
+
+/// Tiles that keep the whole card busy. With fewer, columns are split too.
+const BUSY: usize = 152;
+
 /// A matrix as the kernels see it: type code and bytes per row.
 fn layout(ty: WType, cols: usize) -> Result<(i32, usize)> {
     Ok(match ty {
         WType::F32 => (0, cols * 4),
         WType::Q4K => (1, cols / 256 * 144),
         WType::Q8 => (3, cols / 32 * 34),
-        WType::Q6K => bail!("the batched kernel doesn't read Q6_K"),
+        WType::Q6K | WType::Q40 => bail!("the batched kernel doesn't read {ty:?}"),
     })
 }
 
@@ -488,6 +1049,8 @@ struct PagedKv {
     table: Option<CudaSlice<u64>>,
     /// Raw block keys of the unfinished block's tokens, up to 3 of them.
     open: Option<CudaSlice<f32>>,
+    /// Raw block keys of the last pass that can be undone, and their first position.
+    raw: Option<(usize, CudaSlice<f32>)>,
 }
 
 impl Page {
@@ -603,7 +1166,7 @@ struct Ngram {
     wait: Duration,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Options {
     /// VRAM to use, in bytes.
     pub vram: u64,
@@ -611,6 +1174,11 @@ pub struct Options {
     pub context: usize,
     /// Experts kept in VRAM per layer; `None` takes what fits.
     pub experts: Option<usize>,
+    /// The file with the MTP block, and the most tokens to guess ahead with it.
+    pub mtp: Option<(&'static GgufFile, usize)>,
+    /// RAM to pin, in bytes, for missed experts the GPU may take from the CPU
+    /// (0: the CPU computes them all).
+    pub pin: u64,
     /// Measure the time of each part. Slower: it waits for the GPU after each.
     pub profile: bool,
 }
@@ -625,6 +1193,10 @@ pub struct Qwen4Gpu {
     /// Rotations per position, for each pair of values.
     freqs: CudaSlice<f32>,
     ngram: Option<Ngram>,
+    mtp: Option<drafts::Mtp>,
+    /// Most tokens to guess ahead.
+    max_drafts: usize,
+    undo: Option<drafts::Undo>,
     /// The last tokens, as many as the longest n-gram looks back.
     recent: Vec<u32>,
     /// Weights of each layer's shared expert gate.
@@ -667,13 +1239,18 @@ impl Qwen4Gpu {
         let f = |n: &str| gpu.module.load_function(n).map_err(cuda_err(format!("finding kernel {n}")));
         let k = Kernels {
             gemm: f("gemm")?,
+            gemm16: [f("gemm16_f32")?, f("gemm16_q4")?, f("gemm16_q8")?],
+            half_rows: f("half_rows")?,
+            add_parts: f("add_parts")?,
+            rows_q8: f("rows_q8")?,
+            best_part: f("best_part")?,
             hc_split: f("hc_split")?,
             hc_mix: f("hc_mix")?,
             hc_combine: f("hc_combine")?,
             head_norm_rope: f("head_norm_rope")?,
             kv_store: f("kv_store")?,
-            attn_gqa_paged: f("attn_gqa_paged")?,
-            attn_gqa_picked: f("attn_gqa_picked")?,
+            attn_all: f("attn_all")?,
+            attn_picked: f("attn_picked")?,
             qsa_pool: f("qsa_pool")?,
             qsa_pick: f("qsa_pick")?,
             attn_gate: f("attn_gate")?,
@@ -682,6 +1259,7 @@ impl Qwen4Gpu {
             moe_sum: f("moe_sum")?,
             moe_act: f("moe_act")?,
             moe_add: f("moe_add")?,
+            mtp_join: f("mtp_join")?,
         };
         let skip = |n: &str| n.contains("_exps.") || !sparse && n.contains(".indexer.") || n == "token_embd.weight" || n == NGRAM_TABLE;
         let in_main = |n: &str| n.strip_prefix("blk.").and_then(|r| r.split('.').next()).is_none_or(|i| i.parse::<usize>().is_ok_and(|i| i < cfg.n_layers));
@@ -689,8 +1267,19 @@ impl Qwen4Gpu {
             upload(&mut gpu, file, &t.name)?;
             file.release(file.tensor_offset(&t.name)?, t.size_bytes()? as usize);
         }
+        if let Some((mtp, _)) = o.mtp {
+            check_mtp(&mtp.header, &cfg, &q)?;
+            let prefix = format!("blk.{}.", cfg.n_layers);
+            for t in mtp.header.tensors.iter().filter(|t| t.name.starts_with(&prefix) && !skip(&t.name)) {
+                upload(&mut gpu, mtp, &t.name)?;
+                mtp.release(mtp.tensor_offset(&t.name)?, t.size_bytes()? as usize);
+            }
+        }
+        // The file of each layer with experts: the MTP block comes last.
+        let files: Vec<_> = std::iter::repeat_n(file, cfg.n_layers).chain(o.mtp.map(|m| m.0)).collect();
+        let max_drafts = o.mtp.map_or(0, |m| m.1);
         let kind = |k| (0..cfg.n_layers).filter(|&i| cfg.layer_kind(i) == k).collect::<Vec<_>>();
-        gpu.enable_deltanet(&kind(LayerKind::DeltaNet), cfg.ssm_groups, cfg.ssm_dt_rank, d, d, cfg.ssm_conv_kernel, cfg.rms_eps, true, 0, true)?;
+        gpu.enable_deltanet(&kind(LayerKind::DeltaNet), cfg.ssm_groups, cfg.ssm_dt_rank, d, d, cfg.ssm_conv_kernel, cfg.rms_eps, true, max_drafts, true)?;
         let freqs: Vec<f32> = (0..cfg.rope_dims / 2).map(|i| 1.0 / cfg.rope_base.powf((2 * i) as f32 / cfg.rope_dims as f32)).collect();
         let freqs = gpu.stream.clone_htod(&freqs).map_err(cuda_err("copying the RoPE frequencies"))?;
         let wide = cfg.hidden * q.hc_count;
@@ -705,19 +1294,22 @@ impl Qwen4Gpu {
             None => None,
         };
         let mut shared_gates = Vec::new();
-        for i in 0..cfg.n_layers {
+        for (i, file) in files.iter().enumerate() {
             let (t, b) = file.tensor_data(&format!("blk.{i}.ffn_gate_inp_shexp.weight"))?;
             let mut w = vec![0.0; cfg.hidden];
             row_to_f32(t.ty, b, w.len(), 0, &mut w)?;
             shared_gates.push(w);
         }
 
-        let attention = kind(LayerKind::Attention);
+        let mut attention = kind(LayerKind::Attention);
+        if o.mtp.is_some() {
+            attention.push(cfg.n_layers);
+        }
         let page = page_bytes(cfg.n_head_kv, dim) as u64;
         let pages = attention.len() * o.context.div_ceil(PAGE_TOKENS);
         let mut slot = 0;
         for part in ["gate", "up", "down"] {
-            let sizes = (0..cfg.n_layers).map(|i| file.header.tensor(&format!("blk.{i}.ffn_{part}_exps.weight")).context("an expert tensor is missing")?.size_bytes());
+            let sizes = files.iter().enumerate().map(|(i, file)| file.header.tensor(&format!("blk.{i}.ffn_{part}_exps.weight")).context("an expert tensor is missing")?.size_bytes());
             slot += sizes.collect::<Result<Vec<_>>>()?.into_iter().max().unwrap_or(0) / cfg.n_expert as u64;
         }
         let half = || gpu.stream.alloc_zeros::<u8>(ROUND * slot as usize).map_err(cuda_err("reserving room for experts in passing"));
@@ -729,16 +1321,20 @@ impl Qwen4Gpu {
         // and otherwise what a full KV cache leaves.
         let share = o.experts.is_none() && slot >= page;
         let kv = if share { 0 } else { pages as u64 * page };
-        let room = o.vram.min(total as u64).saturating_sub(used + kv + SCRATCH);
-        let fits = (room / (slot * cfg.n_layers as u64)) as usize;
+        let room = o.vram.min(total as u64).saturating_sub(used + kv + SCRATCH + if o.pin > 0 { super::split::MOST as u64 * slot + o.pin / PIN_SHARE } else { 0 });
+        let fits = (room / (slot * files.len() as u64)) as usize;
         let experts = o.experts.unwrap_or(fits).min(cfg.n_expert);
         ensure!(experts >= 1 && experts <= fits.max(1), "{experts} experts per layer don't fit in {:.2} GB of VRAM; there is room for {fits}", o.vram as f64 / 1e9);
-        ensure!(!share || pages + LEAST_EXPERTS * cfg.n_layers <= experts * cfg.n_layers, "a text of {} tokens leaves fewer than {LEAST_EXPERTS} experts per layer in {:.2} GB of VRAM; lower --ctx", o.context, o.vram as f64 / 1e9);
-        gpu.enable_experts(file, cfg.n_layers, experts, 0, 0)?;
+        ensure!(!share || pages + LEAST_EXPERTS * files.len() <= experts * files.len(), "a text of {} tokens leaves fewer than {LEAST_EXPERTS} experts per layer in {:.2} GB of VRAM; lower --ctx", o.context, o.vram as f64 / 1e9);
+        gpu.enable_experts(files, experts, 0, 0, super::CachePolicy::QWEN4)?;
+        if o.pin > 0 {
+            gpu.enable_split(o.pin)?;
+        }
         let recent = q.ngram.as_ref().map_or(vec![], |g| vec![g.eos_token; g.size - 1]);
         let kv = attention.into_iter().map(|i| (i, PagedKv::default())).collect();
         let least_free = gpu.mem_info()?.0.into();
-        Ok(Self { gpu, file, cfg, q, k, kv, freqs, ngram, recent, shared_gates, ring, pos: 0, context: o.context, share, experts_per_layer: experts, profile: o.profile, times: vec![], since: Instant::now(), least_free })
+        let mtp = o.mtp.map(|(file, _)| drafts::Mtp { file, last: None });
+        Ok(Self { gpu, file, cfg, q, k, kv, freqs, ngram, mtp, max_drafts, undo: None, recent, shared_gates, ring, pos: 0, context: o.context, share, experts_per_layer: experts, profile: o.profile, times: vec![], since: Instant::now(), least_free })
     }
 
     pub fn pos(&self) -> usize {
@@ -753,6 +1349,10 @@ impl Qwen4Gpu {
     /// Forgets the text and gives its KV pages back.
     pub fn reset(&mut self) -> Result<()> {
         self.pos = 0;
+        self.undo = None;
+        if let Some(m) = &mut self.mtp {
+            m.last = None;
+        }
         for page in self.kv.values_mut().flat_map(|c| std::mem::take(c).pages) {
             if let Page::Lent(slot, _) = page {
                 self.gpu.return_slot(slot)?;
@@ -774,25 +1374,33 @@ impl Qwen4Gpu {
     /// Runs tokens through the model. Returns next-token scores for each of
     /// them, or for the last one alone.
     pub fn forward(&mut self, tokens: &[u32], all: bool) -> Result<Rows> {
-        ensure!(!tokens.is_empty(), "no tokens to run");
-        self.since = Instant::now();
+        self.undo = None;
         let mut out = Rows::zeros(0, self.cfg.vocab);
+        self.run(tokens, all, &mut |m, scores, _| {
+            out.data.extend(m.fetch(scores)?);
+            Ok(())
+        })?;
+        ensure!(out.data.iter().all(|v| v.is_finite()), "the output has NaN or infinity");
+        Ok(out)
+    }
+
+    /// Runs tokens and hands the scores of all of them, or of the last one, to `take`,
+    /// a few tokens at a time.
+    fn run(&mut self, tokens: &[u32], all: bool, take: &mut dyn FnMut(&Self, &CudaSlice<f32>, usize) -> Result<()>) -> Result<()> {
+        ensure!(!tokens.is_empty(), "no tokens to run");
+        if tokens.len() > MAX_BATCH {
+            self.gpu.trim_pool()?;
+        }
+        self.since = Instant::now();
         let groups = tokens.len().div_ceil(GROUP);
         for (b, chunk) in tokens.chunks(GROUP).enumerate() {
             self.check_room(chunk.len())?;
-            let (t, d) = self.file.tensor_data("token_embd.weight")?;
-            let mut x = Vec::with_capacity(chunk.len() * self.wide());
-            let mut e = vec![0.0; self.cfg.hidden];
-            for &id in chunk {
-                ensure!((id as u64) < t.rows(), "token {id} is outside the vocabulary of {}", t.rows());
-                row_to_f32(t.ty, d, e.len(), id as usize, &mut e)?;
-                (0..self.q.hc_count).for_each(|_| x.extend_from_slice(&e));
-            }
-            let mut x = self.send(&x)?;
+            let mut x = self.send(&self.embed(chunk, self.q.hc_count)?)?;
             let rows = self.start_ngram(chunk);
             for i in 0..self.cfg.n_layers {
                 self.layer(i, &mut x, chunk.len(), &rows).with_context(|| format!("layer {i} at positions {}..{}", self.pos, self.pos + chunk.len()))?;
             }
+            self.learn(chunk, &x).context("MTP block")?;
             self.pos += chunk.len();
             if all || b + 1 == groups {
                 // A few rows at a time: one row of scores takes 1 MB.
@@ -800,14 +1408,49 @@ impl Qwen4Gpu {
                 for from in (first..chunk.len()).step_by(16) {
                     let to = (from + 16).min(chunk.len());
                     let (h, _) = self.mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", &x.slice(from * self.wide()..to * self.wide()), to - from, false)?;
-                    out.data.extend(self.fetch(&self.mul("output.weight", &h, to - from)?)?);
+                    take(self, &self.mul("output.weight", &h, to - from)?, to - from)?;
                 }
                 self.lap("output head")?;
             }
+            self.keep_streams(x);
             self.least_free.set(self.least_free.get().min(self.gpu.mem_info()?.0));
         }
-        ensure!(out.data.iter().all(|v| v.is_finite()), "the output has NaN or infinity");
-        Ok(out)
+        Ok(())
+    }
+
+    /// The best token of each row of scores, and its probability.
+    fn best(&self, scores: &CudaSlice<f32>, n: usize) -> Result<Vec<(u32, f32)>> {
+        const BLOCKS: usize = 64;
+        let cols = self.cfg.vocab;
+        ensure!(scores.len() == n * cols, "{} scores for {n} tokens", scores.len());
+        let mut parts = self.gpu.scratch(3 * BLOCKS * n, "best tokens")?;
+        let (cols_i, per) = (cols as i32, cols.div_ceil(BLOCKS) as i32);
+        let mut l = self.gpu.stream.launch_builder(&self.k.best_part);
+        l.arg(scores).arg(&mut parts).arg(&cols_i).arg(&per);
+        // SAFETY: scores holds n * cols values, parts 3 for each block.
+        unsafe { l.launch(grid(BLOCKS, n, 1)) }.map_err(cuda_err("launching best_part"))?;
+        let rows = self.fetch(&parts)?;
+        rows.chunks_exact(3 * BLOCKS)
+            .map(|r| {
+                let (max, at) = r.chunks_exact(3).fold((f32::NEG_INFINITY, 0.0), |m, p| if p[0] > m.0 { (p[0], p[1]) } else { m });
+                let sum: f32 = r.chunks_exact(3).filter(|p| p[1] < cols as f32).map(|p| p[2] * (p[0] - max).exp()).sum();
+                ensure!(sum.is_finite() && r.chunks_exact(3).all(|p| !p[2].is_nan()), "the output has NaN or infinity");
+                Ok((at as u32, 1.0 / sum))
+            })
+            .collect()
+    }
+
+    /// The tokens' embeddings, each `times` times.
+    fn embed(&self, tokens: &[u32], times: usize) -> Result<Vec<f32>> {
+        let (t, d) = self.file.tensor_data("token_embd.weight")?;
+        let mut x = Vec::with_capacity(tokens.len() * times * self.cfg.hidden);
+        let mut e = vec![0.0; self.cfg.hidden];
+        for &id in tokens {
+            ensure!((id as u64) < t.rows(), "token {id} is outside the vocabulary of {}", t.rows());
+            row_to_f32(t.ty, d, e.len(), id as usize, &mut e)?;
+            (0..times).for_each(|_| x.extend_from_slice(&e));
+        }
+        Ok(x)
     }
 
     fn check_room(&self, n: usize) -> Result<()> {
@@ -960,38 +1603,98 @@ impl Qwen4Gpu {
         Ok(())
     }
 
-    /// W x for `n` tokens.
-    fn mul(&self, name: &str, x: &CudaSlice<f32>, n: usize) -> Result<CudaSlice<f32>> {
-        self.mul_with(name, x, n, n < GEMM_FROM)
+    /// Runs tiles of the `gemm16` kernel.
+    ///
+    /// # Safety
+    /// As for `gemm`.
+    unsafe fn gemm16(&self, tiles: &[Tile16]) -> Result<()> {
+        // One kernel for each type of weights.
+        for (ty, kernel) in [0, 1, 3].into_iter().zip(&self.k.gemm16) {
+            let some: Vec<Tile16> = tiles.iter().filter(|t| t.ty == ty).copied().collect();
+            if some.is_empty() {
+                continue;
+            }
+            let table = self.gpu.stream.clone_htod(&some).map_err(cuda_err("copying the tile table"))?;
+            let mut l = self.gpu.stream.launch_builder(kernel);
+            l.arg(&table);
+            l.launch(grid(some.len(), 1, 1)).map_err(cuda_err(format!("launching {} matrix tiles", some.len())))?;
+        }
+        Ok(())
     }
 
-    /// `small`: use the kernels for few inputs.
-    fn mul_with(&self, name: &str, x: &CudaSlice<f32>, n: usize, small: bool) -> Result<CudaSlice<f32>> {
+    /// `n` rows of `cols` inputs for `gemm16`.
+    fn halves(&self, x: &CudaView<f32>, n: usize, cols: usize) -> Result<Halves> {
+        ensure!(x.len() >= n * cols, "{} values for {n} rows of {cols}", x.len());
+        let s = &self.gpu.stream;
+        // SAFETY: half_rows writes every value before anything reads it.
+        let half = unsafe { s.alloc::<u16>(n * cols) }.map_err(cuda_err("allocating 16-bit inputs"))?;
+        let mut out = Halves { x: half, scale: self.gpu.scratch(n, "input scales")? };
+        let cols_i = cols as i32;
+        let mut l = s.launch_builder(&self.k.half_rows);
+        l.arg(x).arg(&mut out.x).arg(&mut out.scale).arg(&cols_i);
+        // SAFETY: x and out.x hold n * cols values, out.scale n.
+        unsafe { l.launch(grid(n, 1, 1)) }.map_err(cuda_err("launching half_rows"))?;
+        Ok(out)
+    }
+
+    /// W x for `n` tokens.
+    fn mul(&self, name: &str, x: &CudaSlice<f32>, n: usize) -> Result<CudaSlice<f32>> {
+        self.mul_with(name, x, n, if n < GEMM_FROM { Way::Rows } else { Way::Tiles })
+    }
+
+    fn mul_with(&self, name: &str, x: &CudaSlice<f32>, n: usize, way: Way) -> Result<CudaSlice<f32>> {
         let (w, t) = self.gpu.resident(name)?;
         ensure!(x.len() == n * t.cols, "{name} takes {n} x {} values, got {}", t.cols, x.len());
         let mut y = self.gpu.scratch(n * t.rows, name)?;
-        if !small && t.cols.is_multiple_of(32) {
+        if way == Way::Rows && t.ty == WType::Q8 && t.cols.is_multiple_of(256) && n <= 8 {
+            let parts = [8, 4, 2].into_iter().find(|p| (t.cols / 256).is_multiple_of(*p) && t.rows * p <= ROW_PARTS).unwrap_or(1);
+            let (rows, cols, n_i, parts_i) = (t.rows as i32, t.cols as i32, n as i32, parts as i32);
+            let mut l = self.gpu.stream.launch_builder(&self.k.rows_q8);
+            l.arg(w).arg(x).arg(&mut y).arg(&rows).arg(&cols).arg(&n_i).arg(&parts_i);
+            // SAFETY: w holds rows * cols / 32 * 34 bytes, x n * cols values and y n * rows,
+            // with n at most 8 and cols a multiple of 256 * parts.
+            unsafe { l.launch(grid((t.rows * parts).div_ceil(8), 1, 1)) }.map_err(cuda_err(format!("multiplying by {name}")))?;
+        } else if way == Way::Tiles && t.cols.is_multiple_of(64) {
             let s = &self.gpu.stream;
+            let halves = self.halves(&x.slice(..), n, t.cols)?;
             let (ty, row_bytes) = layout(t.ty, t.cols)?;
-            let ((w, _g0), (x, _g1), (y, _g2)) = (w.device_ptr(s), x.device_ptr(s), y.device_ptr_mut(s));
-            let mut tiles = Vec::new();
-            for from in (0..n).step_by(TILE) {
-                for row in (0..t.rows).step_by(TILE) {
-                    tiles.push(Tile {
+            // Sums over column ranges, added up afterwards.
+            let parts = (BUSY / (n.div_ceil(TILE) * t.rows.div_ceil(TILE))).clamp(1, 8).min(t.cols / 256).max(1);
+            let step = (t.cols / parts).next_multiple_of(256);
+            let ranges = t.cols.div_ceil(step);
+            let parts = ranges;
+            let mut sums = if parts > 1 { Some(self.gpu.scratch(parts * n * t.rows, name)?) } else { None };
+            {
+                let ((w, _g0), (x, _g1), (scale, _g2)) = (w.device_ptr(s), halves.x.device_ptr(s), halves.scale.device_ptr(s));
+                let (y, _g3) = sums.as_mut().unwrap_or(&mut y).device_ptr_mut(s);
+                let mut tiles = Vec::new();
+                for (part, from, row) in (0..parts).flat_map(|p| (0..n).step_by(TILE).flat_map(move |f| (0..t.rows).step_by(TILE).map(move |r| (p, f, r)))) {
+                    tiles.push(Tile16 {
                         w: w + (row * row_bytes) as u64,
-                        x: x + (from * t.cols * 4) as u64,
-                        y: y + ((from * t.rows + row) * 4) as u64,
+                        x: x + (from * t.cols * 2) as u64,
+                        scale: scale + (from * 4) as u64,
+                        y: y + (((part * n + from) * t.rows + row) * 4) as u64,
                         rows: TILE.min(t.rows - row) as i32,
                         n: TILE.min(n - from) as i32,
                         cols: t.cols as i32,
                         stride: t.rows as i32,
+                        from: (part * step) as i32,
+                        to: ((part + 1) * step).min(t.cols) as i32,
                         ty,
                         ..Default::default()
                     });
                 }
+                // SAFETY: the tiles cover w (rows * row_bytes), x (n * cols), its scales (n)
+                // and y (parts * n * rows) exactly.
+                unsafe { self.gemm16(&tiles) }.with_context(|| format!("multiplying by {name}"))?;
             }
-            // SAFETY: the tiles cover w (rows * row_bytes), x (n * cols) and y (n * rows) exactly.
-            unsafe { self.gemm(&tiles) }.with_context(|| format!("multiplying by {name}"))?;
+            if let Some(sums) = &sums {
+                let (len, parts_i) = ((n * t.rows) as i32, parts as i32);
+                let mut l = s.launch_builder(&self.k.add_parts);
+                l.arg(sums).arg(&mut y).arg(&len).arg(&parts_i);
+                // SAFETY: sums holds `parts` times the n * rows values of y.
+                unsafe { l.launch(grid((n * t.rows).div_ceil(256), 1, 1)) }.map_err(cuda_err("launching add_parts"))?;
+            }
         } else {
             for from in (0..n).step_by(t.ty.batch()) {
                 let to = (from + t.ty.batch()).min(n);
@@ -1010,10 +1713,15 @@ impl Qwen4Gpu {
 
     /// RMSNorm of each residual stream.
     fn norm(&self, name: &str, x: &CudaView<f32>, n: usize) -> Result<CudaSlice<f32>> {
-        let (hidden, streams) = (self.cfg.hidden, self.q.hc_count);
-        let w = self.vector(name, self.wide())?;
-        ensure!(x.len() >= n * self.wide(), "{name}: {} values for {n} tokens", x.len());
-        let mut y = self.gpu.scratch(n * self.wide(), name)?;
+        self.norm_groups(name, x, n, self.q.hc_count)
+    }
+
+    /// RMSNorm of `streams` rows per token, each with its own weights.
+    fn norm_groups(&self, name: &str, x: &CudaView<f32>, n: usize, streams: usize) -> Result<CudaSlice<f32>> {
+        let hidden = self.cfg.hidden;
+        let w = self.vector(name, streams * hidden)?;
+        ensure!(x.len() >= n * streams * hidden, "{name}: {} values for {n} tokens", x.len());
+        let mut y = self.gpu.scratch(n * streams * hidden, name)?;
         let (cols, eps, groups) = (hidden as i32, self.cfg.rms_eps, streams as i32);
         let mut l = self.gpu.stream.launch_builder(&self.gpu.rmsnorm_rows);
         l.arg(x).arg(w).arg(&mut y).arg(&cols).arg(&eps).arg(&groups);
@@ -1074,7 +1782,8 @@ impl Qwen4Gpu {
         let mut dn = self.gpu.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
         let dn = dn.as_mut().context("GPU DeltaNet was never enabled")?;
         let i = DnInputs { qkv: proj.slice(..), qkv_stride: proj.len() / n, z: proj.slice(dn.ch..), z_stride: proj.len() / n, beta: ba.slice(..), alpha: ba.slice(dn.nv..), ba_stride: ba.len() / n };
-        let o = self.gpu.dn_launch(dn, layer, &i, n, 0)?;
+        let snapshots = if self.undo.is_some() { n - 1 } else { 0 };
+        let o = self.gpu.dn_launch(dn, layer, &i, n, snapshots)?;
         self.mul(&format!("{p}ssm_out.weight"), &o, n)
     }
 
@@ -1151,6 +1860,8 @@ impl Qwen4Gpu {
             // pages for every position below pos + n, each with room for its keys.
             unsafe { l.launch(grid(whole, 1, 1)) }.map_err(cuda_err("launching qsa_pool"))?;
         }
+        let keep = self.undo.is_some().then_some((pos - carry, raw));
+        self.kv.get_mut(&layer).with_context(|| format!("layer {layer} has no KV cache"))?.raw = keep;
         Ok(())
     }
 
@@ -1207,39 +1918,53 @@ impl Qwen4Gpu {
     }
 
     fn attention(&mut self, layer: usize, h: &CudaSlice<f32>, pos: usize, n: usize) -> Result<CudaSlice<f32>> {
-        let (nh, nkv) = (self.cfg.n_head, self.cfg.n_head_kv);
+        self.store_kv(layer, h, pos, n)?;
+        self.attend(layer, h, pos, n)
+    }
+
+    /// Adds `n` tokens to the layer's KV cache, and their blocks' keys.
+    fn store_kv(&mut self, layer: usize, h: &CudaSlice<f32>, pos: usize, n: usize) -> Result<()> {
+        let nkv = self.cfg.n_head_kv;
         self.grow(layer, pos + n)?;
         let name = |s: &str| format!("blk.{layer}.{s}.weight");
-        // attn_q holds, for each head, the query and then its output gate.
-        let qg = self.mul(&name("attn_q"), h, n)?;
-        let q = self.norm_rope(&name("attn_q_norm"), &qg, nh, HEAD, 2 * HEAD, pos, n)?;
         let k = self.norm_rope(&name("attn_k_norm"), &self.mul(&name("attn_k"), h, n)?, nkv, HEAD, HEAD, pos, n)?;
         let v = self.mul(&name("attn_v"), h, n)?;
         ensure!(v.len() == k.len(), "layer {layer}: {} values for {} keys", v.len(), k.len());
 
         let table = self.kv[&layer].table.as_ref().context("the KV cache has no pages")?;
         let s = self.gpu.stream.clone();
-        let (nh_i, nkv_i, pos0) = (nh as i32, nkv as i32, pos as i32);
+        let (nkv_i, pos0) = (nkv as i32, pos as i32);
         let mut l = s.launch_builder(&self.k.kv_store);
         l.arg(&k).arg(&v).arg(table).arg(&nkv_i).arg(&pos0);
         // SAFETY: k and v hold n * nkv * 256 values, and `grow` made pages for
         // every position up to pos + n.
         unsafe { l.launch(grid(nkv, n, 2)) }.map_err(cuda_err("launching kv_store"))?;
 
+        self.add_blocks(layer, h, pos, n)
+    }
+
+    /// Attention for `n` tokens from `pos`, which are in the KV cache already.
+    fn attend(&self, layer: usize, h: &CudaSlice<f32>, pos: usize, n: usize) -> Result<CudaSlice<f32>> {
+        let (nh, nkv) = (self.cfg.n_head, self.cfg.n_head_kv);
+        let name = |s: &str| format!("blk.{layer}.{s}.weight");
+        // attn_q holds, for each head, the query and then its output gate.
+        let qg = self.mul(&name("attn_q"), h, n)?;
+        let q = self.norm_rope(&name("attn_q_norm"), &qg, nh, HEAD, 2 * HEAD, pos, n)?;
+        let s = self.gpu.stream.clone();
+        let (nh_i, nkv_i, pos0) = (nh as i32, nkv as i32, pos as i32);
         let budget = self.q.indexer_top_k / 4;
-        self.add_blocks(layer, h, pos, n)?;
         let picked = self.pick(layer, h, pos, n)?;
         let table = self.kv[&layer].table.as_ref().context("the KV cache has no pages")?;
 
         // Few tokens don't fill the GPU, so their range of positions is split.
         let seen = if picked.is_some() { (pos + n).min(4 * budget + 3) } else { pos + n };
         let target = 2 * self.gpu.sms;
-        let splits = if nkv * n >= target { 1 } else { target.div_ceil(nkv * n).min(seen.div_ceil(256)).max(1) };
-        let per_split = seen.div_ceil(splits).next_multiple_of(32) as i32;
+        let splits = if nkv * n >= target { 1 } else { target.div_ceil(nkv * n).min(seen.div_ceil(128)).max(1) };
+        let per_split = seen.div_ceil(splits).next_multiple_of(128) as i32;
         let mut part_o = self.gpu.scratch(splits * n * nh * HEAD, "attention parts")?;
         let mut part_ml = self.gpu.scratch(splits * n * nh * 2, "attention parts")?;
         let scale = 1.0 / (HEAD as f32).sqrt();
-        let mut l = s.launch_builder(if picked.is_some() { &self.k.attn_gqa_picked } else { &self.k.attn_gqa_paged });
+        let mut l = s.launch_builder(if picked.is_some() { &self.k.attn_picked } else { &self.k.attn_all });
         l.arg(&q).arg(table).arg(&mut part_o).arg(&mut part_ml).arg(&pos0).arg(&nh_i).arg(&nkv_i).arg(&scale).arg(&per_split);
         let budget_i = budget as i32;
         if let Some(p) = &picked {
@@ -1249,7 +1974,7 @@ impl Qwen4Gpu {
         // pos + n, which are written, through the page table; the parts hold every
         // (split, token, head), and each KV head has 8 query heads (checked in `new`).
         // `picked` holds n * budget blocks, all below pos + n.
-        unsafe { l.launch(grid(nkv, n, splits)) }.map_err(cuda_err("launching attn_gqa_paged"))?;
+        unsafe { l.launch(grid(nkv, n, splits)) }.map_err(cuda_err("launching attn_all"))?;
         let mut o = self.gpu.scratch(n * nh * HEAD, "attention output")?;
         let splits_i = splits as i32;
         let mut l = s.launch_builder(&self.gpu.attn_merge);
@@ -1292,12 +2017,16 @@ impl Qwen4Gpu {
         // SAFETY: gated, normed and x hold n * wide values, w 4 * wide (checked),
         // past 9 * wide (4 taps, 3 tokens apart, checked in `new`).
         unsafe { l.launch(grid(wide.div_ceil(256), 1, 1)) }.map_err(cuda_err("launching ple_conv"))?;
+        if let Some(u) = &mut self.undo {
+            u.conv = Some(normed);
+        }
         Ok(())
     }
 
     /// The experts' summed output. Those in VRAM run there, the rest on the CPU.
     fn experts(&self, layer: usize, h: &CudaSlice<f32>, n: usize) -> Result<CudaSlice<f32>> {
         let (hidden, c) = (self.cfg.hidden, &self.cfg);
+        let file = self.mtp.as_ref().filter(|_| layer == c.n_layers).map_or(self.file, |m| m.file);
         let router = self.mul(&format!("blk.{layer}.ffn_gate_inp.weight"), h, n)?;
         // The GPU has work queued: load experts for the last layer meanwhile.
         self.gpu.flush_upkeep()?;
@@ -1306,7 +2035,7 @@ impl Qwen4Gpu {
         ensure!(xs.iter().flatten().all(|v| v.is_finite()), "the experts' input has NaN or infinity");
         let routes = top_experts(split(self.fetch(&router)?, c.n_expert), c.n_expert_used, true)?;
         let shared: Vec<f32> = xs.iter().map(|x| sigmoid(x.iter().zip(&self.shared_gates[layer]).map(|(a, b)| a * b).sum())).collect();
-        let done = self.gpu.moe_core(layer, &xs, Some(h), &routes, &shared, &|r| experts_cpu(self.file, hidden, layer, &xs, r))?;
+        let done = self.gpu.moe_core(layer, &xs, Some(h), &routes, &shared, &|r| experts_cpu(file, hidden, layer, &xs, r))?;
 
         if self.profile {
             // The most memory is in use here: the experts' inputs and outputs are all held.
@@ -1337,13 +2066,18 @@ impl Qwen4Gpu {
     /// Experts that aren't in VRAM are copied there for this call only, except
     /// that free slots, and those of much less used experts, get the busiest.
     fn experts_group(&self, layer: usize, h: &CudaSlice<f32>, n: usize) -> Result<CudaSlice<f32>> {
+        use rayon::prelude::*;
         let (hidden, c) = (self.cfg.hidden, &self.cfg);
         let router = self.mul(&format!("blk.{layer}.ffn_gate_inp.weight"), h, n)?;
         let gates = self.mul(&format!("blk.{layer}.ffn_gate_inp_shexp.weight"), h, n)?;
         self.gpu.flush_upkeep()?;
         let router = self.fetch(&router)?;
         ensure!(router.iter().all(|v| v.is_finite()), "the expert choice has NaN or infinity");
-        let routes = top_experts(router.chunks_exact(c.n_expert).map(<[f32]>::to_vec).collect(), c.n_expert_used, true)?;
+        let routes = router
+            .par_chunks(64 * c.n_expert)
+            .map(|r| top_experts(r.chunks_exact(c.n_expert).map(<[f32]>::to_vec).collect(), c.n_expert_used, true))
+            .collect::<Result<Vec<_>>>()?
+            .concat();
         let mut users = vec![vec![]; c.n_expert];
         for (t, r) in routes.iter().enumerate() {
             r.iter().for_each(|&(e, w)| users[e as usize].push((t as u32, w)));
@@ -1377,6 +2111,7 @@ impl Qwen4Gpu {
 
         let s = &self.gpu.stream;
         let mut out = s.alloc_zeros::<f32>(n * hidden).map_err(cuda_err("allocating the expert sums"))?;
+        let h = self.halves(&h.slice(..), n, hidden)?;
         let parts = ec.parts[layer];
         let at = |base: u64| parts.map(|(off, _, ty, ..)| (base + off as u64, ty));
         {
@@ -1394,13 +2129,13 @@ impl Qwen4Gpu {
                 let slot = layer * ec.slots + ec.map[layer][e] as usize;
                 jobs.push(ExpertJobs { w: at(arena + (slot * ec.slot_bytes) as u64), users: std::mem::take(u) });
             }
-            self.run_jobs(h, &mut out, &jobs, hidden, c.expert_ffn)?;
+            self.run_jobs(&h, &mut out, &jobs, hidden, c.expert_ffn)?;
         }
         let mut ring = self.ring.lock().map_err(|_| anyhow!("expert ring lock poisoned"))?;
         for (i, round) in missing.chunks(ROUND).enumerate() {
             let next = missing.chunks(ROUND).nth(i + 1).unwrap_or(&[]);
             for (&e, k) in next.iter().flat_map(|e| [(e, 0), (e, 1), (e, 2)]) {
-                ec.file.prefetch(ec.src[layer][k].1 + e * parts[k].1, parts[k].1);
+                ec.files[layer].prefetch(ec.src[layer][k].1 + e * parts[k].1, parts[k].1);
             }
             let half = &mut ring[i % 2];
             for (j, &e) in round.iter().enumerate() {
@@ -1408,7 +2143,7 @@ impl Qwen4Gpu {
             }
             let (base, _r) = half.device_ptr(s);
             let jobs: Vec<_> = round.iter().enumerate().map(|(j, &e)| ExpertJobs { w: at(base + (j * ec.slot_bytes) as u64), users: std::mem::take(&mut users[e]) }).collect();
-            self.run_jobs(h, &mut out, &jobs, hidden, c.expert_ffn)?;
+            self.run_jobs(&h, &mut out, &jobs, hidden, c.expert_ffn)?;
         }
         if self.profile {
             self.least_free.set(self.least_free.get().min(self.gpu.mem_info()?.0));
@@ -1417,7 +2152,7 @@ impl Qwen4Gpu {
     }
 
     /// Adds the experts' weighted outputs to `out`. The caller keeps the weights in place.
-    fn run_jobs(&self, h: &CudaSlice<f32>, out: &mut CudaSlice<f32>, jobs: &[ExpertJobs], hidden: usize, ffn: usize) -> Result<()> {
+    fn run_jobs(&self, h: &Halves, out: &mut CudaSlice<f32>, jobs: &[ExpertJobs], hidden: usize, ffn: usize) -> Result<()> {
         // Pieces of (weights, users) that together have up to JOBS users.
         let mut chunks: Vec<Vec<(&ExpertJobs, &[(u32, f32)])>> = vec![];
         let mut room = 0;
@@ -1459,24 +2194,26 @@ impl Qwen4Gpu {
             let (mut g, mut u) = (self.gpu.scratch(n * ffn, "expert gates")?, self.gpu.scratch(n * ffn, "expert values")?);
             let mut y = self.gpu.scratch(n * hidden, "expert outputs")?;
             // Tiles of one matrix kind: k = 0 gate, 1 up, 2 down.
-            let tiles = |k: usize, x: u64, tok: u64, y: u64, rows: usize, cols: usize| -> Result<Vec<Tile>> {
+            let tiles = |k: usize, x: u64, scale: u64, tok: u64, y: u64, rows: usize, cols: usize| -> Result<Vec<Tile16>> {
                 let (mut v, mut first) = (vec![], 0);
                 for (j, u) in &chunk {
                     let (w, ty) = j.w[k];
                     let (ty, row_bytes) = layout(ty, cols)?;
                     for from in (first..first + u.len()).step_by(TILE) {
                         for row in (0..rows).step_by(TILE) {
-                            v.push(Tile {
+                            v.push(Tile16 {
                                 w: w + (row * row_bytes) as u64,
-                                x: if tok == 0 { x + (from * cols * 4) as u64 } else { x },
+                                x: if tok == 0 { x + (from * cols * 2) as u64 } else { x },
+                                scale: if tok == 0 { scale + from as u64 * 4 } else { scale },
                                 tok: if tok == 0 { 0 } else { tok + from as u64 * 4 },
                                 y: y + ((from * rows + row) * 4) as u64,
                                 rows: TILE.min(rows - row) as i32,
                                 n: TILE.min(first + u.len() - from) as i32,
                                 cols: cols as i32,
                                 stride: rows as i32,
+                                to: cols as i32,
                                 ty,
-                                relu4: 0,
+                                ..Default::default()
                             });
                         }
                     }
@@ -1485,13 +2222,13 @@ impl Qwen4Gpu {
                 Ok(v)
             };
             {
-                let ((hp, _h), (tp, _t)) = (h.device_ptr(s), tok.device_ptr(s));
+                let ((hp, _h), (sp, _s), (tp, _t)) = (h.x.device_ptr(s), h.scale.device_ptr(s), tok.device_ptr(s));
                 let ((gp, _g), (up, _u)) = (g.device_ptr_mut(s), u.device_ptr_mut(s));
-                let mut t = tiles(0, hp, tp, gp, ffn, hidden)?;
-                t.extend(tiles(1, hp, tp, up, ffn, hidden)?);
+                let mut t = tiles(0, hp, sp, tp, gp, ffn, hidden)?;
+                t.extend(tiles(1, hp, sp, tp, up, ffn, hidden)?);
                 // SAFETY: the weights are whole ffn x hidden matrices that the caller
                 // holds, `tok` lists rows of h, and g and u hold n * ffn values.
-                unsafe { self.gemm(&t) }.context("expert gates")?;
+                unsafe { self.gemm16(&t) }.context("expert gates")?;
             }
             let len = (n * ffn) as i32;
             let mut l = s.launch_builder(&self.k.moe_act);
@@ -1499,9 +2236,10 @@ impl Qwen4Gpu {
             // SAFETY: g and u hold n * ffn values.
             unsafe { l.launch(grid((n * ffn).div_ceil(256), 1, 1)) }.map_err(cuda_err("launching moe_act"))?;
             {
-                let ((gp, _g), (yp, _y)) = (g.device_ptr(s), y.device_ptr_mut(s));
+                let g = self.halves(&g.slice(..), n, ffn)?;
+                let ((gp, _g), (sp, _s), (yp, _y)) = (g.x.device_ptr(s), g.scale.device_ptr(s), y.device_ptr_mut(s));
                 // SAFETY: as above; y holds n * hidden values.
-                unsafe { self.gemm(&tiles(2, gp, 0, yp, hidden, ffn)?) }.context("expert outputs")?;
+                unsafe { self.gemm16(&tiles(2, gp, sp, 0, yp, hidden, ffn)?) }.context("expert outputs")?;
             }
             let hidden_i = hidden as i32;
             let mut l = s.launch_builder(&self.k.moe_add);
@@ -1524,13 +2262,15 @@ struct Copied {
     deltanet: Vec<(usize, Vec<f32>, Vec<f32>)>,
     /// Layer, pages and unfinished block of each attention layer.
     kv: Vec<(usize, Vec<Vec<u8>>, Vec<f32>)>,
+    /// The residual streams after the last token, with an MTP block.
+    last: Vec<f32>,
 }
 
 impl Copied {
     fn bytes(&self) -> usize {
         let dn: usize = self.deltanet.iter().map(|(_, a, b)| a.len() + b.len()).sum();
         let kv: usize = self.kv.iter().map(|(_, p, o)| p.iter().map(Vec::len).sum::<usize>() + o.len() * 4).sum();
-        (self.past.len() + dn + self.recent.len()) * 4 + kv
+        (self.past.len() + dn + self.recent.len() + self.last.len()) * 4 + kv
     }
 }
 
@@ -1544,20 +2284,23 @@ impl Qwen4Gpu {
         let page = page_bytes(self.cfg.n_head_kv, self.q.indexer_head_dim);
         let mut kv = Vec::new();
         for (&l, c) in &self.kv {
-            let pages = c.pages.iter().map(|p| p.read(&self.gpu, page)).collect::<Result<_>>().with_context(|| format!("copying the KV pages of layer {l}"))?;
+            // A guess that was taken back can leave an empty page behind.
+            let used = self.kv_len(l, self.pos).div_ceil(PAGE_TOKENS);
+            let pages = c.pages.iter().take(used).map(|p| p.read(&self.gpu, page)).collect::<Result<_>>().with_context(|| format!("copying the KV pages of layer {l}"))?;
             kv.push((l, pages, c.open.as_ref().map_or(Ok(vec![]), |o| self.fetch(o))?));
         }
         deltanet.sort_by_key(|d| d.0);
         kv.sort_by_key(|k| k.0);
         let past = self.ngram.as_ref().map_or(Ok(vec![]), |g| self.fetch(&g.past))?;
-        Ok(Copied { pos: self.pos, recent: self.recent.clone(), past, deltanet, kv })
+        let last = self.mtp.as_ref().and_then(|m| m.last.as_ref()).map_or(Ok(vec![]), |l| self.fetch(l))?;
+        Ok(Copied { pos: self.pos, recent: self.recent.clone(), past, deltanet, kv, last })
     }
 
     fn copy_in(&mut self, c: &Copied) -> Result<()> {
         self.check_copy(c)?;
         self.reset()?;
         for (l, pages, open) in &c.kv {
-            self.grow(*l, c.pos)?;
+            self.grow(*l, self.kv_len(*l, c.pos))?;
             let s = self.gpu.stream.clone();
             let kv = self.kv.get_mut(l).with_context(|| format!("layer {l} has no KV cache"))?;
             for (from, to) in pages.iter().zip(&mut kv.pages) {
@@ -1577,6 +2320,9 @@ impl Qwen4Gpu {
             s.memcpy_htod(conv, cd).map_err(cuda_err("restoring a DeltaNet history"))?;
         }
         s.synchronize().map_err(cuda_err("finishing the restore"))?;
+        if let Some(m) = &mut self.mtp {
+            m.last = if c.last.is_empty() { None } else { Some(self.gpu.stream.clone_htod(&c.last).map_err(cuda_err("restoring residual streams"))?) };
+        }
         self.recent.clone_from(&c.recent);
         self.pos = c.pos;
         Ok(())
@@ -1589,11 +2335,13 @@ impl Qwen4Gpu {
         let (page, dim) = (page_bytes(self.cfg.n_head_kv, self.q.indexer_head_dim), self.q.indexer_head_dim);
         ensure!(c.kv.len() == self.kv.len(), "the saved chat has {} KV caches, the model {}", c.kv.len(), self.kv.len());
         for (l, pages, open) in &c.kv {
-            let fits = self.kv.contains_key(l) && pages.len() == c.pos.div_ceil(PAGE_TOKENS) && pages.iter().all(|p| p.len() == page);
+            let len = self.kv_len(*l, c.pos);
+            let fits = self.kv.contains_key(l) && pages.len() == len.div_ceil(PAGE_TOKENS) && pages.iter().all(|p| p.len() == page);
             ensure!(fits && (open.is_empty() || open.len() == 3 * dim), "the saved KV cache of layer {l} doesn't fit {} tokens", c.pos);
             // Blocks can only be picked if their keys were kept while the text was read.
-            ensure!(self.context <= self.q.indexer_top_k || c.pos.is_multiple_of(4) || !open.is_empty(), "the saved chat has no block keys; it was saved with a shorter --ctx");
+            ensure!(self.context <= self.q.indexer_top_k || len.is_multiple_of(4) || !open.is_empty(), "the saved chat has no block keys; it was saved with a shorter --ctx");
         }
+        ensure!(c.last.len() == if self.mtp.is_some() && c.pos > 0 { self.wide() } else { 0 }, "the saved chat's MTP state has the wrong size");
         let dn = self.gpu.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
         let layers = &dn.as_ref().context("GPU DeltaNet was never enabled")?.layers;
         ensure!(c.deltanet.len() == layers.len(), "the saved chat has {} DeltaNet states, the model {}", c.deltanet.len(), layers.len());
@@ -1618,6 +2366,22 @@ impl Hosted {
         self.lock()?.1.gpu.load_hot(path, fingerprint)
     }
 
+    /// Runs `f` for conversation `seq`, which must be at `pos`.
+    fn with<T>(&self, seq: u64, pos: usize, f: impl FnOnce(&mut Qwen4Gpu) -> Result<T>) -> Result<T> {
+        let mut g = self.lock()?;
+        let (owner, m) = &mut *g;
+        if *owner != Some(seq) {
+            ensure!(pos == 0, "the GPU no longer holds this conversation");
+            m.reset()?;
+        }
+        ensure!(m.pos == pos, "the GPU is at position {}, the conversation at {pos}", m.pos);
+        // A failed run leaves the state half done, so nobody owns it until it succeeds.
+        *owner = None;
+        let out = f(m)?;
+        *owner = Some(seq);
+        Ok(out)
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, (Option<u64>, Qwen4Gpu)>> {
         self.0.lock().map_err(|_| anyhow!("the model's lock is poisoned"))
     }
@@ -1629,18 +2393,20 @@ impl Accel for Hosted {
     }
 
     fn run_model(&self, seq: u64, pos0: usize, tokens: &[u32]) -> Result<Vec<f32>> {
-        let mut g = self.lock()?;
-        let (owner, m) = &mut *g;
-        if *owner != Some(seq) {
-            ensure!(pos0 == 0, "the GPU no longer holds this conversation");
-            m.reset()?;
-        }
-        ensure!(m.pos == pos0, "the GPU is at position {}, the conversation at {pos0}", m.pos);
-        // A failed run leaves the state half done, so nobody owns it until it succeeds.
-        *owner = None;
-        let out = m.forward(tokens, false)?;
-        *owner = Some(seq);
-        Ok(out.data)
+        self.with(seq, pos0, |m| Ok(m.forward(tokens, false)?.data))
+    }
+
+    fn draft(&self, seq: u64, pos: usize, token: u32, max: usize, judge: &mut dyn FnMut(f32) -> Verdict) -> Result<Vec<u32>> {
+        self.with(seq, pos, |m| m.draft(token, max, judge))
+    }
+
+    fn run_drafts(&self, seq: u64, pos0: usize, tokens: &[u32]) -> Result<Vec<u32>> {
+        self.with(seq, pos0, |m| m.check(tokens))
+    }
+
+    fn rollback_kv(&self, seq: u64, len: usize) -> Result<()> {
+        let pos = self.lock()?.1.pos;
+        self.with(seq, pos, |m| m.undo(len))
     }
 
     fn save_hot(&self, path: &std::path::Path, fingerprint: u64) -> Result<Option<usize>> {
@@ -1681,6 +2447,10 @@ impl Accel for Hosted {
             pages.iter().try_for_each(|p| w.slice(p))?;
             w.slice(open)?;
         }
+        // Without an MTP block the format is as it was before there was one.
+        if !c.last.is_empty() {
+            w.slice(&c.last)?;
+        }
         Ok(())
     }
 
@@ -1698,8 +2468,10 @@ impl Accel for Hosted {
             }
             kv.push((l, pages, r.vec()?));
         }
-        let c = Copied { pos, recent, past, deltanet, kv };
-        self.lock()?.1.check_copy(&c)?;
+        let g = self.lock()?;
+        let last = if g.1.mtp.is_some() && pos > 0 { r.vec().context("saved without --mtp")? } else { vec![] };
+        let c = Copied { pos, recent, past, deltanet, kv, last };
+        g.1.check_copy(&c)?;
         Ok(Parked { bytes: c.bytes(), data: Box::new(c) })
     }
 
@@ -1735,7 +2507,7 @@ fn block_keys_at(nkv: usize) -> usize {
 /// vectors and small tables as f32.
 fn upload(gpu: &mut Gpu, file: &GgufFile, name: &str) -> Result<()> {
     let (t, d) = file.tensor_data(name)?;
-    let rounded = bf16_to_q8_0(file, name)?;
+    let rounded = if t.ty == GgmlType::Q4_0 && t.dims.len() == 2 { Some(crate::ops::q4_0_to_q8_0(d)) } else { bf16_to_q8_0(file, name)? };
     let (bytes, ty) = match (&rounded, WType::of(t.ty)) {
         (Some(b), _) => (b.as_slice().into(), WType::Q8),
         (None, Some(ty)) if t.rows() > 1 || ty == WType::F32 => (std::borrow::Cow::from(d), ty),
@@ -1750,6 +2522,9 @@ fn upload(gpu: &mut Gpu, file: &GgufFile, name: &str) -> Result<()> {
     gpu.tensors.insert(name.to_string(), DevTensor { loc: Loc::Resident { data }, rows: t.rows() as usize, cols: t.cols() as usize, ty });
     Ok(())
 }
+
+#[path = "qwen4_drafts.rs"]
+mod drafts;
 
 #[cfg(test)]
 #[path = "qwen4_tests.rs"]

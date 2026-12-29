@@ -48,6 +48,10 @@ pub fn row_to_f32(ty: GgmlType, data: &[u8], cols: usize, row: usize, out: &mut 
             let rb = cols / Q8_0_BLOCK * Q8_0_BYTES;
             dequant_q8_0(&data[row * rb..(row + 1) * rb], out);
         }
+        GgmlType::Q4_0 => {
+            let rb = cols / 32 * 18;
+            dequant_q8_0(&q4_0_to_q8_0(&data[row * rb..(row + 1) * rb]), out);
+        }
         GgmlType::Q4K => {
             let rb = cols / crate::kquant::QK_K * crate::kquant::Q4K_BYTES;
             crate::kquant::dequant_q4k(&data[row * rb..(row + 1) * rb], out);
@@ -78,6 +82,23 @@ pub fn dequant_iq4nl(blocks: &[u8], out: &mut [f32]) {
             y[j + 16] = d * IQ4NL_VALUES[(q >> 4) as usize] as f32;
         }
     }
+}
+
+/// Q4_0 blocks as Q8_0 blocks with exactly the same values. Q4_0: an f16 scale,
+/// then 16 bytes; the low nibbles are values 0..16, the high ones 16..32, and a
+/// code q stands for scale * (q - 8).
+pub fn q4_0_to_q8_0(blocks: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; blocks.len() / 18 * Q8_0_BYTES];
+    for (b, o) in blocks.chunks_exact(18).zip(out.chunks_exact_mut(Q8_0_BYTES)) {
+        let (scale, codes) = o.split_at_mut(2);
+        scale.copy_from_slice(&b[..2]);
+        let (low, high) = codes.split_at_mut(16);
+        for ((q, l), h) in b[2..].iter().zip(low).zip(high) {
+            *l = (q & 15).wrapping_sub(8);
+            *h = (q >> 4).wrapping_sub(8);
+        }
+    }
+    out
 }
 
 /// out = W x, split across threads by rows.
@@ -184,6 +205,14 @@ pub fn rope(head: &mut [f32], pos: usize, rot_dims: usize, base: f32) {
 
 pub fn argmax(x: &[f32]) -> usize {
     x.iter().enumerate().fold((0, f32::NEG_INFINITY), |m, (i, &v)| if v > m.1 { (i, v) } else { m }).0
+}
+
+/// The most likely token and its probability.
+pub fn top_prob(logits: &[f32]) -> (u32, f32) {
+    let i = argmax(logits);
+    let max = logits[i];
+    let sum: f32 = logits.iter().map(|v| (v - max).exp()).sum();
+    (i as u32, 1.0 / sum)
 }
 
 /// Q8_0 blocks: each 32 values share an f16 scale.

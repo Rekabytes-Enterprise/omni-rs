@@ -633,7 +633,7 @@ fn run_model(
     let tok = Tokenizer::from_header(&file.header)?;
     let moe = ModelConfig::from_header(&file.header)?.is_moe();
     let hot = HotList::for_model(path, file, &g);
-    let gpu = setup_gpu(file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
+    let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
     let m = m;

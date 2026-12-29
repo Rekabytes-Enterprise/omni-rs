@@ -131,6 +131,7 @@ impl ExpertTensor<'_> {
         match self.ty {
             GgmlType::Q4K | GgmlType::Q6K => crate::kquant::matmul_serial(self.ty == GgmlType::Q6K, w, n, self.cols, xs),
             GgmlType::Q8_0 => crate::q8::matmul(w, n, self.cols, xs),
+            GgmlType::Q4_0 => crate::q8::matmul(&ops::q4_0_to_q8_0(w), n, self.cols, xs),
             other => bail!("{}: expert weights of type {other:?} are not supported", self.name),
         }
         .with_context(|| format!("{}, expert {e}", self.name))
@@ -214,6 +215,16 @@ pub trait Accel: Sync {
     /// Runs tokens at `pos0..` of conversation `seq` through a whole model that
     /// lives on the device. Returns next-token scores after the last one.
     fn run_model(&self, _seq: u64, _pos0: usize, _tokens: &[u32]) -> Result<Vec<f32>> {
+        bail!("this device doesn't run whole models")
+    }
+    /// Guesses up to `max` tokens that follow `token` at position `pos` of a whole
+    /// model on the device. `judge` gets the confidence in each guess.
+    fn draft(&self, _seq: u64, _pos: usize, _token: u32, _max: usize, _judge: &mut dyn FnMut(f32) -> crate::pace::Verdict) -> Result<Vec<u32>> {
+        bail!("this device makes no guesses")
+    }
+    /// Like `run_model`, but returns the best next token after every token, and
+    /// `rollback_kv` can then take the last tokens back.
+    fn run_drafts(&self, _seq: u64, _pos0: usize, _tokens: &[u32]) -> Result<Vec<u32>> {
         bail!("this device doesn't run whole models")
     }
     /// Starts a resident pass: the device keeps these hidden states between

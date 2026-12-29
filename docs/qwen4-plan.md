@@ -323,11 +323,75 @@ cache left 51.
 
 **Hot-expert list.** The experts used most are saved when the program stops and loaded at the next start, in about 1 s.
 
-Open: MTP drafting (needs the separate MTP file), the measured CPU/GPU split, expert prediction, and checkpoints
-inside long prompts.
+**Matrix kernels** use the card's 16-bit tensor cores for groups of tokens, and split rows over their columns for up to
+8 tokens. A pass for one token went from 31.1 to 28.8 ms, for four from 62.6 to 51.3.
+
+**Guessing ahead** (`--mtp`). The MTP block from its own file guesses up to 2 more tokens, and one pass checks them. On
+700 tokens of a README text, passes of 3 tokens chose the same token as group reading 683 times, passes of 1 token 685
+times. The rest is the CPU's 8-bit rounding.
+
+**How many to guess** (`src/pace.rs`). Each pass measures what its guesses cost: about 3 ms to make one and 7 to 8 ms to
+check it, on top of 21 to 28 ms for the pass. A guess is made only when the tokens it is likely to add are worth more
+than that time, and the likelihood is learned from how often guesses of the same confidence were right. Over five
+prompts in one chat, run twice, this wrote 49.9 tokens/s on average, where the fixed rule wrote 48.0. A limit of 3 guesses was no faster
+than 2.
+
+**Sharing missed experts** (`--stream-gb 8`, `src/cuda/split.rs`). Experts that often miss VRAM stay pinned in RAM, where
+the model file is mapped, so the card copies them without the CPU. Of each layer's missed experts, the card takes as
+many as let both finish together, by the measured cost of each. At 7.6 GB/s a copy takes 0.234 ms, and the CPU needs
+about 0.146 ms per expert and token. Pinning takes 0.45 ms per expert, so it happens at the start, from the hot-expert
+list, and rarely later. Pinned RAM also takes about 1% of its size in VRAM.
+
+**Which experts stay in VRAM.** Replaying a trace of 951 tokens showed that the old rule missed 88 lookups per token and
+a perfect one would miss 23. Qwen4 now uses counts that decay by 2% per token.
+
+Three prompts in one chat (code, an explanation, a story; 300 tokens each at most) with `omni chat`, in tokens/s:
+
+| Setting | Code | Explanation | Story |
+|---|---|---|---|
+| Plain, old cache rule | 33 to 37 | 36 to 38 | 42 |
+| Plain, new rule | 36 | 41 | 45 |
+| Guessing 2, old rule | 35 | 40 | 41 |
+| Guessing 2 and sharing, old rule | 41 | 46 | 45 |
+| Guessing 2, sharing, new rule | 51 | 50 to 53 | 47 to 50 |
+
+Runs differ by about 5%. Through the server: code 59, an explanation 49, a short Malay answer 39, and 46 after a prompt
+of 30,402 tokens, which it read at 569 tokens/s.
+
+Open: expert choice on the card, checkpoints inside long prompts, and expert prediction.
 
 PCIe copies ran at about 7.6 GB/s on 2026-12-28, against 25 GB/s before. The card's IOMMU group is back on `DMA-FQ`
 since the restart. What this costs in tokens/s hasn't been measured.
+
+**Faster reading** (2026-12-29). The parts that run when a group of tokens is read got new kernels:
+
+- *Matrix products* (`gemm16`) round each weight and each input to 11 bits once. The version before kept the rest of
+  every value in a second product. There is one kernel per weight type, so two blocks fit on a core, and rows are spread
+  over the shared memory banks. `output.weight` with 512 tokens takes 24 ms. The products alone take 17.7 ms.
+- *DeltaNet step*: the state of a head stays in registers for the whole batch. 1.48 s became 0.79 s on 7,820 tokens.
+- *Attention* runs on the tensor cores and converts each cached value once instead of once per query head. 1.50 s became 0.23 s.
+- *Expert choice* uses all four CPU threads, and pinned experts go to the card without a copy in RAM.
+
+| Text | Before, tokens/s | Now, tokens/s |
+|---|---|---|
+| 7,820 tokens, `omni generate`, empty expert cache | 545 | 802 to 825 |
+| 30,402 tokens, running as the service | 569 | 889 |
+
+All five planted facts were found at 7.5K and 30K tokens. Writing stayed at 49 to 55 tokens/s.
+
+What the rounding costs, against the exact reference:
+
+| Text | Same first choice, before | Now | Perplexity: exact | Before | Now |
+|---|---|---|---|---|---|
+| Prose, 943 tokens | 937 | 925 | 3.1186 | 3.1286 | 3.1055 |
+| Rust code, 1,135 tokens | 1,123 | 1,100 | 2.8993 | 2.9060 | 2.9012 |
+| Mixed, 976 tokens | 955 | 947 | 3.4604 | 3.4690 | 3.4480 |
+
+So the predictions are as good, but the engine follows the exact model less closely. Fewer than 9 tokens at once, as when
+writing, still use the exact products.
+
+Of the 9.5 s that are left, copying experts over the slow link takes about half. Groups of 8,192 tokens would halve that,
+but don't fit without 2 or 3 fewer cached experts per layer.
 
 ## Phase 6 results
 

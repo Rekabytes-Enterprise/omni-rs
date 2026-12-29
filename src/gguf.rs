@@ -95,6 +95,8 @@ pub enum GgmlType {
     F32,
     F16,
     BF16,
+    /// 4-bit values, 32 per block, with one f16 scale.
+    Q4_0,
     Q8_0,
     Q4K,
     Q5K,
@@ -109,6 +111,7 @@ impl GgmlType {
         match v {
             0 => Self::F32,
             1 => Self::F16,
+            2 => Self::Q4_0,
             8 => Self::Q8_0,
             12 => Self::Q4K,
             13 => Self::Q5K,
@@ -128,7 +131,7 @@ impl GgmlType {
             Self::Q4K => (256, 144),
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
-            Self::IQ4NL => (32, 18),
+            Self::Q4_0 | Self::IQ4NL => (32, 18),
             Self::Other(_) => return None,
         })
     }

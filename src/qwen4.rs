@@ -323,6 +323,25 @@ pub fn check_tensors<'a>(h: &'a Header, cfg: &ModelConfig, q: &Qwen4Config) -> R
     Ok(Tensors { placed, unknown })
 }
 
+/// Checks that `h` holds an MTP block for the model with settings `cfg`.
+pub fn check_mtp(h: &Header, cfg: &ModelConfig, q: &Qwen4Config) -> Result<()> {
+    let m = ModelConfig::from_header(h)?;
+    let mq = m.qwen4.clone().context("the file with the MTP block isn't for a Qwen4 model")?;
+    ensure!(m.n_nextn == 1, "the file has no MTP block");
+    let sizes = |c: &ModelConfig, q: &Qwen4Config| {
+        let a = [c.n_layers, c.hidden, c.n_head, c.n_head_kv, c.head_dim, c.value_dim, c.rope_dims, c.n_expert, c.n_expert_used, c.expert_ffn, c.shared_ffn];
+        let b = [q.hc_count, q.hc_low_rank, q.indexer_heads, q.indexer_head_dim, q.indexer_top_k, q.indexer_block];
+        (a, b, c.rope_base.to_bits())
+    };
+    ensure!(sizes(&m, &mq) == sizes(cfg, q), "the MTP block is for a model of another size");
+    let prefix = format!("blk.{}.", cfg.n_layers);
+    for n in needs(&m, &mq).iter().filter(|n| n.names[0].starts_with(&prefix)) {
+        let t = h.tensor(&n.names[0]).with_context(|| format!("the MTP block's {} is missing", n.names[0]))?;
+        ensure!(same_shape(&t.dims, &n.dims[0]), "{} has shape {:?}, expected {:?}", t.name, t.dims, n.dims[0]);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct MemoryOptions {
     pub vram_budget: u64,

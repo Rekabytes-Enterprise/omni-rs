@@ -8,6 +8,7 @@ pub mod gguf;
 pub mod kquant;
 pub mod model;
 pub mod ops;
+pub mod pace;
 pub mod persist;
 pub mod plan;
 pub mod q8;

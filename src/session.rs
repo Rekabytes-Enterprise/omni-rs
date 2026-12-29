@@ -27,11 +27,14 @@
 //! built from (token j, hidden state of position j - 1). Entries are queued in
 //! `pending` and computed in one batch the next time a draft is needed.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{anyhow, ensure, Context, Result};
 
 use crate::model::{LayerState, Model, MtpOut, State};
+use crate::pace::Pace;
 use crate::persist::{R, W};
-use crate::ops::argmax;
+use crate::ops::{argmax, top_prob};
 
 /// Writes one layer's host state. DeltaNet states that are all zero (the
 /// GPU holds the real one) are written as their length only.
@@ -90,12 +93,18 @@ fn check_layer(fresh: &LayerState, got: &LayerState) -> Result<()> {
     Ok(())
 }
 
-/// The most likely token and its probability.
-fn top_prob(logits: &[f32]) -> (u32, f32) {
-    let i = argmax(logits);
-    let max = logits[i];
-    let sum: f32 = logits.iter().map(|v| (v - max).exp()).sum();
-    (i as u32, 1.0 / sum)
+/// How many drafts the main model agrees with, up to the first stop token, and
+/// whether that was one. `best[j]` is its own choice in place of draft j.
+fn accepted(drafts: &[u32], best: &[u32], stop: &[u32]) -> (usize, bool) {
+    for (j, d) in drafts.iter().enumerate() {
+        if best[j] != *d {
+            return (j, false);
+        }
+        if stop.contains(d) {
+            return (j + 1, true);
+        }
+    }
+    (drafts.len(), false)
 }
 
 /// Shortest repeated run (in tokens) that lookup drafting acts on.
@@ -202,6 +211,8 @@ pub struct Session<'m, 'a> {
     cfg: DraftConfig,
     pub mtp_stats: Adapt,
     pub lookup_stats: Adapt,
+    /// How far to guess, for a model that runs on the device as a whole.
+    pace: Pace,
     /// Current lookup guess length (adapts between 1 and cfg.lookup).
     lookup_len: usize,
 }
@@ -209,8 +220,11 @@ pub struct Session<'m, 'a> {
 impl<'m, 'a> Session<'m, 'a> {
     pub fn new(m: &'m Model<'a>, cfg: DraftConfig, batch: usize) -> Result<Self> {
         ensure!(batch >= 1, "--batch must be at least 1");
-        ensure!(!cfg.mtp || m.has_mtp(), "--mtp: this model file has no MTP block (blk.{}.nextn)", m.cfg.n_layers);
-        let mtp = cfg.mtp.then(|| MtpCache { st: LayerState::Attention { k: Vec::new(), v: Vec::new() }, len: 0, pending: Vec::new() });
+        // A device that runs whole models has the MTP block and its cache.
+        let own = m.cfg.qwen4.is_none();
+        ensure!(own || cfg.lookup == 0, "--lookup doesn't work with Qwen4 yet");
+        ensure!(!cfg.mtp || !own || m.has_mtp(), "--mtp: this model file has no MTP block (blk.{}.nextn)", m.cfg.n_layers);
+        let mtp = (cfg.mtp && own).then(|| MtpCache { st: LayerState::Attention { k: Vec::new(), v: Vec::new() }, len: 0, pending: Vec::new() });
         Ok(Self {
             m,
             st: State::new(&m.cfg),
@@ -222,6 +236,7 @@ impl<'m, 'a> Session<'m, 'a> {
             cfg,
             mtp_stats: Adapt::new(cfg.mtp_min),
             lookup_stats: Adapt::new(cfg.lookup_min),
+            pace: Pace::default(),
             lookup_len: cfg.lookup.min(2),
         })
     }
@@ -296,8 +311,8 @@ impl<'m, 'a> Session<'m, 'a> {
         };
         // A chat saved without MTP can't draft with it (its MTP cache would
         // be missing); one saved with MTP works without, by dropping it.
-        ensure!(!(cfg.mtp && mtp.is_none()), "the chat was saved without --mtp");
-        s.mtp = if cfg.mtp { mtp } else { None };
+        ensure!(!(s.mtp.is_some() && mtp.is_none()), "the chat was saved without --mtp");
+        s.mtp = s.mtp.and(mtp);
         let mut opt = || -> Result<Option<Vec<f32>>> { Ok(if r.bool()? { Some(r.vec()?) } else { None }) };
         s.logits = opt()?;
         s.h_last = opt()?;
@@ -332,6 +347,7 @@ impl<'m, 'a> Session<'m, 'a> {
             cfg: self.cfg,
             mtp_stats: self.mtp_stats,
             lookup_stats: self.lookup_stats,
+            pace: self.pace.clone(),
             lookup_len: self.lookup_len,
         }
     }
@@ -441,6 +457,9 @@ impl<'m, 'a> Session<'m, 'a> {
             return Ok(Step { tokens: vec![], stopped: true, stop_fed: false });
         }
         let room = max_new.saturating_sub(1).min(self.m.max_drafts());
+        if self.m.cfg.qwen4.is_some() {
+            return self.next_on_device(t0, stop, room);
+        }
 
         // Pick a drafter: lookup when it finds a match, otherwise MTP.
         let mut drafts: Vec<u32> = Vec::new();
@@ -483,6 +502,49 @@ impl<'m, 'a> Session<'m, 'a> {
             self.mtp_stats.record(drafts.len(), accepted, if accepted > 0 { 1.0 } else { 0.0 });
         }
         Ok(step)
+    }
+
+    /// `next` for a model that runs on the device as a whole, drafting included.
+    fn next_on_device(&mut self, t0: u32, stop: &[u32], room: usize) -> Result<Step> {
+        let device = self.m.accel.context("Qwen4 needs --gpu")?;
+        let (id, p) = (self.st.id, self.st.pos);
+        let mut toks = vec![t0];
+        let (max, start, mut made) = (self.cfg.mtp_depth.min(room), Instant::now(), 0);
+        let guess = self.cfg.mtp && max > 0;
+        if guess && self.pace.start() {
+            let mut judge = |p| {
+                made += 1;
+                self.pace.judge(p)
+            };
+            toks.extend(device.draft(id, p, t0, max, &mut judge).context("guessing the next tokens")?);
+        }
+        let guessing = start.elapsed();
+        let drafts = &toks[1..];
+        let best = device.run_drafts(id, p, &toks).with_context(|| format!("verifying {} draft token(s) at position {p}", drafts.len()))?;
+        ensure!(best.len() == toks.len(), "verification returned {} choices for {} tokens", best.len(), toks.len());
+        let (j, stopped) = accepted(drafts, &best, stop);
+        if j < drafts.len() {
+            device.rollback_kv(id, p + j + 1).context("taking back rejected drafts")?;
+        }
+        if guess {
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            self.pace.done(j, made, ms(guessing), ms(start.elapsed() - guessing));
+        }
+        if !drafts.is_empty() {
+            self.mtp_stats.record(drafts.len(), j, if j > 0 { 1.0 } else { 0.0 });
+        }
+        toks.truncate(j + 1);
+        self.st.pos += toks.len();
+        self.history.extend_from_slice(&toks);
+        // Only the best token is known, so the scores say no more than that.
+        let mut scores = vec![0.0; best[j] as usize + 1];
+        scores[best[j] as usize] = 1.0;
+        self.logits = Some(scores);
+        self.check_sync()?;
+        if stopped {
+            toks.pop();
+        }
+        Ok(Step { tokens: toks, stopped, stop_fed: stopped })
     }
 
     /// Extends an MTP draft: each guess plus the MTP block's own output hidden
@@ -534,16 +596,8 @@ impl<'m, 'a> Session<'m, 'a> {
         let ls = self.m.logits_batch(&hs)?;
         ensure!(hs.len() == toks.len() && ls.len() == toks.len(), "verification returned {} hidden states and {} logits for {} tokens", hs.len(), ls.len(), toks.len());
 
-        // j = number of drafts accepted; stop at the first stop token.
-        let mut j = 0;
-        let mut hit_stop = false;
-        while j < drafts.len() && argmax(&ls[j]) as u32 == drafts[j] {
-            j += 1;
-            if stop.contains(&drafts[j - 1]) {
-                hit_stop = true;
-                break;
-            }
-        }
+        let best: Vec<u32> = ls[..drafts.len()].iter().map(|l| argmax(l) as u32).collect();
+        let (j, hit_stop) = accepted(drafts, &best, stop);
         let kept = &toks[..=j];
         if j < drafts.len() {
             let keep_to = p + j + 1;
@@ -581,8 +635,11 @@ impl<'m, 'a> Session<'m, 'a> {
     /// One-line drafting summary, if any drafter is on.
     pub fn draft_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
-        if self.mtp.is_some() {
+        if self.cfg.mtp {
             parts.push(self.mtp_stats.summary("MTP"));
+            if self.m.cfg.qwen4.is_some() {
+                parts.push(self.pace.summary());
+            }
         }
         if self.cfg.lookup > 0 {
             parts.push(self.lookup_stats.summary("lookup"));

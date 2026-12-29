@@ -85,8 +85,26 @@ fn metadata() -> std::collections::BTreeMap<String, Value> {
 /// A random model in the formats of the real file.
 fn model() -> &'static GgufFile {
     static FILE: std::sync::OnceLock<GgufFile> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| build(metadata()))
+}
+
+/// Another one, with an MTP block.
+fn model_mtp() -> &'static GgufFile {
+    static FILE: std::sync::OnceLock<GgufFile> = std::sync::OnceLock::new();
     FILE.get_or_init(|| {
-        let meta = metadata();
+        let mut m = metadata();
+        m.insert("qwen4exp.block_count".into(), Value::U32(5));
+        m.insert("qwen4exp.nextn_predict_layers".into(), Value::U32(1));
+        for (k, v) in [("recurrent_layers", 0), ("compress_ratios", 4)] {
+            let Some(Value::Array(a)) = m.get_mut(&format!("qwen4exp.attention.{k}")) else { unreachable!() };
+            a.push(Value::U64(v));
+        }
+        build(m)
+    })
+}
+
+fn build(meta: std::collections::BTreeMap<String, Value>) -> GgufFile {
+    {
         let embed = TensorInfo { name: "token_embd.weight".into(), dims: vec![256, 512], ty: GgmlType::Q8_0, offset: 0, part: 0 };
         let h = Header { version: 3, metadata: meta.clone(), tensors: vec![embed], data_offsets: vec![0] };
         let cfg = ModelConfig::from_header(&h).unwrap();
@@ -117,7 +135,12 @@ fn model() -> &'static GgufFile {
             let spread = 1.5 / (cols as f32).sqrt();
             let f32s = |v: Vec<f32>| (0u32, v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
             let bf16_name = ["hc_ffn_", "output_hc_", "ssm_beta_alpha", "indexer", "ple_conv1d"].iter().any(|s| name.contains(s));
-            let (ty, bytes) = if *place == Place::Expert {
+            let four_bit = *place == Place::Expert && name.starts_with("blk.4.") || ["blk.4.hc_ffn_down", "blk.4.hc_ffn_up", "eh_proj", "hc_head_down", "hc_head_up"].iter().any(|s| name.contains(s));
+            let (ty, bytes) = if four_bit {
+                let mut b: Vec<u8> = (0..n / 32 * 18).map(|_| rng.next() as u8).collect();
+                b.chunks_exact_mut(18).for_each(|b| b[..2].copy_from_slice(&f16::from_f32(spread / 5.0).to_le_bytes()));
+                (2, b)
+            } else if *place == Place::Expert {
                 // Any bytes are valid Q4_K once the two scales are sensible.
                 let mut b: Vec<u8> = (0..n / 256 * 144).map(|_| rng.next() as u8).collect();
                 for blk in b.chunks_exact_mut(144) {
@@ -149,25 +172,34 @@ fn model() -> &'static GgufFile {
             data.resize(data.len().next_multiple_of(32), 0);
         }
         head.resize(head.len().next_multiple_of(32), 0);
-        let path = std::env::temp_dir().join(format!("omni-gpu-test-{}.gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("omni-gpu-test-{}-{}.gguf", std::process::id(), meta.len()));
         std::fs::File::create(&path).unwrap().write_all(&[head, data].concat()).unwrap();
         let file = GgufFile::open(&path).unwrap();
         // The open mapping keeps the data.
         std::fs::remove_file(&path).unwrap();
         file
-    })
+    }
 }
 
 /// The model on the GPU, with `experts` of 16 in VRAM per layer, all loaded.
 fn gpu(experts: usize) -> Option<Qwen4Gpu> {
+    gpu_of(model(), experts, None)
+}
+
+/// With an MTP block and room for 3 guesses.
+fn gpu_mtp(experts: usize) -> Option<Qwen4Gpu> {
+    gpu_of(model_mtp(), experts, Some((model_mtp(), 3)))
+}
+
+fn gpu_of(file: &'static GgufFile, experts: usize, mtp: Option<(&'static GgufFile, usize)>) -> Option<Qwen4Gpu> {
     if !cudarc::driver::CudaContext::device_count().is_ok_and(|n| n > 0) {
         eprintln!("no CUDA device: nothing tested");
         return None;
     }
-    let g = Qwen4Gpu::new(model(), Options { vram: 8_000_000_000, context: 8192, experts: Some(experts), profile: false }).unwrap();
+    let g = Qwen4Gpu::new(file, Options { vram: 8_000_000_000, context: 8192, experts: Some(experts), mtp, pin: 0, profile: false }).unwrap();
     {
         let mut ec = g.gpu.experts.lock().unwrap();
-        for (layer, e) in (0..4).flat_map(|l| (0..experts).map(move |e| (l, e))) {
+        for (layer, e) in (0..4 + mtp.iter().len()).flat_map(|l| (0..experts).map(move |e| (l, e))) {
             g.gpu.load_expert(ec.as_mut().unwrap(), layer, e, e).unwrap();
         }
     }
@@ -193,7 +225,115 @@ fn same(what: &str, got: &[f32], want: &[f32], limit: f32) {
     assert!(e < limit, "{what}: off by {e:.1e}, limit {limit:.0e}");
 }
 
+/// As `same`, for each row of `dim` values. Rounding can turn a near tie between two
+/// experts or two blocks around, which changes one token's output: up to `turned` may differ.
+#[track_caller]
+fn same_rows(what: &str, got: &[f32], want: &[f32], dim: usize, limit: f32, turned: usize) {
+    let mut e: Vec<f32> = got.chunks_exact(dim).zip(want.chunks_exact(dim)).map(|(a, b)| error(a, b)).collect();
+    e.sort_by(f32::total_cmp);
+    let far = e.iter().filter(|e| **e >= limit).count();
+    println!("{what}: {far} of {} rows off by {limit:.0e}, half within {:.1e}, worst {:.1e}", e.len(), e[e.len() / 2], e[e.len() - 1]);
+    assert!(got.len() == want.len() && far <= turned, "{what}: {far} of {} rows off by {limit:.0e}", e.len());
+}
+
 const CHUNKS: [usize; 6] = [1, 2, 5, 40, 1, 17];
+
+/// The limit for a pass over `n` tokens. From GEMM_FROM tokens on, the tensor cores
+/// round weights and inputs to 11 bits, and what a chat keeps from such a pass stays so.
+struct Limit { exact: f32, rounded: f32, now: f32 }
+
+impl Limit {
+    fn new(exact: f32, rounded: f32) -> Limit {
+        Limit { exact, rounded, now: exact }
+    }
+    fn after(&mut self, n: usize) -> f32 {
+        if n >= GEMM_FROM { self.now = self.rounded }
+        self.now
+    }
+    fn restart(&mut self) {
+        self.now = self.exact;
+    }
+}
+
+/// The tensor-core products do what they say: round each weight and each scaled input to
+/// 11 bits once, and nothing worse.
+#[test]
+fn tiles_only_round() {
+    let Some(g) = gpu(1) else { return };
+    let round = |v: f32| f16::from_f32(v).to_f32() as f64;
+    let (rows, cols, n) = (130, 512, 131);
+    let mut rng = Rng(61);
+    let s = &g.gpu.stream;
+    let x = rng.rows(n + 3, cols).data;
+    // The rows of x that the tokens use: some twice, some never.
+    let tok: Vec<i32> = (0..n).map(|_| (rng.next() as usize % (n + 3)) as i32).collect();
+    for ty in [WType::F32, WType::Q4K, WType::Q8] {
+        let (ty_i, row_bytes) = layout(ty, cols).unwrap();
+        // Weights as stored, and as the kernel should see them, times UP = 256.
+        let mut bytes = vec![0u8; rows * row_bytes];
+        let mut w = vec![0.0f32; rows * cols];
+        match ty {
+            WType::F32 => {
+                w = rng.rows(rows, cols).data.iter().map(|v| v * 0.1).collect();
+                bytes = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+                w.iter_mut().for_each(|v| *v = round(*v * 256.0) as f32);
+            }
+            WType::Q4K => {
+                bytes.iter_mut().for_each(|b| *b = rng.next() as u8);
+                for b in bytes.chunks_exact_mut(144) {
+                    b[..2].copy_from_slice(&f16::from_f32(3e-4).to_le_bytes());
+                    b[2..4].copy_from_slice(&f16::from_f32(2e-3).to_le_bytes());
+                }
+                crate::kquant::dequant_q4k(&bytes, &mut w);
+                w.iter_mut().for_each(|v| *v = round(*v * 256.0) as f32);
+            }
+            _ => {
+                bytes.iter_mut().for_each(|b| *b = rng.next() as u8);
+                for (b, w) in bytes.chunks_exact_mut(34).zip(w.chunks_exact_mut(32)) {
+                    let d = 1e-4 + (rng.next() % 1000) as f32 * 1e-6;
+                    b[..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+                    let d = f16::from_f32(d).to_f32() * 256.0;
+                    w.iter_mut().zip(&b[2..]).for_each(|(w, b)| *w = round(*b as i8 as f32 * d) as f32);
+                }
+            }
+        }
+        let (wd, xd, td) = (s.clone_htod(&bytes).unwrap(), g.send(&x).unwrap(), s.clone_htod(&tok).unwrap());
+        let h = g.halves(&xd.slice(..), n + 3, cols).unwrap();
+        let mut y = s.alloc_zeros::<f32>(n * rows).unwrap();
+        {
+            let ((w, _a), (xp, _b), (sp, _c), (tp, _d), (yp, _e)) = (wd.device_ptr(s), h.x.device_ptr(s), h.scale.device_ptr(s), td.device_ptr(s), y.device_ptr_mut(s));
+            let mut tiles = vec![];
+            for from in (0..n).step_by(TILE) {
+                for row in (0..rows).step_by(TILE) {
+                    tiles.push(Tile16 {
+                        w: w + (row * row_bytes) as u64,
+                        x: xp,
+                        scale: sp,
+                        tok: tp + from as u64 * 4,
+                        y: yp + ((from * rows + row) * 4) as u64,
+                        rows: TILE.min(rows - row) as i32,
+                        n: TILE.min(n - from) as i32,
+                        cols: cols as i32,
+                        stride: rows as i32,
+                        to: cols as i32,
+                        ty: ty_i,
+                        ..Default::default()
+                    });
+                }
+            }
+            // SAFETY: the tiles cover the buffers made above.
+            unsafe { g.gemm16(&tiles) }.unwrap();
+        }
+        let mut want = vec![];
+        for &t in &tok {
+            let row = &x[t as usize * cols..][..cols];
+            let top = row.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let xr: Vec<f64> = row.iter().map(|v| round(v * (1.0 / top))).collect();
+            want.extend(w.chunks_exact(cols).map(|w| (w.iter().zip(&xr).map(|(w, x)| *w as f64 * x).sum::<f64>() * top as f64 / 256.0) as f32));
+        }
+        same(&format!("{ty:?} tiles"), &g.fetch(&y).unwrap(), &want, 3e-5);
+    }
+}
 
 #[test]
 fn hyper_connections() {
@@ -205,23 +345,32 @@ fn hyper_connections() {
             let mut xd = g.send(&x.data).unwrap();
             let (h, share) = g.mix_block(2, block, &xd.slice(..), n).unwrap();
             let (h_want, share_want) = r.mix_block(2, block, &x).unwrap();
-            same("mix", &g.fetch(&h).unwrap(), &h_want.data, 1e-5);
-            same("shares", &g.fetch(&share).unwrap(), &share_want.data, 1e-5);
+            let limit = if n < GEMM_FROM { 1e-5 } else { 1e-3 };
+            same("mix", &g.fetch(&h).unwrap(), &h_want.data, limit);
+            same("shares", &g.fetch(&share).unwrap(), &share_want.data, limit);
             g.combine(&mut xd.slice_mut(..), &h.slice(..), &share.slice(..), n).unwrap();
             r.combine(&mut x, &h_want, &share_want);
-            same("combine", &g.fetch(&xd).unwrap(), &x.data, 1e-5);
+            same("combine", &g.fetch(&xd).unwrap(), &x.data, limit);
         }
     }
 }
 
 #[test]
 fn deltanet() {
-    let (Some(g), r) = (gpu(1), reference()) else { return };
+    let (Some(mut g), r) = (gpu(1), reference()) else { return };
     let (mut rng, mut st) = (Rng(3), r.state());
-    for n in CHUNKS {
+    let mut limit = Limit::new(1e-4, 5e-3);
+    // Batches of 8 use every kernel but the rounding ones.
+    for n in [8; 12].into_iter().chain([0]).chain(CHUNKS) {
+        if n == 0 {
+            g.reset().unwrap();
+            st = r.state();
+            limit.restart();
+            continue;
+        }
         let x = rng.rows(n, 256);
         let y = g.deltanet(0, &g.send(&x.data).unwrap(), n).unwrap();
-        same("DeltaNet", &g.fetch(&y).unwrap(), &r.deltanet(0, &x, &mut st.layers[0]).unwrap().data, 1e-4);
+        same("DeltaNet", &g.fetch(&y).unwrap(), &r.deltanet(0, &x, &mut st.layers[0]).unwrap().data, limit.after(n));
     }
 }
 
@@ -246,13 +395,21 @@ fn cached(g: &Qwen4Gpu, layer: usize) -> [Vec<f32>; 2] {
 /// round either way, and one such value moves an output by about 1e-3.
 #[test]
 fn attention() {
+    // Batches of 8 use every kernel but the rounding ones.
+    attention_in(vec![8; 197]);
+    attention_in(CHUNKS.into_iter().chain([512, 512, 440, 1, 33]).collect());
+}
+
+fn attention_in(chunks: Vec<usize>) {
     let (Some(mut g), r) = (gpu(1), reference()) else { return };
     let (mut rng, mut st) = (Rng(4), r.state());
-    for n in CHUNKS.into_iter().chain([512, 512, 440, 1, 33]) {
+    let (mut limit, mut turned) = (Limit::new(3e-3, 3e-2), 0);
+    for n in chunks {
+        let limit = limit.after(n);
         let x = rng.rows(n, 256);
         let xd = g.send(&x.data).unwrap();
         let y = g.attention(3, &xd, g.pos, n).unwrap();
-        same(&format!("attention at {}", g.pos), &g.fetch(&y).unwrap(), &r.attention(3, &x, g.pos, &mut st.layers[3]).unwrap().data, 3e-3);
+        same_rows(&format!("attention at {}", g.pos), &g.fetch(&y).unwrap(), &r.attention(3, &x, g.pos, &mut st.layers[3]).unwrap().data, 256, limit, if limit > 3e-3 { n.div_ceil(20) } else { 0 });
         g.pos += n;
         // The picked blocks themselves.
         let Some(picked) = g.pick(3, &xd, g.pos - n, n).unwrap() else { continue };
@@ -263,9 +420,15 @@ fn attention() {
             let seen = g.pos - n + t + 1;
             q.row_mut(t).chunks_exact_mut(128).for_each(|h| r.rope(h, seen - 1));
             let want: Vec<i32> = r.select(q.row(t), index, seen).unwrap().chunks_exact(4).map(|c| c[0] as i32 / 4).collect();
-            assert_eq!(got[..want.len().min(64)], want[..want.len().min(64)], "blocks read at position {}", seen - 1);
+            if limit > 3e-3 {
+                turned += usize::from(got[..want.len().min(64)] != want[..want.len().min(64)]);
+            } else {
+                assert_eq!(got[..want.len().min(64)], want[..want.len().min(64)], "blocks read at position {}", seen - 1);
+            }
         }
     }
+    println!("{turned} of {} tokens read other blocks", g.pos);
+    assert!(turned < g.pos / 25);
     assert_eq!(g.kv[&3].pages.len(), 2);
     let crate::reference::LayerState::Attention { k, v, .. } = &st.layers[3] else { unreachable!() };
     for (what, got, want) in [("keys", &cached(&g, 3)[0], k), ("values", &cached(&g, 3)[1], v)] {
@@ -276,7 +439,7 @@ fn attention() {
             a.iter().zip(b).for_each(|(a, b)| steps[(((a - b) / step).abs().round() as usize).min(2)] += 1);
         }
         println!("{what}: {steps:?} values are 0, 1 and more steps off");
-        assert!(steps[2] == 0 && steps[1] < got.len() / 10_000);
+        assert!(steps[2] == 0 && steps[1] < got.len() / if limit.now > limit.exact { 50 } else { 10_000 });
     }
 }
 
@@ -285,6 +448,7 @@ fn ngram() {
     let (Some(mut g), r) = (gpu(1), reference()) else { return };
     let (mut rng, mut st) = (Rng(5), r.state());
     let cfg = g.q.ngram.clone().unwrap();
+    let mut limit = Limit::new(1e-4, 5e-3);
     for n in CHUNKS {
         // Few different tokens, so that some rows repeat and some tokens are EOS (5).
         let tokens: Vec<u32> = (0..n).map(|_| rng.next() % 12).collect();
@@ -294,7 +458,7 @@ fn ngram() {
         g.ngram(&mut xd.slice_mut(..), n, &rows).unwrap();
         let add = r.ngram(&cfg, &x, &tokens, &mut st).unwrap();
         x.data.iter_mut().zip(&add.data).for_each(|(a, b)| *a += b);
-        same("n-gram", &g.fetch(&xd).unwrap(), &x.data, 1e-4);
+        same("n-gram", &g.fetch(&xd).unwrap(), &x.data, limit.after(n));
     }
     let t = &g.ngram.as_ref().unwrap().table;
     assert!(t.hits > 0 && t.reads > 0);
@@ -315,17 +479,17 @@ fn ngram_rows_survive_a_small_cache() {
 
 #[test]
 fn experts() {
-    // A group runs every expert on the GPU, whether it is in VRAM or not: exact.
+    // A group runs every expert on the GPU, whether it is in VRAM or not.
     for count in [16, 5] {
         let (Some(g), r) = (gpu(count), reference()) else { return };
         let mut rng = Rng(11);
         for n in [64, 700, 2048] {
             let x = rng.rows(n, 256);
             let y = g.experts_group(1, &g.send(&x.data).unwrap(), n).unwrap();
-            same(&format!("{count} experts in VRAM, {n} tokens"), &g.fetch(&y).unwrap(), &r.experts(1, &x).unwrap().data, 3e-5);
+            same_rows(&format!("{count} experts in VRAM, {n} tokens"), &g.fetch(&y).unwrap(), &r.experts(1, &x).unwrap().data, 256, 1e-2, n / 100);
         }
     }
-    // All in VRAM: exact. Some on the CPU, which rounds its inputs to 8 bits: close.
+    // All in VRAM: exact for few tokens. Some on the CPU, which rounds its inputs to 8 bits: close.
     for (count, limit) in [(16, 1e-5), (5, 0.02)] {
         let (Some(g), r) = (gpu(count), reference()) else { return };
         let mut rng = Rng(7);
@@ -334,6 +498,7 @@ fn experts() {
             let y = g.experts(1, &g.send(&x.data).unwrap(), n).unwrap();
             let e = rms_error(&g.fetch(&y).unwrap(), &r.experts(1, &x).unwrap().data);
             println!("{count} experts in VRAM: {e:.1e}");
+            let limit = if n < GEMM_FROM { limit } else { 0.04 };
             assert!(e < limit, "{count} experts in VRAM: off by {e:.1e}");
         }
     }
@@ -351,18 +516,24 @@ fn whole_model() {
     let tokens: Vec<u32> = (0..4300).map(|_| rng.next() % 512).collect();
     let mut st = r.state();
     let want = run_reference(&r, &mut st, &tokens);
-    // Two groups with experts passing through VRAM, then small batches with all of them there.
-    for (experts, size) in [(5, 4300), (16, 33)] {
+    // Two groups with experts passing through VRAM, then small batches with all of them there,
+    // the last ones too small for the rounding kernels.
+    for (experts, size) in [(5, 4300), (16, 33), (16, 8)] {
         let Some(mut g) = gpu(experts) else { return };
         let got: Vec<f32> = tokens.chunks(size).flat_map(|c| g.forward(c, true).unwrap().data).collect();
         let per: Vec<f32> = got.chunks_exact(512).zip(want.data.chunks_exact(512)).map(|(a, b)| error(a, b)).collect();
         let far = per.iter().filter(|e| **e > 1e-3).count();
-        println!("logits, {size} at a time: {far} of {} tokens off by more than 1e-3, worst {:.1e}", per.len(), per.iter().fold(0.0, |a, b| f32::max(a, *b)));
+        let mut sorted = per.clone();
+        sorted.sort_by(f32::total_cmp);
+        let half = sorted[per.len() / 2];
+        println!("logits, {size} at a time: {far} of {} tokens off by more than 1e-3, half within {half:.1e}, worst {:.1e}", per.len(), per.iter().fold(0.0, |a, b| f32::max(a, *b)));
         // A block that scores just as well as the last one picked can take its place.
-        assert!(far < 26);
+        // Rounding turns more of them in larger batches: this model's weights are random, so
+        // its choices are often close.
+        assert!(if size < GEMM_FROM { far < 26 } else { half < 2e-2 });
         g.reset().unwrap();
         let last = g.forward(&tokens[..700], false).unwrap();
-        same("last logits alone", &last.data, &want.data[699 * 512..700 * 512], 1e-3);
+        same("last logits alone", &last.data, &want.data[699 * 512..700 * 512], 1e-2);
         assert!(g.forward(&vec![0; 7493], false).unwrap_err().to_string().contains("over the limit"));
     }
 }
@@ -430,23 +601,27 @@ fn rms_error(got: &[f32], want: &[f32]) -> f32 {
 #[ignore]
 fn bench_mul() {
     let file: &'static GgufFile = Box::leak(Box::new(GgufFile::open(std::path::Path::new(&std::env::var("OMNI_BENCH").unwrap())).unwrap()));
-    let g = Qwen4Gpu::new(file, Options { vram: 8_000_000_000, context: 2048, experts: Some(8), profile: false }).unwrap();
-    for name in ["blk.0.attn_qkv_gate.weight", "blk.0.ssm_out.weight", "blk.0.hc_attn_up.weight", "blk.0.hc_attn_down_inject.weight", "blk.0.ffn_gate_inp.weight"] {
-        let (rows, cols) = { let t = g.gpu.resident(name).unwrap().1; (t.rows, t.cols) };
-        for n in [16, 24, 32, 128, 512] {
+    let g = Qwen4Gpu::new(file, Options { vram: 8_000_000_000, context: 2048, experts: Some(8), mtp: None, pin: 0, profile: false }).unwrap();
+    for k in &g.k.gemm16 {
+        println!("gemm16: {} registers a thread, {} bytes spilled", k.num_regs().unwrap(), k.local_size_bytes().unwrap());
+    }
+    for name in ["blk.0.attn_qkv_gate.weight", "blk.0.ssm_out.weight", "blk.0.hc_attn_up.weight", "blk.0.hc_attn_down_inject.weight", "blk.0.ssm_beta_alpha.weight", "output.weight"] {
+        let cols = g.gpu.resident(name).unwrap().1.cols;
+        for n in [1, 16, 128, 512] {
             let x = g.send(&vec![0.5; n * cols]).unwrap();
-            let run = |old: bool| {
+            let run = |way: Way| {
                 let mut best = f64::MAX;
-                for _ in 0..8 {
+                for _ in 0..12 {
                     g.gpu.stream.synchronize().unwrap();
                     let t0 = Instant::now();
-                    let _y = g.mul_with(name, &x, n, old).unwrap();
+                    // Several in a row, as launching and waiting take time too.
+                    (0..4).for_each(|_| drop(g.mul_with(name, &x, n, way).unwrap()));
                     g.gpu.stream.synchronize().unwrap();
-                    best = best.min(t0.elapsed().as_secs_f64());
+                    best = best.min(t0.elapsed().as_secs_f64() / 4.0);
                 }
-                (rows * cols * n) as f64 / best / 1e12
+                best * 1e6
             };
-            println!("{name:<34} n {n:>3}: old {:.2}  new {:.2}  tera-products/s", run(true), run(false));
+            println!("{name:<34} n {n:>3}: few {:.0} us, rows {:.0}, tiles {:.0}", if n <= 8 { run(Way::Few) } else { 0.0 }, if n <= 8 { run(Way::Rows) } else { 0.0 }, run(Way::Tiles));
         }
     }
 }
@@ -516,4 +691,289 @@ fn chats_take_turns() {
     // A failed run leaves the chat unusable instead of wrong.
     assert!(host.run_model(3, a.len() + next.len(), &[9999]).is_err());
     assert!(host.run_model(3, a.len() + next.len(), &next).is_err());
+}
+
+/// The MTP block on the CPU, for tokens given with the streams before them.
+/// Returns its streams and its scores for the last one.
+fn reference_guess(r: &Reference, st: &mut crate::reference::LayerState, pos: usize, tokens: &[u32], before: &Rows) -> (Rows, Rows) {
+    let e = r.lookup("token_embd.weight", &tokens.iter().map(|&t| t as u64).collect::<Vec<_>>()).unwrap();
+    let e = r.norm("blk.4.nextn.enorm.weight", &e, 256).unwrap();
+    let h = r.norm("blk.4.nextn.hnorm.weight", before, 256).unwrap();
+    let both = h.data.chunks_exact(256).enumerate().flat_map(|(i, h)| [e.row(i / 4), h].concat()).collect();
+    let mut x = r.mul("blk.4.nextn.eh_proj.weight", &Rows { dim: 512, data: both }).unwrap();
+    x.dim = 1024;
+    let (h, share) = r.mix_block(4, "attn", &x).unwrap();
+    let y = r.attention(4, &h, pos, st).unwrap();
+    r.combine(&mut x, &y, &share);
+    let (h, share) = r.mix_block(4, "ffn", &x).unwrap();
+    let y = r.experts(4, &h).unwrap();
+    r.combine(&mut x, &y, &share);
+    let x = x.last();
+    let (h, _) = r.mix("blk.4.nextn.hc_head_norm.weight", "blk.4.nextn.hc_head_up.weight", &x, |n| Ok((r.mul("blk.4.nextn.hc_head_down.weight", n)?, None))).unwrap();
+    (x, r.logits(&h).unwrap())
+}
+
+#[test]
+fn mtp_block() {
+    let r = Reference::new(model_mtp()).unwrap().round_like_gpu().unwrap();
+    let mut rng = Rng(41);
+    let tokens: Vec<u32> = (0..803).map(|_| rng.next() % 512).collect();
+    let mut st = r.state();
+    let mut streams = Vec::new();
+    r.forward(&mut st, &tokens[..800], |i, x| if i == 3 { streams = x.data.clone() }).unwrap();
+    // With experts in VRAM, and most of them on the CPU.
+    // The CPU rounds its inputs to 8 bits.
+    for (experts, limit) in [(16, 5e-4), (3, 0.02)] {
+        let mut limit = Limit::new(limit, limit.max(5e-3));
+        let Some(mut g) = gpu_mtp(experts) else { return };
+        let mut mst = crate::reference::LayerState::Attention { k: vec![], v: vec![], index: vec![], open: vec![] };
+        let mut done = 0;
+        // Below the block budget of 256 tokens and past it, read in uneven parts.
+        for len in [1, 2, 7, 255, 259, 800] {
+            // The model's own small errors stay out of this: the streams are exact.
+            let x = g.send(&streams[done * 1024..len * 1024]).unwrap();
+            g.learn(&tokens[done..len], &x).unwrap();
+            // One row for each of the four streams.
+            let limit = limit.after(4 * (len - done));
+            g.pos = len;
+            // The block has read tokens 1..done so far.
+            let from = done.max(1);
+            if len > from {
+                let before = Rows { dim: 1024, data: streams[(from - 1) * 1024..(len - 1) * 1024].to_vec() };
+                reference_guess(&r, &mut mst, from - 1, &tokens[from..len], &before);
+            }
+            done = len;
+            let mut chain = mst.clone();
+            let mut before = Rows { dim: 1024, data: streams[(len - 1) * 1024..len * 1024].to_vec() };
+            let open = g.kv[&4].open.as_ref().map(|o| g.fetch(o).unwrap());
+            for (i, &t) in tokens[800..].iter().enumerate() {
+                let (x, want) = reference_guess(&r, &mut chain, len - 1 + i, &[t], &before);
+                // From the same streams each time, so errors don't add up.
+                let (gx, got) = g.guess(t, &g.send(&before.data).unwrap(), len - 1 + i).unwrap();
+                same(&format!("guess {i} after {len} tokens"), &g.fetch(&got).unwrap(), &want.data, limit);
+                same("its streams", &g.fetch(&gx).unwrap(), &x.data, limit);
+                before = x;
+            }
+            if let Some(o) = open {
+                g.kv.get_mut(&4).unwrap().open = Some(g.send(&o).unwrap());
+            }
+        }
+    }
+}
+
+fn read_undoable(g: &mut Qwen4Gpu, tokens: &[u32]) -> Rows {
+    let mut out = Rows::zeros(0, 512);
+    g.run_undoable(tokens, &mut |m, s, _| Ok(out.data.extend(m.fetch(s)?))).unwrap();
+    out
+}
+
+#[test]
+fn best_tokens() {
+    let Some(g) = gpu(1) else { return };
+    let mut rng = Rng(51);
+    let mut x = rng.rows(5, 512);
+    x.row_mut(1).fill(2.0);
+    x.row_mut(2)[511] = 30.0;
+    x.row_mut(3)[70] = 9.0;
+    x.row_mut(3)[400] = 9.0;
+    let got = g.best(&g.send(&x.data).unwrap(), 5).unwrap();
+    for (t, (best, p)) in got.into_iter().enumerate() {
+        let want = crate::ops::top_prob(x.row(t));
+        assert!(best == want.0 && (p / want.1 - 1.0).abs() < 1e-5, "row {t}: {best} {p}, expected {want:?}");
+    }
+    for bad in [f32::NAN, f32::INFINITY] {
+        x.row_mut(4)[300] = bad;
+        assert!(g.best(&g.send(&x.data).unwrap(), 5).is_err());
+    }
+}
+
+/// Taking guesses back leaves the model as if it had never read them.
+#[test]
+fn undone_guesses_leave_no_trace() {
+    let (Some(mut g), Some(mut plain)) = (gpu_mtp(16), gpu_mtp(16)) else { return };
+    let mut rng = Rng(43);
+    for start in [1, 3, 250, 1534] {
+        let text: Vec<u32> = (0..start + 60).map(|_| rng.next() % 512).collect();
+        g.reset().unwrap();
+        plain.reset().unwrap();
+        g.forward(&text[..start], false).unwrap();
+        plain.forward(&text[..start], false).unwrap();
+        let mut pos = start;
+        while pos + 4 < text.len() {
+            // Between 1 and 4 right tokens, then wrong ones.
+            let (n, kept) = (2 + rng.next() as usize % 3, 1 + rng.next() as usize % 4);
+            let kept = kept.min(n);
+            let mut tokens = text[pos..pos + n].to_vec();
+            tokens[kept..].iter_mut().for_each(|t| *t = (*t + 1) % 512);
+            let made = g.draft(tokens[0], 3, &mut |_| Verdict::More).unwrap();
+            assert_eq!(made, plain.draft(tokens[0], 3, &mut |_| Verdict::More).unwrap(), "guesses at {pos}");
+            assert_eq!(made.len(), 3);
+            let got = read_undoable(&mut g, &tokens);
+            if kept < n {
+                g.undo(pos + kept).unwrap();
+                assert!(g.undo(pos + 1).is_err());
+            }
+            for i in 0..kept {
+                let want = plain.forward(&text[pos + i..pos + i + 1], false).unwrap();
+                let e = error(got.row(i), &want.data);
+                assert!(e < 5e-3, "token {} read in a batch of {n}: off by {e:.1e}", pos + i);
+            }
+            pos += kept;
+            assert_eq!((g.pos, &g.recent), (plain.pos, &plain.recent));
+            let (a, b) = (g.copy_out().unwrap(), plain.copy_out().unwrap());
+            let close = |what: &str, a: &[f32], b: &[f32]| {
+                let e = if b.iter().all(|v| *v == 0.0) { a.iter().fold(0.0, |m, v| f32::max(m, v.abs())) } else { error(a, b) };
+                assert!(e < 5e-3, "{what} at {pos}: off by {e:.1e}");
+            };
+            close("n-gram history", &a.past, &b.past);
+            close("streams", &a.last, &b.last);
+            for ((l, s, c), (_, s1, c1)) in a.deltanet.iter().zip(&b.deltanet) {
+                close(&format!("state {l}"), s, s1);
+                close(&format!("history {l}"), c, c1);
+            }
+            for ((l, p, o), (_, p1, o1)) in a.kv.iter().zip(&b.kv) {
+                assert_eq!(p.len(), p1.len(), "pages of layer {l} at {pos}");
+                let left = g.kv_len(*l, pos) % 4 * 128;
+                if left > 0 {
+                    close(&format!("open block {l}"), &o[..left], &o1[..left]);
+                }
+            }
+        }
+    }
+}
+
+/// Chats with an MTP block survive a trip through a file, guesses included.
+#[test]
+fn drafting_chats_can_be_saved() {
+    let Some(g) = gpu_mtp(16) else { return };
+    let host = Hosted::new(g);
+    let mut rng = Rng(47);
+    // 1537 tokens: the MTP block's cache has a page less than the others.
+    for n in [1, 90, 1537] {
+        let a: Vec<u32> = (0..n).map(|_| rng.next() % 512).collect();
+        host.run_model(1, 0, &a).unwrap();
+        let parked = host.park(1).unwrap().unwrap();
+        let mut file = Vec::new();
+        host.write_parked(&parked, &mut W::new(&mut file)).unwrap();
+        let play = |seq: u64| {
+            let made = host.draft(seq, n, 7, 3, &mut |_| Verdict::More).unwrap();
+            let scores = host.run_drafts(seq, n, &[&[7], &made[..]].concat()).unwrap();
+            host.rollback_kv(seq, n + 2).unwrap();
+            (made, scores, host.run_model(seq, n + 2, &[9]).unwrap())
+        };
+        let want = play(1);
+        host.run_model(2, 0, &[1, 2, 3]).unwrap();
+        let mut read = std::io::Cursor::new(&file);
+        let loaded = host.read_parked(&mut R::new(&mut read, file.len() as u64)).unwrap();
+        host.unpark(3, &loaded).unwrap();
+        assert_eq!(play(3), want);
+        assert!(host.draft(1, n, 7, 3, &mut |_| Verdict::More).is_err());
+    }
+}
+
+/// Time per pass when writing, by tokens checked at once. OMNI_BENCH: a model with
+/// its MTP block's file in OMNI_BENCH_MTP, and a text in OMNI_BENCH_TEXT.
+#[test]
+#[ignore]
+fn bench_passes() {
+    let open = |k: &str| &*Box::leak(Box::new(GgufFile::open(std::path::Path::new(&std::env::var(k).unwrap())).unwrap()));
+    let (file, mtp) = (open("OMNI_BENCH"), open("OMNI_BENCH_MTP"));
+    crate::q8::init_threads(std::env::var("OMNI_BENCH_THREADS").map_or(4, |t| t.parse().unwrap())).unwrap();
+    let text = std::fs::read_to_string(std::env::var("OMNI_BENCH_TEXT").unwrap()).unwrap();
+    let ids = crate::tokenizer::Tokenizer::from_header(&file.header).unwrap().encode(&text).unwrap();
+    let mut g = Qwen4Gpu::new(file, Options { vram: 8_200_000_000, context: 131072, experts: None, mtp: Some((mtp, 3)), pin: 0, profile: false }).unwrap();
+    for n in [1, 2, 4] {
+        for profile in [true, false] {
+            if profile && std::env::var("OMNI_BENCH_BRIEF").is_ok() {
+                continue;
+            }
+            // The same text each time, after the cache has settled on it.
+            g.profile = false;
+            g.reset().unwrap();
+            g.forward(&ids[..ids.len() / 2], false).unwrap();
+            let rest = &ids[ids.len() / 2..];
+            rest[..96].iter().for_each(|&t| drop(g.forward(&[t], false).unwrap()));
+            g.profile = profile;
+            g.take_times();
+            let (misses, t0) = (g.expert_misses().unwrap(), Instant::now());
+            let mut guessing = Duration::ZERO;
+            let passes: Vec<&[u32]> = rest[96..].chunks_exact(n).take(if n == 4 { 36 } else { 48 }).collect();
+            for p in &passes {
+                let t = Instant::now();
+                g.draft(p[0], 1, &mut |_| Verdict::More).unwrap();
+                guessing += t.elapsed();
+                g.check(p).unwrap();
+            }
+            let (all, count) = (t0.elapsed().as_secs_f64() * 1e3, passes.len() as f64);
+            let missed = (g.expert_misses().unwrap() - misses) as f64 / count;
+            println!("{n} tokens: {:.1} ms a pass, and {:.1} for one guess; {missed:.0} lookups missed", all / count - guessing.as_secs_f64() * 1e3 / count, guessing.as_secs_f64() * 1e3 / count);
+            for (part, t) in g.take_times() {
+                println!("    {part}: {:.2}", t.as_secs_f64() * 1e3 / count);
+            }
+        }
+    }
+}
+
+/// Missed experts that the GPU takes give exact results. The CPU rounds its inputs.
+#[test]
+fn shared_experts() {
+    let (Some(all), Some(mut g)) = (gpu_mtp(16), gpu_mtp(4)) else { return };
+    g.gpu.enable_split(20_000_000).unwrap();
+    // As if the CPU were very slow: the GPU takes every expert that is pinned.
+    g.gpu.experts.lock().unwrap().as_mut().unwrap().split.as_mut().unwrap().set_costs(1e6, 1e-3);
+    let copied = |g: &Qwen4Gpu| g.gpu.experts.lock().unwrap().as_ref().unwrap().split.as_ref().unwrap().copied;
+    let mut rng = Rng(53);
+    for round in 0..150 {
+        for n in [1, 2, 4] {
+            let h = rng.rows(n, 256);
+            let run = |g: &Qwen4Gpu| {
+                let y = g.experts(round % 5, &g.send(&h.data).unwrap(), n).unwrap();
+                g.fetch(&y).unwrap()
+            };
+            let e = rms_error(&run(&g), &run(&all));
+            // By then every expert has missed often enough to be pinned.
+            let limit = if round < 100 { 0.03 } else { 1e-5 };
+            assert!(e < limit, "round {round}, {n} tokens: off by {e:.1e}");
+        }
+    }
+    let n = copied(&g);
+    println!("{n} experts copied");
+    assert!(n > 50, "only {n} experts were copied");
+    // The list of a chat's experts brings the pinned ones back.
+    let list = std::env::temp_dir().join(format!("omni-hot-test-{}", std::process::id()));
+    let saved = g.gpu.save_hot(&list, 7).unwrap();
+    drop(g);
+    let mut g = gpu_mtp(4).unwrap();
+    g.gpu.enable_split(20_000_000).unwrap();
+    let loaded = g.gpu.load_hot(&list, 7).unwrap();
+    std::fs::remove_file(&list).unwrap();
+    // `gpu_mtp` fills the VRAM slots itself.
+    assert_eq!(loaded, saved - 5 * 4);
+}
+
+/// How often guessed passes choose the token that reading in groups chooses, with
+/// a real model (see `bench_passes`). Plain writing gives the measure: its experts
+/// also run partly on the CPU, which rounds.
+#[test]
+#[ignore]
+fn check_passes() {
+    let open = |k: &str| &*Box::leak(Box::new(GgufFile::open(std::path::Path::new(&std::env::var(k).unwrap())).unwrap()));
+    let (file, mtp) = (open("OMNI_BENCH"), open("OMNI_BENCH_MTP"));
+    crate::q8::init_threads(4).unwrap();
+    let text = std::fs::read_to_string(std::env::var("OMNI_BENCH_TEXT").unwrap()).unwrap();
+    let mut ids = crate::tokenizer::Tokenizer::from_header(&file.header).unwrap().encode(&text).unwrap();
+    ids.truncate(700);
+    let mut g = Qwen4Gpu::new(file, Options { vram: 8_200_000_000, context: 131072, experts: None, mtp: Some((mtp, 3)), pin: 8_000_000_000, profile: false }).unwrap();
+    let rows = g.forward(&ids, true).unwrap();
+    let dim = rows.dim;
+    let want: Vec<u32> = rows.data.chunks_exact(dim).map(|r| crate::ops::argmax(r) as u32).collect();
+    for n in [1, 3] {
+        g.reset().unwrap();
+        let mut got = vec![];
+        for p in ids.chunks(n) {
+            got.extend(g.check(p).unwrap());
+        }
+        let same = got.iter().zip(&want).filter(|(a, b)| a == b).count();
+        println!("{n} at once: {same} of {} tokens agree", ids.len());
+    }
 }

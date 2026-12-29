@@ -291,6 +291,7 @@ struct GpuArgs {
     /// experts that miss VRAM. Missed experts held there are copied to the GPU
     /// and run there, while the CPU runs the rest. 0 = off. Counts against
     /// your RAM budget (the experts' file pages are released in exchange).
+    /// Qwen4 pins the file pages themselves, and keeps no second copy.
     #[arg(long, default_value_t = 0.0)]
     stream_gb: f64,
 }
@@ -355,7 +356,8 @@ struct ExpArgs {
     mtp: bool,
     /// Pause MTP drafting while its running acceptance rate is below this; it
     /// retries after 32 tokens. Default: 0.65 for the 9B (its break-even on
-    /// rkb), 0.4 for MoE models (measured best on the 35B).
+    /// rkb), 0.4 for MoE models (measured best on the 35B). Qwen4 ignores this
+    /// and --mtp-min-p: it weighs each guess by its measured cost.
     #[arg(long)]
     mtp_min: Option<f64>,
     /// Longest chain of MTP guesses per pass (1 = one guess, no chaining).
@@ -813,7 +815,7 @@ fn qwen4_gpu(path: &std::path::Path, text: &str, mut o: Predict, exp: ExpArgs, g
     o.limit = context;
     o.batch = exp.batch.unwrap_or(omni::cuda::qwen4::GROUP);
     let t0 = Instant::now();
-    let mut m = Qwen4Gpu::new(file, qwen4_options(&g, context, exp.profile))?;
+    let mut m = Qwen4Gpu::new(file, qwen4_options(&g, context, None, exp.profile))?;
     eprintln!("[Qwen4 on the GPU: {} of {} experts per layer in VRAM, up to {context} tokens; ready in {:.1} s]", m.experts_per_layer, m.cfg.n_expert, t0.elapsed().as_secs_f64());
     let cfg = m.cfg.clone();
     let mut parts = Vec::new();
@@ -847,9 +849,20 @@ fn qwen4_gpu(path: &std::path::Path, text: &str, mut o: Predict, exp: ExpArgs, g
     Ok(())
 }
 
+/// Qwen4's MTP block is in a file of its own: `mtp-*.gguf` in the model's folder.
 #[cfg(feature = "cuda")]
-fn qwen4_options(g: &GpuArgs, context: usize, profile: bool) -> omni::cuda::qwen4::Options {
-    omni::cuda::qwen4::Options { vram: (g.vram_gb * 1e9) as u64, context, experts: None, profile }
+fn find_mtp(model: &std::path::Path) -> Result<PathBuf> {
+    let dir = model.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let is_mtp = |p: &PathBuf| p.extension().is_some_and(|e| e == "gguf") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mtp-"));
+    let files = std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    let mut found: Vec<PathBuf> = files.filter_map(|f| Some(f.ok()?.path())).filter(is_mtp).collect();
+    anyhow::ensure!(found.len() == 1, "--mtp needs one mtp-*.gguf file in {}, found {}", dir.display(), found.len());
+    Ok(found.remove(0))
+}
+
+#[cfg(feature = "cuda")]
+fn qwen4_options(g: &GpuArgs, context: usize, mtp: Option<(&'static GgufFile, usize)>, profile: bool) -> omni::cuda::qwen4::Options {
+    omni::cuda::qwen4::Options { vram: (g.vram_gb * 1e9) as u64, context, experts: None, mtp, pin: (g.stream_gb.max(0.0) * 1e9) as u64, profile }
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -868,7 +881,7 @@ fn compare_qwen4(path: &std::path::Path, text: &str, batch: usize) -> Result<()>
     let ids = Tokenizer::from_header(&file.header)?.encode(text)?;
     let context = max_context(file)?.min(ids.len());
     let r = Reference::new(file)?.round_like_gpu()?;
-    let mut m = Qwen4Gpu::new(file, Options { vram: 8_200_000_000, context, experts: None, profile: false })?;
+    let mut m = Qwen4Gpu::new(file, Options { vram: 8_200_000_000, context, experts: None, mtp: None, pin: 0, profile: false })?;
     let layers = r.cfg.n_layers;
     // Per layer: squared difference and squared size of what the layer adds.
     let add = |sums: &mut [(f64, f64)], got: &[Rows], xs: &[Rows]| {
@@ -952,7 +965,7 @@ fn top(path: &std::path::Path, text: &str, n: usize, exp: ExpArgs, g: GpuArgs) -
     let opt = exp.options();
     let file = open_static(path)?;
     let tok = Tokenizer::from_header(&file.header)?;
-    let gpu = setup_gpu(file, g, false, 0, None)?;
+    let gpu = setup_gpu(path, file, g, false, 0, None)?;
     let mut m = Model::new(file, opt)?;
     m.accel = gpu.as_deref();
     let ids = tok.encode(text)?;
@@ -976,7 +989,7 @@ fn generate(path: &std::path::Path, prompt: &str, max_tokens: usize, think: bool
     let tok = Tokenizer::from_header(&file.header)?;
     let moe = ModelConfig::from_header(&file.header)?.is_moe();
     let hot = HotList::for_model(path, file, &g);
-    let gpu = setup_gpu(file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
+    let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
 
@@ -1013,7 +1026,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
     let tok = Tokenizer::from_header(&file.header)?;
     let moe = ModelConfig::from_header(&file.header)?.is_moe();
     let hot = HotList::for_model(path, file, &g);
-    let gpu = setup_gpu(file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
+    let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
     let stop = stop_tokens(&m, &tok)?;
@@ -1088,7 +1101,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
 fn prefill_check(path: &std::path::Path, text: &str, exp: ExpArgs, g: GpuArgs) -> Result<()> {
     let file = open_static(path)?;
     let tok = Tokenizer::from_header(&file.header)?;
-    let gpu = setup_gpu(file, g, false, 0, None)?;
+    let gpu = setup_gpu(path, file, g, false, 0, None)?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
     let ids = tok.encode(text)?;
@@ -1150,14 +1163,15 @@ fn prefill_check(path: &std::path::Path, text: &str, exp: ExpArgs, g: GpuArgs) -
 #[cfg(feature = "cuda")]
 /// `max_drafts`: most draft tokens a verify pass carries (0 without drafting).
 /// `hot`: the hot-expert list to preload (MoE models), with the model's fingerprint.
-fn setup_gpu(file: &'static GgufFile, g: GpuArgs, mtp: bool, max_drafts: usize, hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
+fn setup_gpu(path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, mtp: bool, max_drafts: usize, hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
     let cfg = ModelConfig::from_header(&file.header)?;
     if cfg.qwen4.is_some() {
         anyhow::ensure!(g.gpu, "Qwen4 needs --gpu here; `omni reference` runs it on the CPU");
-        anyhow::ensure!(!mtp && max_drafts == 0 && g.stream_gb == 0.0, "--mtp, --lookup and --stream-gb don't work with Qwen4 yet");
+        anyhow::ensure!(mtp || max_drafts == 0, "--lookup doesn't work with Qwen4 yet");
+        let mtp = if mtp { Some((open_static(&find_mtp(path)?)?, max_drafts)) } else { None };
         let t0 = Instant::now();
         let context = g.ctx.min(cfg.context_length);
-        let m = Qwen4Gpu::new(file, qwen4_options(&g, context, false))?;
+        let m = Qwen4Gpu::new(file, qwen4_options(&g, context, mtp, false))?;
         eprintln!("[Qwen4 on the GPU: {} of {} experts per layer in VRAM, up to {context} tokens; ready in {:.1} s]", m.experts_per_layer, m.cfg.n_expert, t0.elapsed().as_secs_f64());
         let m = omni::cuda::qwen4::Hosted::new(m);
         if let Some(h) = hot.filter(|h| h.path.exists()) {
@@ -1247,7 +1261,7 @@ fn setup_gpu(file: &'static GgufFile, g: GpuArgs, mtp: bool, max_drafts: usize, 
 }
 
 #[cfg(not(feature = "cuda"))]
-fn setup_gpu(file: &'static GgufFile, g: GpuArgs, _mtp: bool, _max_drafts: usize, _hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
+fn setup_gpu(_path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, _mtp: bool, _max_drafts: usize, _hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
     anyhow::ensure!(g.gpu || ModelConfig::from_header(&file.header)?.qwen4.is_none(), "Qwen4 needs --gpu here; `omni reference` runs it on the CPU");
     if g.gpu {
         anyhow::bail!("this build has no CUDA support; rebuild with `cargo build --release --features cuda`");
@@ -1449,7 +1463,7 @@ fn setup_gpu_moe(file: &'static GgufFile, cfg: &ModelConfig, g: GpuArgs, mtp: bo
     let (tier_bytes, ring) = if g.stream_gb > 0.0 { ((g.stream_gb * 1e9) as u64, STREAM_RING) } else { (0, 0) };
     let avail = budget.saturating_sub(used).min((free as u64).saturating_sub(margin)).saturating_sub(ring as u64 * slot_bytes);
     let slots = (avail / (slot_bytes * gpu_layers as u64)) as usize;
-    gpu.enable_experts(file, gpu_layers, slots, tier_bytes, ring).context("setting up the expert cache")?;
+    gpu.enable_experts(vec![file; gpu_layers], slots, tier_bytes, ring, omni::cuda::CachePolicy::OLDER).context("setting up the expert cache")?;
     // Experts that were hot last time go in now, not one miss at a time.
     if let Some(h) = hot.filter(|h| h.path.exists()) {
         let t_hot = Instant::now();

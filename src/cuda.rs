@@ -25,6 +25,7 @@ use crate::gguf::{GgmlType, GgufFile};
 use crate::model::Accel;
 
 pub mod qwen4;
+mod split;
 
 /// One warp per output row. Lane i reads value i of each 32-value Q8_0 block,
 /// so a warp reads 32 consecutive bytes per block; the warp then sums with shuffles.
@@ -272,13 +273,12 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
-// PAGED: kc is a table of page addresses instead (see KV_PAGE), always Q8.
-template <bool Q8, bool PAGED, bool PICK = false>
+template <bool Q8>
 __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const void* __restrict__ kc,
                                               const void* __restrict__ vc, const unsigned short* __restrict__ ks,
                                               const unsigned short* __restrict__ vs, float* __restrict__ part_o,
                                               float* __restrict__ part_ml, int pos0, int nh, int nkv, float scale,
-                                              int per_split, const int* __restrict__ picked = nullptr, int budget = 0) {
+                                              int per_split) {
     const int HD = 256;
     // Shared rows are padded by one word, so lane j's row starts in bank j
     // and the 32 lanes reading their own rows don't collide.
@@ -290,10 +290,7 @@ __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const
     const int kvh = blockIdx.x, t = blockIdx.y, split = blockIdx.z, T = gridDim.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = kvh * 8 + warp;
-    // With PICK, a token reads its picked blocks of 4 positions, then the
-    // unfinished block; j counts through those.
-    const int done = (pos0 + t + 1) / 4, in_picked = min(done, budget) * 4;
-    const int n_pos = PICK ? in_picked + (pos0 + t + 1) % 4 : pos0 + t + 1;
+    const int n_pos = pos0 + t + 1;
     const int begin = split * per_split;
     const int end = min(n_pos, begin + per_split);
     const float NEG_INF = __int_as_float(0xff800000);
@@ -311,21 +308,13 @@ __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const
         // zeroed, so masked positions multiply zeros, never stale data.
         {
             const int r = threadIdx.x >> 3, c = threadIdx.x & 7;
-            int j = j0 + r;
+            const int j = j0 + r;
             unsigned int* dk = (unsigned int*)(sk + r * RB + c * (Q8 ? 32 : 64));
             unsigned int* dv = (unsigned int*)(sv + r * RB + c * (Q8 ? 32 : 64));
             const int words = Q8 ? 8 : 16;
             if (j < end) {
                 const unsigned char *kb = (const unsigned char*)kc, *vb = (const unsigned char*)vc;
-                if (PICK) j = j < in_picked ? picked[(size_t)t * budget + j / 4] * 4 + j % 4 : done * 4 + j - in_picked;
-                size_t row = (size_t)j * nkv + kvh;
-                if (PAGED) {
-                    kb = ((const unsigned char* const*)kc)[j / KV_PAGE];
-                    row = (size_t)(j % KV_PAGE) * nkv + kvh;
-                    vb = kb + KV_PAGE * nkv * HD;
-                    ks = (const unsigned short*)(vb + KV_PAGE * nkv * HD);
-                    vs = ks + KV_PAGE * nkv * 8;
-                }
+                const size_t row = (size_t)j * nkv + kvh;
                 const unsigned int* gk = (const unsigned int*)(kb + (row * HD + c * 32) * (Q8 ? 1 : 2));
                 const unsigned int* gv = (const unsigned int*)(vb + (row * HD + c * 32) * (Q8 ? 1 : 2));
                 #pragma unroll
@@ -409,13 +398,13 @@ __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const
 extern "C" __global__ void attn_gqa_f16(const float* __restrict__ q, const unsigned short* __restrict__ kc,
                                         const unsigned short* __restrict__ vc, float* __restrict__ part_o,
                                         float* __restrict__ part_ml, int pos0, int nh, int nkv, float scale, int per_split) {
-    attn_gqa_body<false, false>(q, kc, vc, nullptr, nullptr, part_o, part_ml, pos0, nh, nkv, scale, per_split);
+    attn_gqa_body<false>(q, kc, vc, nullptr, nullptr, part_o, part_ml, pos0, nh, nkv, scale, per_split);
 }
 extern "C" __global__ void attn_gqa_q8(const float* __restrict__ q, const signed char* __restrict__ kc,
                                        const signed char* __restrict__ vc, const unsigned short* __restrict__ ks,
                                        const unsigned short* __restrict__ vs, float* __restrict__ part_o,
                                        float* __restrict__ part_ml, int pos0, int nh, int nkv, float scale, int per_split) {
-    attn_gqa_body<true, false>(q, kc, vc, ks, vs, part_o, part_ml, pos0, nh, nkv, scale, per_split);
+    attn_gqa_body<true>(q, kc, vc, ks, vs, part_o, part_ml, pos0, nh, nkv, scale, per_split);
 }
 // Combines the splits of attn_gqa: one block per (head, token), thread d
 // for output value d.
@@ -541,7 +530,8 @@ extern "C" __global__ void swiglu_f32(float* __restrict__ g, const float* __rest
 // ---- Fused MoE: one job = (token, one expert or the shared expert, weight).
 // moe_gate_up: h[j][r] = silu(gate_r . x_t) * (up_r . x_t) for every job j.
 // moe_down:    ys[j][r] = w_j * (down_r . h[j]).
-// Weight types per job: 1 = Q4_K, 2 = Q6_K, 3 = Q8_0 (8 blocks per 256 values).
+// Weight types per job: 1 = Q4_K, 2 = Q6_K, 3 = Q8_0, 4 = Q4_0 (the last two have
+// 8 blocks per 256 values).
 struct MoeJob {
     unsigned long long gate, up, down;
     int t;
@@ -555,7 +545,15 @@ __device__ __forceinline__ void q8_lane(const unsigned char* blk, int lane, floa
     #pragma unroll
     for (int i = 0; i < 8; ++i) w[i] = d * (float)(signed char)q[i];
 }
-__device__ __forceinline__ int bytes256(int ty) { return ty == 1 ? 144 : ty == 2 ? 210 : 272; }
+__device__ __forceinline__ void q40_lane(const unsigned char* blk, int lane, float* w) {
+    const unsigned char* b = blk + (lane >> 2) * 18;
+    float d = half_to_float((unsigned short)(b[0] | (b[1] << 8)));
+    const unsigned char* q = b + 2 + (lane & 1) * 8;
+    int shift = (lane & 2) * 2;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = d * (float)((int)((q[i] >> shift) & 15) - 8);
+}
+__device__ __forceinline__ int bytes256(int ty) { return ty == 2 ? 210 : ty == 3 ? 272 : 144; }
 __device__ __forceinline__ float kq_row_partial(const unsigned char* row, int ty, const float* x, int cols, int lane) {
     int nb = cols >> 8;
     int bb = bytes256(ty);
@@ -563,7 +561,7 @@ __device__ __forceinline__ float kq_row_partial(const unsigned char* row, int ty
     for (int b = 0; b < nb; ++b) {
         float wv[8];
         const unsigned char* blk = row + (size_t)b * bb;
-        if (ty == 1) q4k_lane(blk, lane, wv); else if (ty == 2) q6k_lane(blk, lane, wv); else q8_lane(blk, lane, wv);
+        if (ty == 1) q4k_lane(blk, lane, wv); else if (ty == 2) q6k_lane(blk, lane, wv); else if (ty == 3) q8_lane(blk, lane, wv); else q40_lane(blk, lane, wv);
         const float4* xb = (const float4*)(x + b * 256 + lane * 8);
         float4 a = xb[0], c = xb[1];
         s += wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w + wv[4] * c.x + wv[5] * c.y + wv[6] * c.z + wv[7] * c.w;
@@ -674,6 +672,108 @@ extern "C" __global__ void dn_step(const float* __restrict__ mixed, const float*
         __syncthreads();
     }
 }
+// dn_step for Qwen4 with 1024 threads a head. S stays in registers from the first token
+// to the last: eight groups of 128 threads hold 16 rows each. The first group also does
+// the work on single vectors, for the next token while the others use this one's. With
+// S' = decay S + k delta, the output S'q is decay Sq + (k.q) delta, so one pass over S
+// gives both sums.
+struct __align__(16) DnToken { float q[128], k[128], v[128], beta, decay, kq; };
+extern "C" __global__ __launch_bounds__(1024) void dn_step_wide(const float* __restrict__ mixed, const float* __restrict__ z,
+                                        const float* __restrict__ bb, const float* __restrict__ aa,
+                                        const float* __restrict__ A, const float* __restrict__ dtb,
+                                        const float* __restrict__ normw, float* __restrict__ S,
+                                        float* __restrict__ out, int T, int nk, int nv, float eps, int tile,
+                                        float* __restrict__ snapS, int n_snap, int zs, int bs, int qwen4) {
+    const int D = 128, G = 8, R = D / G;
+    __shared__ __align__(16) DnToken tok[2];
+    __shared__ float sk[G][D], sq[G][D], red[4][4];
+    const int h = blockIdx.x, id = threadIdx.x, j = id & 127, g = id >> 7, warp = id >> 5;
+    const bool lead = g == 0, first = (id & 31) == 0;
+    const int kh = tile ? (h % nk) : (h / (nv / nk)), ch = 2 * nk * D + nv * D;
+    float* mine = S + ((size_t)h * D + g * R) * D + j;
+    float s[R];
+    #pragma unroll
+    for (int i = 0; i < R; ++i) s[i] = mine[i * D];
+    float qv = 0.0f, kv = 0.0f, vv = 0.0f, o = 0.0f;
+    // Reads token t's vectors and starts their sums.
+    #define DN_READ(t) \
+        if (lead) { \
+            const float* m = mixed + (size_t)(t) * ch; \
+            qv = m[kh * D + j]; kv = m[(nk + kh) * D + j]; vv = m[(2 * nk + h) * D + j]; \
+            const float a = warp_sum(qv * qv), b = warp_sum(kv * kv), c = warp_sum(qv * kv); \
+            if (first) { red[0][warp] = a; red[1][warp] = b; red[2][warp] = c; } \
+        }
+    // Once the sums are there, scales the vectors.
+    #define DN_SHARE(t) \
+        if (lead) { \
+            const float a = rsqrtf(red[0][0] + red[0][1] + red[0][2] + red[0][3] + 1e-6f) * rsqrtf((float)D); \
+            const float b = rsqrtf(red[1][0] + red[1][1] + red[1][2] + red[1][3] + 1e-6f); \
+            DnToken& n = tok[(t) & 1]; \
+            n.q[j] = qv * a; n.k[j] = kv * b; n.v[j] = vv; \
+            if (id == 0) { \
+                const float x = aa[(size_t)(t) * bs + h] + dtb[h]; \
+                n.beta = 1.0f / (1.0f + expf(-bb[(size_t)(t) * bs + h])); \
+                n.decay = expf(A[h] * (x > 20.0f ? x : log1pf(expf(x)))); \
+                n.kq = (red[2][0] + red[2][1] + red[2][2] + red[2][3]) * a * b; \
+            } \
+        }
+    // The output of token t, once the sum of its squares is there.
+    #define DN_OUT(t) \
+        if (lead) { \
+            const float inv = rsqrtf((red[3][0] + red[3][1] + red[3][2] + red[3][3]) / (float)D + eps); \
+            const float zv = z[(size_t)(t) * zs + h * D + j]; \
+            out[((size_t)(t) * nv + h) * D + j] = o * inv * normw[j] / (1.0f + expf(-zv)); \
+        }
+    DN_READ(0)
+    __syncthreads();
+    DN_SHARE(0)
+    for (int t = 0; t < T; ++t) {
+        __syncthreads();
+        const DnToken& n = tok[t & 1];
+        if (t > 0) { DN_OUT(t - 1) }
+        float a = 0.0f, b = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < R; i += 4) {
+            const float4 k = *(const float4*)&n.k[g * R + i], q = *(const float4*)&n.q[g * R + i];
+            a += s[i] * k.x + s[i + 1] * k.y + s[i + 2] * k.z + s[i + 3] * k.w;
+            b += s[i] * q.x + s[i + 1] * q.y + s[i + 2] * q.z + s[i + 3] * q.w;
+        }
+        sk[g][j] = a; sq[g][j] = b;
+        if (t + 1 < T) { DN_READ(t + 1) }
+        __syncthreads();
+        a = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < G; ++i) a += sk[i][j];
+        const float decay = n.decay, delta = n.beta * (n.v[j] - decay * a);
+        #pragma unroll
+        for (int i = 0; i < R; i += 4) {
+            const float4 k = *(const float4*)&n.k[g * R + i];
+            s[i] = decay * s[i] + k.x * delta; s[i + 1] = decay * s[i + 1] + k.y * delta;
+            s[i + 2] = decay * s[i + 2] + k.z * delta; s[i + 3] = decay * s[i + 3] + k.w * delta;
+        }
+        if (t < n_snap) {
+            float* sn = snapS + (((size_t)t * nv + h) * D + g * R) * D + j;
+            #pragma unroll
+            for (int i = 0; i < R; ++i) sn[i * D] = s[i];
+        }
+        if (lead) {
+            b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < G; ++i) b += sq[i][j];
+            o = decay * b + n.kq * delta;
+            const float c = warp_sum(o * o);
+            if (first) red[3][warp] = c;
+        }
+        if (t + 1 < T) { DN_SHARE(t + 1) }
+    }
+    __syncthreads();
+    DN_OUT(T - 1)
+    #undef DN_READ
+    #undef DN_SHARE
+    #undef DN_OUT
+    #pragma unroll
+    for (int i = 0; i < R; ++i) mine[i * D] = s[i];
+}
 // ---- Resident hidden state (the decode path keeps x on the GPU between layers).
 // rmsnorm_rows: one block per row; y = x / sqrt(mean(x^2) + eps) * w.
 // w holds `groups` rows of weights, used in turn.
@@ -726,6 +826,8 @@ pub enum WType {
     Q8,
     Q4K,
     Q6K,
+    /// Routed experts only.
+    Q40,
     F32,
 }
 
@@ -735,6 +837,7 @@ impl WType {
             GgmlType::Q8_0 => Some(Self::Q8),
             GgmlType::Q4K => Some(Self::Q4K),
             GgmlType::Q6K => Some(Self::Q6K),
+            GgmlType::Q4_0 => Some(Self::Q40),
             GgmlType::F32 => Some(Self::F32),
             _ => None,
         }
@@ -850,6 +953,7 @@ const FREE: i32 = -1;
 const LENT: i32 = -2;
 
 struct ExpertCache {
+    policy: CachePolicy,
     arena: CudaSlice<u8>,
     slots: usize,
     slot_bytes: usize,
@@ -865,7 +969,8 @@ struct ExpertCache {
     calls: Vec<u32>,
     /// Per layer: the stacked gate/up/down tensors in the file, and their file offsets.
     src: Vec<[(&'static [u8], usize); 3]>,
-    file: &'static GgufFile,
+    /// The file each layer comes from.
+    files: Vec<&'static GgufFile>,
     hits: u64,
     misses: u64,
     fills: u64,
@@ -884,6 +989,8 @@ struct ExpertCache {
     /// the next layer, so the copies don't hold up the MoE sum.
     pending: Option<Pending>,
     tier: Option<Tier>,
+    /// Shares missed experts between the CPU and the GPU (see `split`).
+    split: Option<split::Split>,
     /// Missed experts run on the GPU from the streaming tier.
     streamed: u64,
 }
@@ -951,6 +1058,11 @@ fn stream_count(m: usize, avail: usize, per_round: usize) -> usize {
     (0..=avail.min(m)).min_by(|&a, &b| cost(a).total_cmp(&cost(b)).then(a.cmp(&b))).unwrap_or(0)
 }
 
+/// Expert `e`'s gate, up and down bytes in the mapped file.
+fn expert_images(src: &[(&'static [u8], usize); 3], parts: &[ExpertPart; 3], e: usize) -> split::Images {
+    [0, 1, 2].map(|k| &src[k].0[e * parts[k].1..(e + 1) * parts[k].1])
+}
+
 /// Copies expert `e`'s gate, up and down bytes from the file into `dst`, laid
 /// out like a cache slot (`parts` gives the offsets), with a parallel memcpy.
 fn fill_image(parts: &[ExpertPart; 3], src: &[(&'static [u8], usize); 3], layer: usize, e: usize, dst: &mut [u8]) -> Result<()> {
@@ -987,7 +1099,7 @@ type ExpertPart = (usize, usize, WType, usize, usize);
 /// Expert cache policy. Override with OMNI_CACHE="rounds,every,count" or
 /// "lfu,decay,margin,loads"; `omni cache-sim` compares them on route traces.
 #[derive(Clone, Copy, Debug)]
-enum CachePolicy {
+pub enum CachePolicy {
     /// Fill free slots (up to 4 per call); every `every` calls per layer swap
     /// up to `count` uncached experts in whose use count beats the weakest
     /// cached one by more than 2; counts halve each round.
@@ -998,29 +1110,37 @@ enum CachePolicy {
     Lfu { decay: f32, margin: f32, loads: usize },
 }
 
+impl CachePolicy {
+    /// Measured with async loads and deferred upkeep (35B, two prompts, two
+    /// runs each): rounds 4/1 33.8/36.5 tokens/s, 16/4 33.6/35.6, 8/2
+    /// 33.8/34.6, 2/1 32.8/35.2; lfu 0.98,2,1 30.0/31.5. Small, even swap
+    /// rounds hide behind the next layer's GPU work; bursts don't.
+    pub const OLDER: Self = Self::Rounds { every: 4, count: 1 };
+    /// Qwen4 with a third of its experts in VRAM: this finds 80% of the lookups
+    /// there, `OLDER` 74%, which writes 36-45 tokens/s instead of 33-42.
+    pub const QWEN4: Self = Self::Lfu { decay: 0.98, margin: 1.5, loads: 1 };
+}
+
 /// Experts copied in per layer per MoE call while slots are free (rounds policy).
 const FILL_PER_CALL: usize = 4;
 
-fn cache_policy() -> CachePolicy {
-    static P: std::sync::OnceLock<CachePolicy> = std::sync::OnceLock::new();
-    *P.get_or_init(|| {
-        // Measured with async loads and deferred upkeep (35B, two prompts, two
-        // runs each): rounds 4/1 33.8/36.5 tokens/s, 16/4 33.6/35.6, 8/2
-        // 33.8/34.6, 2/1 32.8/35.2; lfu 0.98,2,1 30.0/31.5. Small, even swap
-        // rounds hide behind the next layer's GPU work; bursts don't.
-        let default = CachePolicy::Rounds { every: 4, count: 1 };
-        let Ok(v) = std::env::var("OMNI_CACHE") else { return default };
+/// `default` holds unless OMNI_CACHE names another policy.
+fn cache_policy(default: CachePolicy) -> CachePolicy {
+    static P: std::sync::OnceLock<Option<CachePolicy>> = std::sync::OnceLock::new();
+    let named = P.get_or_init(|| {
+        let v = std::env::var("OMNI_CACHE").ok()?;
         let parts: Vec<&str> = v.split(',').map(str::trim).collect();
         let parsed = match parts.as_slice() {
             ["rounds", e, c] => e.parse().ok().zip(c.parse().ok()).map(|(every, count)| CachePolicy::Rounds { every, count }),
             ["lfu", d, m, k] => d.parse().ok().zip(m.parse().ok()).zip(k.parse().ok()).map(|((decay, margin), loads)| CachePolicy::Lfu { decay, margin, loads }),
             _ => None,
         };
-        parsed.unwrap_or_else(|| {
+        if parsed.is_none() {
             eprintln!("[OMNI_CACHE={v:?} is not \"rounds,every,count\" or \"lfu,decay,margin,loads\"; using {default:?}]");
-            default
-        })
-    })
+        }
+        parsed
+    });
+    named.unwrap_or(default)
 }
 
 /// With OMNI_ROUTE_TRACE=path, appends one line per token per MoE call:
@@ -1183,6 +1303,7 @@ pub struct Gpu {
     moe_down: CudaFunction,
     dn_conv: CudaFunction,
     dn_step: CudaFunction,
+    dn_step_wide: CudaFunction,
     dn: Mutex<Option<DnState>>,
     experts: Mutex<Option<ExpertCache>>,
     attn_q8: CudaFunction,
@@ -1227,6 +1348,21 @@ fn cuda_err<E: std::fmt::Debug>(what: impl std::fmt::Display) -> impl FnOnce(E) 
     move |e| anyhow!("{what}: {e:?}")
 }
 
+/// Keeps freed buffers for the next kernels. By default the driver gives them back
+/// at every wait for the GPU, and reserving 16 MB again takes about 1 ms.
+fn keep_freed_memory(ctx: &CudaContext) -> std::result::Result<(), cudarc::driver::DriverError> {
+    use cudarc::driver::sys;
+    if !ctx.has_async_alloc() {
+        return Ok(());
+    }
+    let (mut pool, mut keep) = (std::ptr::null_mut(), u64::MAX);
+    // SAFETY: the device is open, and the attribute is one u64 that the call only reads.
+    unsafe {
+        sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
+        sys::cuMemPoolSetAttribute(pool, sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, (&raw mut keep).cast()).result()
+    }
+}
+
 fn layer_matrices(file: &GgufFile, prefix: &str) -> Vec<String> {
     file.header
         .tensors
@@ -1239,9 +1375,10 @@ fn layer_matrices(file: &GgufFile, prefix: &str) -> Vec<String> {
 impl Gpu {
     pub fn new(ordinal: usize) -> Result<Self> {
         let ctx = CudaContext::new(ordinal).map_err(cuda_err(format!("opening CUDA device {ordinal} (does `nvidia-smi` see the card?)")))?;
+        keep_freed_memory(&ctx).map_err(cuda_err("setting up the GPU's memory pool"))?;
         let stream = ctx.default_stream();
         let copy_stream = ctx.new_stream().map_err(cuda_err("creating the copy stream"))?;
-        let ptx = compile_ptx_with_opts(kernel_source(), CompileOptions { use_fast_math: Some(false), ..Default::default() })
+        let ptx = compile_ptx_with_opts(kernel_source(), CompileOptions { use_fast_math: Some(false), arch: Some("compute_80"), ..Default::default() })
             .map_err(cuda_err("compiling the CUDA kernels with NVRTC (is libnvrtc installed with the CUDA toolkit?)"))?;
         let module = ctx.load_module(ptx).map_err(cuda_err("loading the compiled kernels"))?;
         // Fail early, with a useful message, when another program holds the card.
@@ -1265,6 +1402,7 @@ impl Gpu {
         let moe_down = module.load_function("moe_down").map_err(cuda_err("finding kernel moe_down"))?;
         let dn_conv = module.load_function("dn_conv").map_err(cuda_err("finding kernel dn_conv"))?;
         let dn_step = module.load_function("dn_step").map_err(cuda_err("finding kernel dn_step"))?;
+        let dn_step_wide = module.load_function("dn_step_wide").map_err(cuda_err("finding kernel dn_step_wide"))?;
         let attn = module.load_function("attn_f16").map_err(cuda_err("finding kernel attn_f16"))?;
         let attn_q8 = module.load_function("attn_q8").map_err(cuda_err("finding kernel attn_q8"))?;
         let attn_gqa_f16 = module.load_function("attn_gqa_f16").map_err(cuda_err("finding kernel attn_gqa_f16"))?;
@@ -1299,6 +1437,7 @@ impl Gpu {
             moe_down,
             dn_conv,
             dn_step,
+            dn_step_wide,
             dn: Mutex::new(None),
             experts: Mutex::new(None),
             tensors: HashMap::new(),
@@ -1325,6 +1464,19 @@ impl Gpu {
     /// (free, total) VRAM in bytes.
     pub fn mem_info(&self) -> Result<(usize, usize)> {
         self.ctx.mem_get_info().map_err(cuda_err("asking the GPU for its free memory"))
+    }
+
+    /// Hands the pool's unused memory back to the card, so that buffers left over
+    /// from short passes don't stand in the way of larger ones.
+    fn trim_pool(&self) -> Result<()> {
+        use cudarc::driver::sys;
+        if !self.ctx.has_async_alloc() {
+            return Ok(());
+        }
+        self.ctx.synchronize().map_err(cuda_err("waiting before trimming the memory pool"))?;
+        let mut pool = std::ptr::null_mut();
+        // SAFETY: the device is open; only memory that nothing uses is released.
+        unsafe { sys::cuDeviceGetDefaultMemPool(&mut pool, self.ctx.cu_device()).result().and_then(|_| sys::cuMemPoolTrimTo(pool, 0).result()) }.map_err(cuda_err("trimming the memory pool"))
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -1489,6 +1641,7 @@ impl Gpu {
             return Ok(());
         }
         ensure!((1..=K_BATCH).contains(&n), "{name}: batch of {n} is outside 1..={K_BATCH}");
+        ensure!(ty != WType::Q40, "{name}: the GPU multiplies by Q4_0 weights in routed experts only");
         let func = if ty == WType::Q4K { &self.matmul_q4k } else { &self.matmul_q6k };
         let (r, c, t) = (rows as i32, cols as i32, n as i32);
         // Stage x in shared memory when it fits the default 48 KB.
@@ -1699,13 +1852,14 @@ impl Gpu {
     /// Sets up the VRAM expert cache with `slots` experts per layer.
     /// With `tier_bytes` > 0, also pins a streaming tier of about that size and
     /// reserves `ring_slots` VRAM slots for experts streamed from it.
-    pub fn enable_experts(&mut self, file: &'static GgufFile, n_layers: usize, slots: usize, tier_bytes: u64, ring_slots: usize) -> Result<()> {
+    pub fn enable_experts(&mut self, files: Vec<&'static GgufFile>, slots: usize, tier_bytes: u64, ring_slots: usize, policy: CachePolicy) -> Result<()> {
         ensure!(slots >= 1, "no VRAM left for the expert cache (raise --vram-gb or lower --ctx)");
+        let n_layers = files.len();
         let mut src = Vec::with_capacity(n_layers);
         let mut info = Vec::with_capacity(n_layers);
         let mut n_expert = 0;
         let mut room = [0usize; 3];
-        for l in 0..n_layers {
+        for (l, file) in files.iter().enumerate() {
             let mut per_layer = [(&[][..], 0usize); 3];
             let mut layer_info = [(0usize, 0usize, WType::Q8, 0usize, 0usize); 3];
             for (k, part) in ["gate", "up", "down"].iter().enumerate() {
@@ -1758,7 +1912,9 @@ impl Gpu {
             None
         };
         *self.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))? = Some(ExpertCache {
+            policy: cache_policy(policy),
             tier,
+            split: None,
             streamed: 0,
             arena,
             slots,
@@ -1769,7 +1925,7 @@ impl Gpu {
             counts: vec![vec![0.0; n_expert]; n_layers],
             calls: vec![0; n_layers],
             src,
-            file,
+            files,
             hits: 0,
             misses: 0,
             fills: 0,
@@ -1831,6 +1987,8 @@ impl Gpu {
                 .memcpy_htod(&host[ts * sb..(ts + 1) * sb], &mut ec.arena.slice_mut(base..base + sb))
                 .map_err(cuda_err(format!("copying expert {e} of layer {layer} from the streaming tier into the VRAM cache")))?;
             t.last_dma = Some(self.copy_stream.record_event(None).map_err(cuda_err("recording the tier copy"))?);
+        } else if let Some(s) = ec.split.as_ref().filter(|s| s.has(layer, e)) {
+            s.copy_to(layer, e, &ec.parts[layer], &mut ec.arena.slice_mut(base..base + sb), &self.copy_stream)?;
         } else {
             let i = Self::stage_expert(ec, layer, e)?;
             self.copy_stream
@@ -1839,7 +1997,7 @@ impl Gpu {
             for k in 0..3 {
                 let (_, per, ..) = ec.parts[layer][k];
                 let (_, file_off) = ec.src[layer][k];
-                ec.file.release(file_off + e * per, per);
+                ec.files[layer].release(file_off + e * per, per);
             }
         }
         let old = ec.owner[layer][slot];
@@ -1868,6 +2026,9 @@ impl Gpu {
 
     /// Copies an expert to VRAM outside the cache. Its file pages stay in RAM.
     fn stream_expert(&self, ec: &mut ExpertCache, layer: usize, e: usize, to: &mut CudaViewMut<u8>) -> Result<()> {
+        if let Some(s) = ec.split.as_ref().filter(|s| s.has(layer, e)) {
+            return s.copy_to(layer, e, &ec.parts[layer], to, &self.copy_stream);
+        }
         let i = Self::stage_expert(ec, layer, e)?;
         self.copy_stream.memcpy_htod(&ec.staging[i], to).map_err(cuda_err(format!("copying expert {e} of layer {layer} to VRAM")))
     }
@@ -1898,7 +2059,7 @@ impl Gpu {
         ensure!(layer < ec.map.len(), "layer {layer} has no expert cache");
 
         route_trace(layer, routes).with_context(|| format!("layer {layer}: writing the route trace"))?;
-        if let CachePolicy::Lfu { decay, .. } = cache_policy() {
+        if let CachePolicy::Lfu { decay, .. } = ec.policy {
             let d = decay.powi(t_n as i32);
             for c in ec.counts[layer].iter_mut() {
                 *c *= d;
@@ -1963,6 +2124,21 @@ impl Gpu {
             }
         }
 
+        // The same with experts pinned in the mapped file.
+        if let Some(split) = ec.split.as_mut() {
+            let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = Default::default();
+            for (t, r) in cpu_routes.iter().enumerate() {
+                r.iter().for_each(|&(e, w)| by_e.entry(e as usize).or_default().push((t, w)));
+            }
+            let users: Vec<_> = by_e.iter().map(|(&e, u)| (e, u.len())).collect();
+            let chosen = split.choose(layer, &users);
+            if !chosen.is_empty() {
+                split.fill_ring(layer, &chosen, &ec.parts[layer], ec.slot_bytes, &self.copy_stream)?;
+                cpu_routes.iter_mut().for_each(|r| r.retain(|&(e, _)| !chosen.contains(&(e as usize))));
+                streamed.extend(chosen.iter().enumerate().map(|(i, e)| (i, by_e.remove(e).unwrap_or_default())));
+            }
+        }
+
         // Fused GPU path: one job per (token, shared or cached expert); two kernel
         // launches and one download for the whole layer.
         let p = format!("blk.{layer}.");
@@ -1979,7 +2155,8 @@ impl Gpu {
                 WType::Q4K => Ok(1),
                 WType::Q6K => Ok(2),
                 WType::Q8 => Ok(3),
-                other => bail!("layer {layer}: the fused MoE kernels handle Q4_K, Q6_K and Q8_0, not {other:?}"),
+                WType::Q40 => Ok(4),
+                other => bail!("layer {layer}: the fused MoE kernels don't handle {other:?}"),
             }
         };
         let (gw, gt) = resident(&sh[0])?;
@@ -2021,13 +2198,12 @@ impl Gpu {
                 job_meta.push((t, w, false));
             }
         }
-        // Streamed experts: the ring's address on the compute stream waits for
-        // their copies (cudarc's event tracking).
-        let ring_guard = match ec.tier.as_ref() {
-            Some(t) if !streamed.is_empty() => Some(t.ring.device_ptr(&self.stream)),
-            _ => None,
-        };
-        if let Some((ring_ptr, _)) = &ring_guard {
+        // Streamed experts come last, in a launch of their own, so that the rest
+        // needn't wait for their copies.
+        let resident_jobs = job_meta.len();
+        let ring = ec.tier.as_ref().map(|t| &t.ring).or(ec.split.as_ref().map(|s| &s.ring));
+        let ring = ring.filter(|_| !streamed.is_empty());
+        if let Some(ring_ptr) = ring.map(|r| r.device_ptr(&self.copy_stream).0) {
             for (i, users) in &streamed {
                 let base = ring_ptr + (i * ec.slot_bytes) as u64;
                 for &(t, w) in users {
@@ -2055,24 +2231,43 @@ impl Gpu {
         let mut yd = self.scratch(n_jobs * hidden, "MoE outputs")?;
         let (ffn_i, hid_i) = (ffn as i32, hidden as i32);
         let block = (32 * WARPS_PER_BLOCK, 1, 1);
-        let cfg1 = LaunchConfig { grid_dim: ((ffn as u32).div_ceil(WARPS_PER_BLOCK), n_jobs as u32, 1), block_dim: block, shared_mem_bytes: 0 };
-        let mut l1 = self.stream.launch_builder(&self.moe_gate_up);
-        l1.arg(&jd).arg(xd).arg(&mut hd).arg(&ffn_i).arg(&hid_i);
-        // SAFETY: every job's pointers address whole expert matrices of the given
-        // types and shapes (checked above against the shared expert and the cache
-        // layout), t < number of inputs, and hd/yd hold n_jobs rows.
-        unsafe { l1.launch(cfg1) }.map_err(cuda_err(format!("launching layer {layer} moe_gate_up")))?;
-        let cfg2 = LaunchConfig { grid_dim: ((hidden as u32).div_ceil(WARPS_PER_BLOCK), n_jobs as u32, 1), block_dim: block, shared_mem_bytes: 0 };
-        let mut l2 = self.stream.launch_builder(&self.moe_down);
-        l2.arg(&jd).arg(&hd).arg(&mut yd).arg(&ffn_i).arg(&hid_i);
-        // SAFETY: as above.
-        unsafe { l2.launch(cfg2) }.map_err(cuda_err(format!("launching layer {layer} moe_down")))?;
+        let mut ring_guard = None;
+        for (from, to) in [(0, resident_jobs), (resident_jobs, n_jobs)] {
+            if from == to {
+                continue;
+            }
+            if from > 0 {
+                // Asking for the ring on this stream makes it wait for the copies.
+                ring_guard = ring.map(|r| r.device_ptr(&self.stream));
+            }
+            let jobs = jd.slice(from * 48..to * 48);
+            let mut h = hd.slice_mut(from * ffn..to * ffn);
+            let cfg1 = LaunchConfig { grid_dim: ((ffn as u32).div_ceil(WARPS_PER_BLOCK), (to - from) as u32, 1), block_dim: block, shared_mem_bytes: 0 };
+            let mut l1 = self.stream.launch_builder(&self.moe_gate_up);
+            l1.arg(&jobs).arg(xd).arg(&mut h).arg(&ffn_i).arg(&hid_i);
+            // SAFETY: every job's pointers address whole expert matrices of the given
+            // types and shapes (checked above against the shared expert and the cache
+            // layout), t < number of inputs, and h and y hold a row per job.
+            unsafe { l1.launch(cfg1) }.map_err(cuda_err(format!("launching layer {layer} moe_gate_up")))?;
+            let h = hd.slice(from * ffn..to * ffn);
+            let mut y = yd.slice_mut(from * hidden..to * hidden);
+            let cfg2 = LaunchConfig { grid_dim: ((hidden as u32).div_ceil(WARPS_PER_BLOCK), (to - from) as u32, 1), block_dim: block, shared_mem_bytes: 0 };
+            let mut l2 = self.stream.launch_builder(&self.moe_down);
+            l2.arg(&jobs).arg(&h).arg(&mut y).arg(&ffn_i).arg(&hid_i);
+            // SAFETY: as above.
+            unsafe { l2.launch(cfg2) }.map_err(cuda_err(format!("launching layer {layer} moe_down")))?;
+        }
         drop((_g, _u, _d, _a, ring_guard));
 
         // CPU experts run while the GPU works. The cache upkeep comes after: run
         // at the same time it competes with the expert threads for the 4 allowed
         // CPUs (measured 29.3 -> 24.9 tokens/s).
+        let cpu_jobs = cpu_routes.iter().map(Vec::len).sum();
+        let t_cpu = Instant::now();
         let out = if cpu_routes.iter().any(|r| !r.is_empty()) { cpu(&cpu_routes).with_context(|| format!("layer {layer} CPU experts"))? } else { vec![vec![0.0; hidden]; t_n] };
+        if let Some(s) = ec.split.as_mut() {
+            s.learn(cpu_jobs, t_cpu.elapsed());
+        }
         let used: Vec<usize> = routes.iter().flatten().map(|&(e, _)| e as usize).collect();
         let mut cpu_only: Vec<usize> = cpu_routes.iter().flatten().map(|&(e, _)| e as usize).collect();
         cpu_only.sort_unstable();
@@ -2095,9 +2290,46 @@ impl Gpu {
     fn run_pending(&self, ec: &mut ExpertCache) -> Result<()> {
         let Some((layer, missed, used, cpu_only)) = ec.pending.take() else { return Ok(()) };
         let t_up = Instant::now();
+        self.pin_experts(ec, layer, &missed).with_context(|| format!("pinning experts of layer {layer}"))?;
         self.upkeep(ec, layer, missed, &used).with_context(|| format!("layer {layer} expert cache upkeep"))?;
         self.tier_fill(ec, layer, cpu_only, &used).with_context(|| format!("layer {layer} streaming tier fill"))?;
         ec.upkeep_ns += t_up.elapsed().as_nanos() as u64;
+        Ok(())
+    }
+
+    /// Lets up to `bytes` of missed experts be pinned in RAM, so that the GPU can
+    /// take some of the CPU's work (see `split`).
+    pub fn enable_split(&mut self, bytes: u64) -> Result<()> {
+        let mut guard = self.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))?;
+        let ec = guard.as_mut().context("the expert cache was never enabled")?;
+        let (layers, sb) = (ec.map.len(), ec.slot_bytes);
+        let n_expert = ec.map.first().map_or(0, Vec::len);
+        let per_layer = (bytes / (sb * layers) as u64) as usize;
+        ensure!(per_layer >= 1, "{:.1} GB is too little to pin one expert per layer ({:.1} MB each)", bytes as f64 / 1e9, sb as f64 / 1e6);
+        let mut ring = self.stream.alloc_zeros::<u8>(split::MOST * sb).map_err(cuda_err("reserving room for shared experts"))?;
+        self.bytes += (split::MOST * sb) as u64;
+        // What a copy costs on this link; the first one wakes the link up.
+        let from = ec.staging.first().context("no expert staging buffers")?;
+        let mut copy_ms = 0.0;
+        for n in [split::MOST, split::MOST] {
+            self.stream.synchronize().map_err(cuda_err("waiting before timing copies"))?;
+            let t = Instant::now();
+            for i in 0..n {
+                self.copy_stream.memcpy_htod(from, &mut ring.slice_mut(i * sb..(i + 1) * sb)).map_err(cuda_err("timing a copy"))?;
+            }
+            self.copy_stream.synchronize().map_err(cuda_err("timing copies"))?;
+            copy_ms = t.elapsed().as_secs_f32() * 1e3 / n as f32;
+        }
+        ec.split = Some(split::Split::new(self.ctx.clone(), layers, n_expert, per_layer, ring, copy_ms));
+        Ok(())
+    }
+
+    /// Counts the experts that missed VRAM, and pins one that did often enough.
+    fn pin_experts(&self, ec: &mut ExpertCache, layer: usize, missed: &[usize]) -> Result<()> {
+        let Some(split) = ec.split.as_mut() else { return Ok(()) };
+        if let Some(e) = split.update(layer, missed, &self.copy_stream)? {
+            split.pin(layer, e, expert_images(&ec.src[layer], &ec.parts[layer], e))?;
+        }
         Ok(())
     }
 
@@ -2134,7 +2366,7 @@ impl Gpu {
             for k in 0..3 {
                 let (_, per, ..) = ec.parts[layer][k];
                 let (_, file_off) = ec.src[layer][k];
-                ec.file.release(file_off + e * per, per);
+                ec.files[layer].release(file_off + e * per, per);
             }
             let old = tier.owner[layer][slot];
             if old >= 0 {
@@ -2154,7 +2386,7 @@ impl Gpu {
         missed.sort_unstable();
         missed.dedup();
         missed.sort_by(|&a, &b| ec.counts[layer][b].total_cmp(&ec.counts[layer][a]));
-        match cache_policy() {
+        match ec.policy {
             CachePolicy::Rounds { every, count } => {
                 for &e in missed.iter().take(FILL_PER_CALL) {
                     let Some(free) = ec.owner[layer].iter().position(|&o| o == FREE) else { break };
@@ -2235,6 +2467,15 @@ impl Gpu {
                 out.push('\n');
             }
         }
+        for l in 0..ec.split.as_ref().map_or(0, |_| ec.map.len()) {
+            let held = ec.split.as_ref().map_or(vec![], |s| s.list(l));
+            let _ = write!(out, "T {l}");
+            for (e, c) in &held {
+                let _ = write!(out, " {e}:{c:.3}");
+            }
+            saved += held.len();
+            out.push('\n');
+        }
         // Write a temporary file first so a crash never leaves half a list.
         let tmp = path.with_extension("hot.tmp");
         std::fs::write(&tmp, out).with_context(|| format!("writing the hot-expert list to {}", tmp.display()))?;
@@ -2286,7 +2527,7 @@ impl Gpu {
             }
         }
         // Streaming tier: fill free tier slots with the listed experts.
-        if ec.tier.is_some() {
+        if ec.tier.is_some() || ec.split.is_some() {
             for (i, line) in tier_lines {
                 let mut words = line.split_whitespace().skip(1);
                 let l: usize = words.next().unwrap_or("").parse().with_context(|| format!("{} line {}: bad tier layer", path.display(), i + 3))?;
@@ -2299,7 +2540,9 @@ impl Gpu {
                     let e: usize = e.parse().with_context(|| format!("{} line {}: bad expert {e:?}", path.display(), i + 3))?;
                     let c: f32 = c.parse().with_context(|| format!("{} line {}: bad count {c:?}", path.display(), i + 3))?;
                     ensure!(e < n_expert && c.is_finite(), "{} line {}: expert {e} or count {c} out of range", path.display(), i + 3);
-                    if ec.map[l][e] < 0 {
+                    if let Some(s) = ec.split.as_mut() {
+                        loaded += s.preload(l, e, c, expert_images(&ec.src[l], &ec.parts[l], e))? as usize;
+                    } else if ec.map[l][e] < 0 {
                         ec.counts[l][e] = ec.counts[l][e].max(c);
                         es.push(e);
                     }
@@ -2326,7 +2569,7 @@ impl Gpu {
             for k in 0..3 {
                 let (_, per, ..) = ec.parts[l][k];
                 let (_, file_off) = ec.src[l][k];
-                ec.file.release(file_off + e * per, per);
+                ec.files[l].release(file_off + e * per, per);
             }
             tier.owner[l][slot] = e as i32;
             tier.map[l][e] = slot as i32;
@@ -2351,7 +2594,10 @@ impl Gpu {
             ec.copy_ns as f64 / 1e6,
             match &ec.tier {
                 Some(t) => format!("; streaming tier: {} per layer in pinned RAM, {} filled, {} misses ran on the GPU from it", t.per_layer, t.fills, ec.streamed),
-                None => String::new(),
+                None => ec.split.as_ref().map_or(String::new(), |s| {
+                    let (cpu, copy) = s.costs();
+                    format!("; {} misses ran on the GPU, {} experts pinned (one costs {cpu:.3} ms on the CPU, {copy:.3} ms to copy)", s.copied, s.pins)
+                }),
             }
         ))
     }
@@ -2530,14 +2776,15 @@ impl Gpu {
         // max_snap*3*ch >= n_snap*3*ch.
         unsafe { l.launch(cfg) }.map_err(cuda_err(format!("launching layer {layer} dn_conv")))?;
         let mut o = self.scratch(n * nv * 128, "DeltaNet output")?;
-        let cfg = LaunchConfig { grid_dim: (nv as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-        let mut l = self.stream.launch_builder(&self.dn_step);
+        let (step, threads) = if dn.qwen4 { (&self.dn_step_wide, 1024) } else { (&self.dn_step, 128) };
+        let cfg = LaunchConfig { grid_dim: (nv as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(step);
         l.arg(&mixed).arg(&i.z).arg(&i.beta).arg(&i.alpha).arg(cs[1]).arg(cs[2]).arg(cs[3]).arg(&mut *sd).arg(&mut o).arg(&n_i).arg(&nk_i).arg(&nv_i).arg(&eps).arg(&tile_i);
         l.arg(&mut *snap_s).arg(&n_snap_i).arg(&z_stride).arg(&ba_stride).arg(&qwen4_i);
         // SAFETY: mixed n*ch; z, beta and alpha hold every token at their strides
         // and the constants have the right sizes (checked above); S nv*128*128,
         // out n*nv*128, snapshots max_snap*nv*128*128 >= n_snap of them; blocks
-        // of 128 threads match head size 128.
+        // of 128 or 1024 threads match head size 128.
         unsafe { l.launch(cfg) }.map_err(cuda_err(format!("launching layer {layer} dn_step")))?;
         Ok(o)
     }
@@ -3206,6 +3453,6 @@ mod tests {
     /// here instead of when the server starts.
     #[test]
     fn kernels_compile() {
-        super::compile_ptx_with_opts(super::kernel_source(), super::CompileOptions { use_fast_math: Some(false), ..Default::default() }).unwrap();
+        super::compile_ptx_with_opts(super::kernel_source(), super::CompileOptions { use_fast_math: Some(false), arch: Some("compute_80"), ..Default::default() }).unwrap();
     }
 }

@@ -391,11 +391,13 @@ use the model:
 ./target/release/omni serve \
   qwen4-35b=$HOME/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
   --port 8090 --think --gpu --threads 4 --cpus 6,7,14,15 \
-  --vram-gb 8.2 --kv8 --ctx 131072 --park-gb 2
+  --vram-gb 8.2 --kv8 --ctx 131072 --park-gb 2 \
+  --mtp --mtp-depth 2 --stream-gb 8
 ```
 
 For a model split into parts, give the first part. With a single model, the path alone is enough (plus `--name` to set
-its name). `--mtp`, `--lookup` and `--stream-gb` don't work with Qwen4 yet, and the server says so and stops.
+its name). With Qwen4, `--mtp` needs the file `mtp-*.gguf` in the model's folder, and `--lookup` doesn't work: the
+server says so and stops. Chats saved without `--mtp` can't be loaded with it; the server deletes them.
 
 To keep it running across reboots and crashes, install it as a systemd user
 service (`deploy/omni-serve.service`, with the 19 GB RAM cap and a restart

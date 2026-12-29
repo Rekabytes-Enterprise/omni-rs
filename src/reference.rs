@@ -267,7 +267,7 @@ impl<'a> Reference<'a> {
 
     /// Mixes the residual streams into one input for a block. `prefix` names the
     /// matrices. Also returns the normed streams, which the inject weights read.
-    fn mix(&self, norm: &str, up: &str, x: &Rows, down: impl FnOnce(&Rows) -> Result<(Rows, Option<Rows>)>) -> Result<(Rows, Option<Rows>)> {
+    pub(crate) fn mix(&self, norm: &str, up: &str, x: &Rows, down: impl FnOnce(&Rows) -> Result<(Rows, Option<Rows>)>) -> Result<(Rows, Option<Rows>)> {
         let (hidden, n) = (self.cfg.hidden, self.q.hc_count as f32);
         let normed = self.norm(norm, x, hidden)?;
         let (mut low, inject) = down(&normed)?;
