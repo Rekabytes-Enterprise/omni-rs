@@ -375,10 +375,13 @@ On the real model, scores after going back differ from the first reading by as m
 The kernel that picks experts left jobs unwritten when a score was NaN, and the next kernel then read from a stray
 address. NaN now ranks last, so the pass ends in an error as intended.
 
-Open: expert prediction.
+**Expert prediction: tested, not built** (2026-12-29). On a recording of 1,521 tokens, a layer's own router run one layer early
+named 57% of the missed experts in its first 8 guesses. Simulated with a fast link, fetching those would gain 0 to 3%,
+and perfect guesses 2 to 5%: a missed expert can be copied at the moment it's needed.
 
-PCIe copies ran at about 7.6 GB/s on 2026-12-28, against 25 GB/s before. The card's IOMMU group is back on `DMA-FQ`
-since the restart. What this costs in tokens/s hasn't been measured.
+PCIe copies ran at 7.6 GB/s on 2026-12-28, because the card's IOMMU group was back on `DMA-FQ`. With `identity` they run at
+25.3 GB/s (2026-12-29). That took writing from 52 to 55 tokens/s, and reading 30,400 tokens from 889 to 1,190. `iommu=pt` is
+in the boot settings now. The measurements in this section are from before, unless they say otherwise.
 
 **Faster reading** (2026-12-29). The parts that run when a group of tokens is read got new kernels:
 
@@ -444,3 +447,15 @@ about 1,800 words at 0.7 had one slip into another script. At 1 there were many,
 Doubled words, noted here on 2026-12-28, didn't turn up again in 2,700 new words. Of 7,277 tokens written with guesses, a second
 reading disagreed clearly (by more than 1.0) on 24. Replaying 1,889 tokens without guesses gave as many such cases, so
 they come from rounding at close calls, not from guessing ahead.
+
+**Checked again after phase 5** (2026-12-29, through the service, fast link):
+
+| Check | Result | On 2026-12-28 |
+|---|---|---|
+| 8 coding tasks, no thinking | 7 of 8 | 8 of 8 |
+| The same with thinking | 8 of 8 | 7 of 8 |
+| Planted facts in 130,381 tokens | 5 of 5, read at 1,124 tokens/s, written at 43 | 5 of 5, 457 and 22 |
+| Back to that chat after another one | 130,437 tokens reused, answer in 0.7 s | 1.3 s |
+
+The task that failed is `calc`: the program reads a number and doesn't move past it. Asked 14 times each, this version got it
+right 13 times and the one from before the faster reading 12 times, with the same mistake. So it's the model's.
