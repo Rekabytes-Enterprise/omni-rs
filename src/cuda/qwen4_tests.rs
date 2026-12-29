@@ -504,6 +504,19 @@ fn experts() {
     }
 }
 
+/// The GPU picks the experts itself, so the CPU has to notice when that went wrong.
+#[test]
+fn bad_expert_inputs_are_errors() {
+    let Some(g) = gpu(5) else { return };
+    let mut rng = Rng(12);
+    for bad in [f32::NAN, f32::INFINITY] {
+        let mut x = rng.rows(3, 256);
+        assert!(g.experts(1, &g.send(&x.data).unwrap(), 3).is_ok());
+        x.row_mut(1)[17] = bad;
+        assert!(g.experts(1, &g.send(&x.data).unwrap(), 3).unwrap_err().to_string().contains("NaN or infinity"));
+    }
+}
+
 fn run_reference(r: &Reference, st: &mut State, tokens: &[u32]) -> Rows {
     let h = r.forward(st, tokens, |_, _| {}).unwrap();
     r.logits(&h).unwrap()

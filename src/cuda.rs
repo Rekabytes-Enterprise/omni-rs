@@ -530,6 +530,7 @@ extern "C" __global__ void swiglu_f32(float* __restrict__ g, const float* __rest
 // ---- Fused MoE: one job = (token, one expert or the shared expert, weight).
 // moe_gate_up: h[j][r] = silu(gate_r . x_t) * (up_r . x_t) for every job j.
 // moe_down:    ys[j][r] = w_j * (down_r . h[j]).
+// Both skip a job whose gate address is 0.
 // Weight types per job: 1 = Q4_K, 2 = Q6_K, 3 = Q8_0, 4 = Q4_0 (the last two have
 // 8 blocks per 256 values).
 struct MoeJob {
@@ -575,6 +576,7 @@ extern "C" __global__ void moe_gate_up(const MoeJob* __restrict__ jobs, const fl
     int lane = threadIdx.x & 31;
     if (row >= ffn) return;
     MoeJob jb = jobs[j];
+    if (!jb.gate) return;
     const float* xt = x + (size_t)jb.t * hidden;
     size_t rg = (size_t)(hidden >> 8) * bytes256(jb.gty);
     size_t ru = (size_t)(hidden >> 8) * bytes256(jb.uty);
@@ -589,6 +591,7 @@ extern "C" __global__ void moe_down(const MoeJob* __restrict__ jobs, const float
     int lane = threadIdx.x & 31;
     if (row >= hidden) return;
     MoeJob jb = jobs[j];
+    if (!jb.gate) return;
     size_t rd = (size_t)(ffn >> 8) * bytes256(jb.dty);
     float s = warp_sum(kq_row_partial((const unsigned char*)jb.down + row * rd, jb.dty, h + (size_t)j * ffn, ffn, lane));
     if (lane == 0) ys[(size_t)j * hidden + row] = jb.w * s;
@@ -955,6 +958,14 @@ const LENT: i32 = -2;
 struct ExpertCache {
     policy: CachePolicy,
     arena: CudaSlice<u8>,
+    /// The arena's address. Kernels started with it are not tracked by `arena`: they
+    /// wait for `loaded` of their layer and leave an event in `read`. So a load for one
+    /// layer doesn't hold up the others.
+    arena_at: u64,
+    /// Per layer: the last load, on the copy stream.
+    loaded: Vec<Option<cudarc::driver::CudaEvent>>,
+    /// Per layer: the last kernels that read its slots by address.
+    read: Vec<Option<cudarc::driver::CudaEvent>>,
     slots: usize,
     slot_bytes: usize,
     /// Per layer: (offset in slot, bytes, type, rows, cols) for gate, up, down.
@@ -993,6 +1004,17 @@ struct ExpertCache {
     split: Option<split::Split>,
     /// Missed experts run on the GPU from the streaming tier.
     streamed: u64,
+}
+
+impl ExpertCache {
+    /// Counts the experts that `tokens` tokens of a layer used, for the cache policy.
+    fn count_uses(&mut self, layer: usize, tokens: usize, used: &[usize]) {
+        if let CachePolicy::Lfu { decay, .. } = self.policy {
+            let d = decay.powi(tokens as i32);
+            self.counts[layer].iter_mut().for_each(|c| *c *= d);
+        }
+        used.iter().for_each(|&e| self.counts[layer][e] += 1.0);
+    }
 }
 
 /// A MoE call's deferred upkeep: layer, missed experts, experts used, and the
@@ -1178,6 +1200,17 @@ struct Resident {
     hs: CudaSlice<f32>,
     n: usize,
     hidden: usize,
+}
+
+/// A weight type's code in the kernels' `MoeJob`.
+fn job_type(ty: WType) -> Result<i32> {
+    match ty {
+        WType::Q4K => Ok(1),
+        WType::Q6K => Ok(2),
+        WType::Q8 => Ok(3),
+        WType::Q40 => Ok(4),
+        other => bail!("the fused MoE kernels don't handle {other:?}"),
+    }
 }
 
 /// One MoE layer's GPU work in flight, and the CPU experts' result.
@@ -1911,11 +1944,15 @@ impl Gpu {
         } else {
             None
         };
+        let arena_at = arena.device_ptr(&self.stream).0;
         *self.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))? = Some(ExpertCache {
             policy: cache_policy(policy),
             tier,
             split: None,
             streamed: 0,
+            arena_at,
+            loaded: vec![],
+            read: vec![],
             arena,
             slots,
             slot_bytes,
@@ -1979,6 +2016,9 @@ impl Gpu {
     fn load_expert(&self, ec: &mut ExpertCache, layer: usize, e: usize, slot: usize) -> Result<()> {
         let base = (layer * ec.slots + slot) * ec.slot_bytes;
         let sb = ec.slot_bytes;
+        if let Some(read) = ec.read.get(layer).and_then(Option::as_ref) {
+            self.copy_stream.wait(read).map_err(cuda_err("waiting for the layer's expert kernels"))?;
+        }
         // Already in the pinned streaming tier: one DMA, no memcpy.
         if let Some(t) = ec.tier.as_mut().filter(|t| t.map[layer][e] >= 0) {
             let ts = layer * t.per_layer + t.map[layer][e] as usize;
@@ -2006,6 +2046,10 @@ impl Gpu {
         }
         ec.owner[layer][slot] = e as i32;
         ec.map[layer][e] = slot as i32;
+        if ec.loaded.len() <= layer {
+            ec.loaded.resize_with(layer + 1, || None);
+        }
+        ec.loaded[layer] = Some(self.copy_stream.record_event(None).map_err(cuda_err("recording an expert's copy"))?);
         Ok(())
     }
 
@@ -2059,12 +2103,9 @@ impl Gpu {
         ensure!(layer < ec.map.len(), "layer {layer} has no expert cache");
 
         route_trace(layer, routes).with_context(|| format!("layer {layer}: writing the route trace"))?;
-        if let CachePolicy::Lfu { decay, .. } = ec.policy {
-            let d = decay.powi(t_n as i32);
-            for c in ec.counts[layer].iter_mut() {
-                *c *= d;
-            }
-        }
+        let used: Vec<usize> = routes.iter().flatten().map(|&(e, _)| e as usize).collect();
+        ensure!(used.iter().all(|&e| e < ec.map[layer].len()), "layer {layer}: an expert is out of range");
+        ec.count_uses(layer, t_n, &used);
         // Split the routes into cached (GPU) and missing (CPU).
         let mut jobs: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = Default::default();
         let mut cpu_routes = vec![Vec::new(); t_n];
@@ -2072,8 +2113,6 @@ impl Gpu {
         for (t, r) in routes.iter().enumerate() {
             for &(e, w) in r {
                 let e = e as usize;
-                ensure!(e < ec.map[layer].len(), "layer {layer}: expert {e} out of range");
-                ec.counts[layer][e] += 1.0;
                 match ec.map[layer][e] {
                     s if s >= 0 => {
                         jobs.entry(s as usize).or_default().push((t, w));
@@ -2124,21 +2163,6 @@ impl Gpu {
             }
         }
 
-        // The same with experts pinned in the mapped file.
-        if let Some(split) = ec.split.as_mut() {
-            let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = Default::default();
-            for (t, r) in cpu_routes.iter().enumerate() {
-                r.iter().for_each(|&(e, w)| by_e.entry(e as usize).or_default().push((t, w)));
-            }
-            let users: Vec<_> = by_e.iter().map(|(&e, u)| (e, u.len())).collect();
-            let chosen = split.choose(layer, &users);
-            if !chosen.is_empty() {
-                split.fill_ring(layer, &chosen, &ec.parts[layer], ec.slot_bytes, &self.copy_stream)?;
-                cpu_routes.iter_mut().for_each(|r| r.retain(|&(e, _)| !chosen.contains(&(e as usize))));
-                streamed.extend(chosen.iter().enumerate().map(|(i, e)| (i, by_e.remove(e).unwrap_or_default())));
-            }
-        }
-
         // Fused GPU path: one job per (token, shared or cached expert); two kernel
         // launches and one download for the whole layer.
         let p = format!("blk.{layer}.");
@@ -2150,15 +2174,7 @@ impl Gpu {
                 Loc::Streamed { .. } => bail!("{name} is streamed; the MoE path needs it resident"),
             }
         };
-        let code = |ty: WType| -> Result<i32> {
-            match ty {
-                WType::Q4K => Ok(1),
-                WType::Q6K => Ok(2),
-                WType::Q8 => Ok(3),
-                WType::Q40 => Ok(4),
-                other => bail!("layer {layer}: the fused MoE kernels don't handle {other:?}"),
-            }
-        };
+        let code = |ty: WType| job_type(ty).with_context(|| format!("layer {layer}"));
         let (gw, gt) = resident(&sh[0])?;
         let (uw, ut) = resident(&sh[1])?;
         let (dw, dt) = resident(&sh[2])?;
@@ -2201,8 +2217,7 @@ impl Gpu {
         // Streamed experts come last, in a launch of their own, so that the rest
         // needn't wait for their copies.
         let resident_jobs = job_meta.len();
-        let ring = ec.tier.as_ref().map(|t| &t.ring).or(ec.split.as_ref().map(|s| &s.ring));
-        let ring = ring.filter(|_| !streamed.is_empty());
+        let ring = ec.tier.as_ref().map(|t| &t.ring).filter(|_| !streamed.is_empty());
         if let Some(ring_ptr) = ring.map(|r| r.device_ptr(&self.copy_stream).0) {
             for (i, users) in &streamed {
                 let base = ring_ptr + (i * ec.slot_bytes) as u64;
@@ -2262,13 +2277,7 @@ impl Gpu {
         // CPU experts run while the GPU works. The cache upkeep comes after: run
         // at the same time it competes with the expert threads for the 4 allowed
         // CPUs (measured 29.3 -> 24.9 tokens/s).
-        let cpu_jobs = cpu_routes.iter().map(Vec::len).sum();
-        let t_cpu = Instant::now();
         let out = if cpu_routes.iter().any(|r| !r.is_empty()) { cpu(&cpu_routes).with_context(|| format!("layer {layer} CPU experts"))? } else { vec![vec![0.0; hidden]; t_n] };
-        if let Some(s) = ec.split.as_mut() {
-            s.learn(cpu_jobs, t_cpu.elapsed());
-        }
-        let used: Vec<usize> = routes.iter().flatten().map(|&(e, _)| e as usize).collect();
         let mut cpu_only: Vec<usize> = cpu_routes.iter().flatten().map(|&(e, _)| e as usize).collect();
         cpu_only.sort_unstable();
         cpu_only.dedup();

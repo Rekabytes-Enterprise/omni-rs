@@ -6,11 +6,11 @@
 //! blocks of 4 tokens from there on.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg, ValidAsZeroBits};
 
 use super::{cuda_err, DevTensor, DnInputs, Gpu, Loc, WType, FREE};
 use crate::config::{LayerKind, ModelConfig};
@@ -873,16 +873,71 @@ extern "C" __global__ void ple_conv(const float* __restrict__ gated, const float
     #pragma unroll
     for (int i = 0; i < 9; ++i) past[(size_t)i * wide + c] = h[i];
 }
-// moe_sum: out[t] = cpu[t] + the outputs of token t's jobs, which are
-// order[start[t]..start[t + 1]].
-extern "C" __global__ void moe_sum(const float* __restrict__ cpu, const float* __restrict__ ys,
-                                   const int* __restrict__ order, const int* __restrict__ start,
-                                   float* __restrict__ out, int hidden) {
+// ---- Few tokens at once: the GPU picks the experts and starts those in VRAM itself.
+struct MoePlan {
+    unsigned long long shared[3];     // the shared expert's gate, up and down matrices
+    unsigned long long slots;         // the layer's first slot in the expert cache
+    unsigned long long slot_bytes, off[3];
+    int shared_ty[3], ty[3];
+    int experts, used, hidden, pad;
+    short slot[256];                  // each expert's slot, or -1
+};
+struct MoePick { int expert; float weight; };
+// moe_route: token t's experts, best first (on a tie the lower number), with softmax
+// weights that sum to 1. Its jobs are the shared expert, then one for each pick, with
+// address 0 where the expert isn't in VRAM. Weights are NaN if a score isn't finite.
+extern "C" __global__ void moe_route(const float* __restrict__ scores, const float* __restrict__ x,
+                                     const float* __restrict__ gate, MoeJob* __restrict__ jobs,
+                                     MoePick* __restrict__ picks, const MoePlan p) {
+    __shared__ float s[256], red[8];
+    const int t = blockIdx.x, id = threadIdx.x;
+    const bool real = id < p.experts;
+    const float v = real ? scores[(size_t)t * p.experts + id] : 0.0f;
+    s[id] = v;
+    float g = 0.0f;
+    for (int i = id; i < p.hidden; i += 256) g += x[(size_t)t * p.hidden + i] * gate[i];
+    g = block_sum256(g, red);
+    const float bad = block_sum256(v * 0.0f, red);
+    int rank = 0;
+    float top = s[0];
+    for (int i = 0; i < p.experts; ++i) { rank += s[i] > v || (s[i] == v && i < id); top = fmaxf(top, s[i]); }
+    const bool in = real && rank < p.used;
+    const float e = expf(v - top), all = block_sum256(in ? e : 0.0f, red);
+    MoeJob j;
+    j.t = t; j.pad = 0;
+    if (in) {
+        const float w = e / all + bad;
+        MoePick k; k.expert = id; k.weight = w;
+        picks[(size_t)t * p.used + rank] = k;
+        const int slot = p.slot[id];
+        const unsigned long long at = p.slots + slot * p.slot_bytes;
+        j.gate = slot < 0 ? 0 : at + p.off[0]; j.up = at + p.off[1]; j.down = at + p.off[2];
+        j.w = w; j.gty = p.ty[0]; j.uty = p.ty[1]; j.dty = p.ty[2];
+        jobs[(size_t)t * (p.used + 1) + 1 + rank] = j;
+    }
+    if (id == 0) {
+        j.gate = p.shared[0]; j.up = p.shared[1]; j.down = p.shared[2];
+        j.w = sigmoidf(g); j.gty = p.shared_ty[0]; j.uty = p.shared_ty[1]; j.dty = p.shared_ty[2];
+        jobs[(size_t)t * (p.used + 1)] = j;
+    }
+}
+// moe_sum: out[t] = the outputs of token t's jobs, `per` for each token.
+extern "C" __global__ void moe_sum(const MoeJob* __restrict__ jobs, const float* __restrict__ ys,
+                                   float* __restrict__ out, int per, int hidden) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= hidden) return;
+    float s = 0.0f;
+    for (int k = t * per; k < (t + 1) * per; ++k) if (jobs[k].gate) s += ys[(size_t)k * hidden + i];
+    out[(size_t)t * hidden + i] = s;
+}
+// moe_late: adds what the CPU computed, and the outputs of `n` jobs in any order.
+extern "C" __global__ void moe_late(const float* __restrict__ cpu, const MoeJob* __restrict__ jobs,
+                                    const float* __restrict__ ys, float* __restrict__ out, int n, int hidden) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= hidden) return;
     float s = cpu[(size_t)t * hidden + i];
-    for (int k = start[t]; k < start[t + 1]; ++k) s += ys[(size_t)order[k] * hidden + i];
-    out[(size_t)t * hidden + i] = s;
+    for (int k = 0; k < n; ++k) if (jobs[k].t == t) s += ys[(size_t)k * hidden + i];
+    out[(size_t)t * hidden + i] += s;
 }
 // moe_act: g = silu(g) * u.
 extern "C" __global__ void moe_act(float* __restrict__ g, const float* __restrict__ u, int n) {
@@ -952,7 +1007,9 @@ struct Kernels {
     attn_gate: CudaFunction,
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
+    moe_route: CudaFunction,
     moe_sum: CudaFunction,
+    moe_late: CudaFunction,
     moe_act: CudaFunction,
     moe_add: CudaFunction,
     mtp_join: CudaFunction,
@@ -978,7 +1035,7 @@ struct Tile {
 }
 
 // SAFETY: plain numbers in C layout, the same as the kernel's struct.
-unsafe impl cudarc::driver::DeviceRepr for Tile {}
+unsafe impl DeviceRepr for Tile {}
 
 /// One block's work in the `gemm16` kernel. Addresses are in VRAM.
 #[repr(C)]
@@ -1000,7 +1057,47 @@ struct Tile16 {
 }
 
 // SAFETY: plain numbers in C layout, the same as the kernel's struct.
-unsafe impl cudarc::driver::DeviceRepr for Tile16 {}
+unsafe impl DeviceRepr for Tile16 {}
+
+/// What `moe_route` needs to know about a layer. Addresses are in VRAM.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoePlan {
+    shared: [u64; 3],
+    slots: u64,
+    slot_bytes: u64,
+    off: [u64; 3],
+    shared_ty: [i32; 3],
+    ty: [i32; 3],
+    experts: i32,
+    used: i32,
+    hidden: i32,
+    pad: i32,
+    slot: [i16; 256],
+}
+// SAFETY: plain numbers, laid out like the kernel's struct (64-bit fields first).
+unsafe impl DeviceRepr for MoePlan {}
+
+/// One matrix job of `moe_gate_up` and `moe_down`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MoeJob {
+    w: [u64; 3],
+    t: i32,
+    weight: f32,
+    ty: [i32; 3],
+    pad: i32,
+}
+// SAFETY: plain numbers, laid out like the kernel's struct (64-bit fields first).
+unsafe impl DeviceRepr for MoeJob {}
+
+/// Where the GPU leaves what the CPU needs of an expert layer.
+struct Mail {
+    stream: Arc<CudaStream>,
+    /// Pairs of an expert's number and its weight's bits.
+    picks: PinnedHostSlice<u32>,
+    inputs: PinnedHostSlice<f32>,
+}
 
 /// Rows of inputs as 16-bit values, and what each row was divided by.
 struct Halves {
@@ -1199,8 +1296,7 @@ pub struct Qwen4Gpu {
     undo: Option<drafts::Undo>,
     /// The last tokens, as many as the longest n-gram looks back.
     recent: Vec<u32>,
-    /// Weights of each layer's shared expert gate.
-    shared_gates: Vec<Vec<f32>>,
+    mail: Mutex<Mail>,
     /// Room for two rounds of experts that are in VRAM for one call only.
     ring: Mutex<[CudaSlice<u8>; 2]>,
     pos: usize,
@@ -1256,7 +1352,9 @@ impl Qwen4Gpu {
             attn_gate: f("attn_gate")?,
             ple_gate: f("ple_gate")?,
             ple_conv: f("ple_conv")?,
+            moe_route: f("moe_route")?,
             moe_sum: f("moe_sum")?,
+            moe_late: f("moe_late")?,
             moe_act: f("moe_act")?,
             moe_add: f("moe_add")?,
             mtp_join: f("mtp_join")?,
@@ -1293,13 +1391,16 @@ impl Qwen4Gpu {
             }),
             None => None,
         };
-        let mut shared_gates = Vec::new();
-        for (i, file) in files.iter().enumerate() {
-            let (t, b) = file.tensor_data(&format!("blk.{i}.ffn_gate_inp_shexp.weight"))?;
-            let mut w = vec![0.0; cfg.hidden];
-            row_to_f32(t.ty, b, w.len(), 0, &mut w)?;
-            shared_gates.push(w);
-        }
+        ensure!((cfg.n_expert_used..=256).contains(&cfg.n_expert), "the GPU picks from up to 256 experts per layer, not {}", cfg.n_expert);
+        let ctx = gpu.stream.context();
+        // Normal cached memory: the CPU reads it. SAFETY: read only after a copy fills it.
+        let mail = unsafe {
+            Mail {
+                stream: ctx.new_stream().map_err(cuda_err("making a stream for expert choices"))?,
+                picks: ctx.alloc_pinned_with_flags(GROUP_FROM * cfg.n_expert_used * 2, 0).map_err(cuda_err("pinning RAM for expert choices"))?,
+                inputs: ctx.alloc_pinned_with_flags(GROUP_FROM * cfg.hidden, 0).map_err(cuda_err("pinning RAM for expert inputs"))?,
+            }
+        };
 
         let mut attention = kind(LayerKind::Attention);
         if o.mtp.is_some() {
@@ -1334,7 +1435,7 @@ impl Qwen4Gpu {
         let kv = attention.into_iter().map(|i| (i, PagedKv::default())).collect();
         let least_free = gpu.mem_info()?.0.into();
         let mtp = o.mtp.map(|(file, _)| drafts::Mtp { file, last: None });
-        Ok(Self { gpu, file, cfg, q, k, kv, freqs, ngram, mtp, max_drafts, undo: None, recent, shared_gates, ring, pos: 0, context: o.context, share, experts_per_layer: experts, profile: o.profile, times: vec![], since: Instant::now(), least_free })
+        Ok(Self { gpu, file, cfg, q, k, kv, freqs, ngram, mtp, max_drafts, undo: None, recent, mail: Mutex::new(mail), ring, pos: 0, context: o.context, share, experts_per_layer: experts, profile: o.profile, times: vec![], since: Instant::now(), least_free })
     }
 
     pub fn pos(&self) -> usize {
@@ -2023,42 +2124,170 @@ impl Qwen4Gpu {
         Ok(())
     }
 
-    /// The experts' summed output. Those in VRAM run there, the rest on the CPU.
-    fn experts(&self, layer: usize, h: &CudaSlice<f32>, n: usize) -> Result<CudaSlice<f32>> {
-        let (hidden, c) = (self.cfg.hidden, &self.cfg);
-        let file = self.mtp.as_ref().filter(|_| layer == c.n_layers).map_or(self.file, |m| m.file);
-        let router = self.mul(&format!("blk.{layer}.ffn_gate_inp.weight"), h, n)?;
-        // The GPU has work queued: load experts for the last layer meanwhile.
-        self.gpu.flush_upkeep()?;
-        let split = |v: Vec<f32>, dim: usize| v.chunks_exact(dim).map(<[f32]>::to_vec).collect::<Vec<_>>();
-        let xs = split(self.fetch(h)?, hidden);
-        ensure!(xs.iter().flatten().all(|v| v.is_finite()), "the experts' input has NaN or infinity");
-        let routes = top_experts(split(self.fetch(&router)?, c.n_expert), c.n_expert_used, true)?;
-        let shared: Vec<f32> = xs.iter().map(|x| sigmoid(x.iter().zip(&self.shared_gates[layer]).map(|(a, b)| a * b).sum())).collect();
-        let done = self.gpu.moe_core(layer, &xs, Some(h), &routes, &shared, &|r| experts_cpu(file, hidden, layer, &xs, r))?;
+    /// Queues `jobs`. Returns their outputs times their weights, a row each.
+    ///
+    /// # Safety
+    /// Jobs with an address must point to whole expert matrices of their types, in
+    /// VRAM until the kernels have run, and name tokens of `x`.
+    unsafe fn run_few(&self, jobs: &CudaSlice<MoeJob>, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let (hidden, ffn, n) = (self.cfg.hidden, self.cfg.expert_ffn, jobs.len());
+        let (hidden_i, ffn_i) = (hidden as i32, ffn as i32);
+        let mut h = self.gpu.scratch(n * ffn, "expert gates")?;
+        let mut y = self.gpu.scratch(n * hidden, "expert outputs")?;
+        let mut l = self.gpu.stream.launch_builder(&self.gpu.moe_gate_up);
+        l.arg(jobs).arg(x).arg(&mut h).arg(&ffn_i).arg(&hidden_i);
+        l.launch(grid(ffn.div_ceil(8), n, 1)).map_err(cuda_err("launching moe_gate_up"))?;
+        let mut l = self.gpu.stream.launch_builder(&self.gpu.moe_down);
+        l.arg(jobs).arg(&h).arg(&mut y).arg(&ffn_i).arg(&hidden_i);
+        l.launch(grid(hidden.div_ceil(8), n, 1)).map_err(cuda_err("launching moe_down"))?;
+        Ok(y)
+    }
 
+    /// The experts' summed output for few tokens. The GPU picks the experts and starts
+    /// those in VRAM. The CPU hears of the picks meanwhile, and sees to the rest.
+    fn experts(&self, layer: usize, h: &CudaSlice<f32>, n: usize) -> Result<CudaSlice<f32>> {
+        let (hidden, c, s) = (self.cfg.hidden, &self.cfg, &self.gpu.stream);
+        let (used, hidden_i) = (c.n_expert_used, hidden as i32);
+        ensure!(n <= GROUP_FROM && h.len() == n * hidden, "{} expert inputs for {n} tokens", h.len());
+        let file = self.mtp.as_ref().filter(|_| layer == c.n_layers).map_or(self.file, |m| m.file);
+        let name = |s: &str| format!("blk.{layer}.{s}.weight");
+        let scores = self.mul(&name("ffn_gate_inp"), h, n)?;
+        ensure!(scores.len() == n * c.n_expert, "layer {layer}: {} expert scores for {n} tokens", scores.len());
+
+        let mut guard = self.gpu.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))?;
+        let ec = guard.as_mut().context("the expert cache was never enabled")?;
+        if ec.pending.as_ref().is_some_and(|p| p.0 == layer) {
+            // This layer's slots are about to change.
+            self.gpu.run_pending(ec)?;
+        }
+        if let Some(loaded) = ec.loaded.get(layer).and_then(Option::as_ref) {
+            s.wait(loaded).map_err(cuda_err("waiting for the layer's last expert"))?;
+        }
+        let parts = ec.parts[layer];
+        let mut plan = MoePlan {
+            shared: [0; 3],
+            slots: ec.arena_at + (layer * ec.slots * ec.slot_bytes) as u64,
+            slot_bytes: ec.slot_bytes as u64,
+            off: parts.map(|p| p.0 as u64),
+            shared_ty: [0; 3],
+            ty: [0; 3],
+            experts: c.n_expert as i32,
+            used: used as i32,
+            hidden: hidden_i,
+            pad: 0,
+            slot: [-1; 256],
+        };
+        plan.slot.iter_mut().zip(&ec.map[layer]).for_each(|(to, slot)| *to = *slot as i16);
+        for (k, part) in ["gate", "up", "down"].iter().enumerate() {
+            let (d, t) = self.gpu.resident(&name(&format!("ffn_{part}_shexp")))?;
+            // Weights never move or change, so nothing needs to wait for them.
+            (plan.shared[k], plan.shared_ty[k], plan.ty[k]) = (d.device_ptr(s).0, super::job_type(t.ty)?, super::job_type(parts[k].2)?);
+        }
+        let per = used + 1;
+        // SAFETY: moe_route writes every job and every pick.
+        let mut jobs = unsafe { s.alloc::<MoeJob>(n * per) }.map_err(cuda_err("allocating expert jobs"))?;
+        let mut picks = unsafe { s.alloc::<u32>(n * used * 2) }.map_err(cuda_err("allocating expert picks"))?;
+        let mut l = s.launch_builder(&self.k.moe_route);
+        l.arg(&scores).arg(h).arg(self.vector(&name("ffn_gate_inp_shexp"), hidden)?).arg(&mut jobs).arg(&mut picks).arg(&plan);
+        // SAFETY: scores holds n * experts values, h n * hidden and the gate `hidden`; there
+        // are `per` jobs and `used` picks of two numbers for each token.
+        unsafe { l.launch(grid(n, 1, 1)) }.map_err(cuda_err("launching moe_route"))?;
+
+        // The copies wait for moe_route only, not for the experts.
+        let mut mail = self.mail.lock().map_err(|_| anyhow!("expert mail lock poisoned"))?;
+        let Mail { stream, picks: picks_in, inputs } = &mut *mail;
+        deliver(stream, &picks, picks_in).context("copying the expert picks")?;
+        deliver(stream, h, inputs).context("copying the expert inputs")?;
+
+        // SAFETY: the plan's addresses are whole matrices of the shared expert and of
+        // cached ones; the cache changes no slot of this layer before `read`.
+        let ys = unsafe { self.run_few(&jobs, h) }?;
+        let mut out = self.gpu.scratch(n * hidden, "expert sums")?;
+        let per_i = per as i32;
+        let mut l = s.launch_builder(&self.k.moe_sum);
+        l.arg(&jobs).arg(&ys).arg(&mut out).arg(&per_i).arg(&hidden_i);
+        // SAFETY: ys holds a row for each of the n * per jobs, out n rows.
+        unsafe { l.launch(grid(hidden.div_ceil(256), n, 1)) }.map_err(cuda_err("launching moe_sum"))?;
+        if ec.read.len() <= layer {
+            ec.read.resize_with(layer + 1, || None);
+        }
+        ec.read[layer] = Some(s.record_event(None).map_err(cuda_err("recording the expert kernels"))?);
+
+        // The GPU has work queued: load experts for the last layer meanwhile.
+        self.gpu.run_pending(ec)?;
+        stream.synchronize().map_err(cuda_err("waiting for the expert picks"))?;
+        let picked = &picks_in.as_slice().map_err(cuda_err("reading the expert picks"))?[..n * used * 2];
+        let routes: Vec<Vec<(u32, f32)>> = picked.chunks_exact(used * 2).map(|r| r.chunks_exact(2).map(|p| (p[0], f32::from_bits(p[1]))).collect()).collect();
+        ensure!(routes.iter().flatten().all(|&(e, w)| (e as usize) < c.n_expert && w.is_finite()), "the expert choice has NaN or infinity");
+        super::route_trace(layer, &routes).with_context(|| format!("layer {layer}: writing the route trace"))?;
+        let used_now: Vec<usize> = routes.iter().flatten().map(|r| r.0 as usize).collect();
+        ec.count_uses(layer, n, &used_now);
+        // Each missed expert with its tokens.
+        let mut missing: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = Default::default();
+        for (t, r) in routes.iter().enumerate() {
+            for &(e, w) in r.iter().filter(|r| ec.map[layer][r.0 as usize] < 0) {
+                missing.entry(e as usize).or_default().push((t, w));
+            }
+        }
+        let missed: Vec<usize> = used_now.iter().copied().filter(|e| missing.contains_key(e)).collect();
+        ec.misses += missed.len() as u64;
+        ec.hits += (used_now.len() - missed.len()) as u64;
+        let mut cpu_only = vec![];
+        if !missing.is_empty() {
+            // The card takes some of them, if copying those lets both finish sooner.
+            let mut late: Vec<MoeJob> = vec![];
+            let mut held = None;
+            if let Some(split) = ec.split.as_mut() {
+                let users: Vec<_> = missing.iter().map(|(&e, u)| (e, u.len())).collect();
+                let chosen = split.choose(layer, &users);
+                if !chosen.is_empty() {
+                    split.fill_ring(layer, &chosen, &parts, ec.slot_bytes, &self.gpu.copy_stream)?;
+                    // Asking for the ring on this stream makes it wait for the copies.
+                    let (ring, guard) = split.ring.device_ptr(s);
+                    held = Some(guard);
+                    for (i, e) in chosen.iter().enumerate() {
+                        let w = plan.off.map(|off| ring + (i * ec.slot_bytes) as u64 + off);
+                        late.extend(missing.remove(e).unwrap_or_default().into_iter().map(|(t, weight)| MoeJob { w, t: t as i32, weight, ty: plan.ty, pad: 0 }));
+                    }
+                }
+            }
+            let late_n = late.len() as i32;
+            if late.is_empty() {
+                late.push(MoeJob::default());
+            }
+            let late = s.clone_htod(&late).map_err(cuda_err("copying the late expert jobs"))?;
+            // SAFETY: the jobs' matrices are in the ring, which `held` keeps until the
+            // kernels have run. A job without an address does nothing.
+            let ys = if late_n > 0 { unsafe { self.run_few(&late, h) }? } else { self.gpu.scratch(hidden, "expert outputs")? };
+            drop(held);
+
+            let mut routes = vec![vec![]; n];
+            missing.iter().for_each(|(&e, users)| users.iter().for_each(|&(t, w)| routes[t].push((e as u32, w))));
+            cpu_only.extend(missing.keys().copied());
+            let sums = if missing.is_empty() {
+                vec![0.0; n * hidden]
+            } else {
+                let xs: Vec<Vec<f32>> = inputs.as_slice().map_err(cuda_err("reading the expert inputs"))?[..n * hidden].chunks_exact(hidden).map(<[f32]>::to_vec).collect();
+                ensure!(xs.iter().flatten().all(|v| v.is_finite()), "the experts' input has NaN or infinity");
+                let t_cpu = Instant::now();
+                let sums = experts_cpu(file, hidden, layer, &xs, &routes).with_context(|| format!("layer {layer} CPU experts"))?;
+                if let Some(split) = ec.split.as_mut() {
+                    split.learn(routes.iter().map(Vec::len).sum(), t_cpu.elapsed());
+                }
+                sums.concat()
+            };
+            ensure!(sums.len() == n * hidden, "the CPU experts gave {} values", sums.len());
+            let sums = self.send(&sums)?;
+            let mut l = s.launch_builder(&self.k.moe_late);
+            l.arg(&sums).arg(&late).arg(&ys).arg(&mut out).arg(&late_n).arg(&hidden_i);
+            // SAFETY: sums and out hold n rows, ys one for each of the late_n jobs.
+            unsafe { l.launch(grid(hidden.div_ceil(256), n, 1)) }.map_err(cuda_err("launching moe_late"))?;
+        }
+        ec.pending = Some((layer, missed, used_now, cpu_only));
         if self.profile {
             // The most memory is in use here: the experts' inputs and outputs are all held.
             self.least_free.set(self.least_free.get().min(self.gpu.mem_info()?.0));
         }
-        // Which jobs belong to each token.
-        let mut start = vec![0i32; n + 1];
-        done.job_tokens.iter().for_each(|&t| start[t + 1] += 1);
-        (0..n).for_each(|t| start[t + 1] += start[t]);
-        let mut order: Vec<i32> = (0..done.job_tokens.len() as i32).collect();
-        order.sort_by_key(|&j| done.job_tokens[j as usize]);
-        let s = &self.gpu.stream;
-        let copy = |v: &[i32]| s.clone_htod(v).map_err(cuda_err("copying the expert job lists"));
-        let (order, start) = (copy(&order)?, copy(&start)?);
-        let cpu = self.send(&done.out.concat())?;
-        ensure!(cpu.len() == n * hidden, "the CPU experts gave {} values", cpu.len());
-        let mut out = self.gpu.scratch(n * hidden, "expert sums")?;
-        let hidden_i = hidden as i32;
-        let mut l = s.launch_builder(&self.k.moe_sum);
-        l.arg(&cpu).arg(&done.yd).arg(&order).arg(&start).arg(&mut out).arg(&hidden_i);
-        // SAFETY: cpu and out hold n * hidden values, yd one row per job, order each
-        // job once, start n + 1 bounds within it.
-        unsafe { l.launch(grid(hidden.div_ceil(256), n, 1)) }.map_err(cuda_err("launching moe_sum"))?;
         Ok(out)
     }
 
@@ -2501,6 +2730,15 @@ fn page_bytes(nkv: usize, block_key: usize) -> usize {
 /// Where a page's block keys start.
 fn block_keys_at(nkv: usize) -> usize {
     2 * PAGE_TOKENS * nkv * (HEAD + HEAD / 32 * 2)
+}
+
+/// Queues a copy of `from` to the start of `to`, which may be read once `stream` is done.
+fn deliver<T: DeviceRepr + ValidAsZeroBits>(stream: &Arc<CudaStream>, from: &CudaSlice<T>, to: &mut PinnedHostSlice<T>) -> Result<()> {
+    let (len, room) = (from.len(), to.len());
+    let to = to.as_mut_slice().map_err(cuda_err("waiting for pinned RAM"))?.get_mut(..len).with_context(|| format!("{len} values don't fit in {room}"))?;
+    let (at, _guard) = from.device_ptr(stream);
+    // SAFETY: both sides hold `len` values, and the pinned RAM lives as long as the model.
+    unsafe { cudarc::driver::result::memcpy_dtoh_async(to, at, stream.cu_stream()) }.map_err(cuda_err("queueing a copy to RAM"))
 }
 
 /// Copies a tensor to VRAM in a format the kernels read: BF16 matrices as Q8_0,

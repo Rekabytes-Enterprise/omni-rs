@@ -358,7 +358,7 @@ Three prompts in one chat (code, an explanation, a story; 300 tokens each at mos
 Runs differ by about 5%. Through the server: code 59, an explanation 49, a short Malay answer 39, and 46 after a prompt
 of 30,402 tokens, which it read at 569 tokens/s.
 
-Open: expert choice on the card, checkpoints inside long prompts, and expert prediction.
+Open: checkpoints inside long prompts, and expert prediction.
 
 PCIe copies ran at about 7.6 GB/s on 2026-12-28, against 25 GB/s before. The card's IOMMU group is back on `DMA-FQ`
 since the restart. What this costs in tokens/s hasn't been measured.
@@ -392,6 +392,14 @@ writing, still use the exact products.
 
 Of the 9.5 s that are left, copying experts over the slow link takes about half. Groups of 8,192 tokens would halve that,
 but don't fit without 2 or 3 fewer cached experts per layer.
+
+**The card picks experts itself** (2026-12-29, up to 63 tokens at once). `moe_route` chooses each token's experts, looks
+up which are in VRAM and writes the jobs, so those start without the CPU. The CPU gets the picks and inputs on a stream of
+its own and only sees to the missing experts. Loading an expert for one layer no longer holds up the others.
+
+Five prompts in one chat, two runs each, alternating: 51.8 and 52.1 tokens/s, where the version before wrote 50.4 both
+times. In 27 s of writing the CPU computes missing experts for 9 s, and the CPU waits for the card's picks for 7 s. Queueing whole
+passes ahead was not built: four of five layers miss at least one expert, so the card has to wait for the CPU there anyway.
 
 ## Phase 6 results
 
