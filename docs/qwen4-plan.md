@@ -436,5 +436,11 @@ Checked through the server, at a limit of 131,072 tokens:
 
 The process used at most 17.7 GB of RAM, and the card reached 74 C and 116 W.
 
-Known limits: answers always take the most likely token (`temperature` is ignored), and now and then a word is written
-twice. Images aren't supported.
+Known limits: images aren't supported.
+
+**Choosing words** (2026-12-29). `temperature` works, capped at 0.7 and drawing from the likeliest 95%. Without the cut-off,
+about 1,800 words at 0.7 had one slip into another script. At 1 there were many, and a few even with the cut-off.
+
+Doubled words, noted here on 2026-12-28, didn't turn up again in 2,700 new words. Of 7,277 tokens written with guesses, a second
+reading disagreed clearly (by more than 1.0) on 24. Replaying 1,889 tokens without guesses gave as many such cases, so
+they come from rounding at close calls, not from guessing ahead.

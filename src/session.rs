@@ -185,6 +185,41 @@ pub struct Step {
     pub stop_fed: bool,
 }
 
+/// Chooses the next token: the most likely one at temperature 0, else a random
+/// one by its probability.
+#[derive(Debug, Clone, Copy, Default)]
+struct Picker {
+    temperature: f32,
+    /// Where the random numbers are (splitmix64).
+    state: u64,
+}
+
+impl Picker {
+    fn new(temperature: f32) -> Self {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        Self { temperature, state: t }
+    }
+
+    fn pick(&mut self, logits: &[f32]) -> Result<u32> {
+        if self.temperature <= 0.0 {
+            return Ok(argmax(logits) as u32);
+        }
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        Ok(crate::ops::sample(logits, self.temperature, (z >> 11) as f64 / (1u64 << 53) as f64)? as u32)
+    }
+}
+
+/// Scores that leave no choice but `token`: it's already chosen.
+fn only(token: u32) -> Vec<f32> {
+    let mut scores = vec![f32::NEG_INFINITY; token as usize + 1];
+    scores[token as usize] = 0.0;
+    scores
+}
+
 /// Drafting settings for a session.
 #[derive(Debug, Clone, Copy)]
 pub struct DraftConfig {
@@ -215,6 +250,7 @@ pub struct Session<'m, 'a> {
     pace: Pace,
     /// Current lookup guess length (adapts between 1 and cfg.lookup).
     lookup_len: usize,
+    picker: Picker,
 }
 
 impl<'m, 'a> Session<'m, 'a> {
@@ -238,7 +274,13 @@ impl<'m, 'a> Session<'m, 'a> {
             lookup_stats: Adapt::new(cfg.lookup_min),
             pace: Pace::default(),
             lookup_len: cfg.lookup.min(2),
+            picker: Picker::default(),
         })
+    }
+
+    /// How freely the next answer is written: 0 always takes the most likely token.
+    pub fn set_temperature(&mut self, temperature: f32) {
+        self.picker = Picker::new(temperature);
     }
 
     pub fn pos(&self) -> usize {
@@ -349,6 +391,7 @@ impl<'m, 'a> Session<'m, 'a> {
             lookup_stats: self.lookup_stats,
             pace: self.pace.clone(),
             lookup_len: self.lookup_len,
+            picker: self.picker,
         }
     }
 
@@ -452,7 +495,7 @@ impl<'m, 'a> Session<'m, 'a> {
     /// many tokens this step may produce (at least 1).
     pub fn next(&mut self, stop: &[u32], max_new: usize) -> Result<Step> {
         let logits = self.logits.as_ref().context("next() before any text was fed")?;
-        let t0 = argmax(logits) as u32;
+        let t0 = self.picker.pick(logits)?;
         if stop.contains(&t0) {
             return Ok(Step { tokens: vec![], stopped: true, stop_fed: false });
         }
@@ -520,7 +563,14 @@ impl<'m, 'a> Session<'m, 'a> {
         }
         let guessing = start.elapsed();
         let drafts = &toks[1..];
-        let best = device.run_drafts(id, p, &toks).with_context(|| format!("verifying {} draft token(s) at position {p}", drafts.len()))?;
+        let best = if self.picker.temperature > 0.0 {
+            // A guess stays when the draw gives the same token, so guessing doesn't change the odds.
+            let picker = &mut self.picker;
+            device.run_drafts_with(id, p, &toks, &mut |scores| picker.pick(scores))
+        } else {
+            device.run_drafts(id, p, &toks)
+        };
+        let best = best.with_context(|| format!("verifying {} draft token(s) at position {p}", drafts.len()))?;
         ensure!(best.len() == toks.len(), "verification returned {} choices for {} tokens", best.len(), toks.len());
         let (j, stopped) = accepted(drafts, &best, stop);
         if j < drafts.len() {
@@ -536,10 +586,7 @@ impl<'m, 'a> Session<'m, 'a> {
         toks.truncate(j + 1);
         self.st.pos += toks.len();
         self.history.extend_from_slice(&toks);
-        // Only the best token is known, so the scores say no more than that.
-        let mut scores = vec![0.0; best[j] as usize + 1];
-        scores[best[j] as usize] = 1.0;
-        self.logits = Some(scores);
+        self.logits = Some(only(best[j]));
         self.check_sync()?;
         if stopped {
             toks.pop();
@@ -596,7 +643,7 @@ impl<'m, 'a> Session<'m, 'a> {
         let ls = self.m.logits_batch(&hs)?;
         ensure!(hs.len() == toks.len() && ls.len() == toks.len(), "verification returned {} hidden states and {} logits for {} tokens", hs.len(), ls.len(), toks.len());
 
-        let best: Vec<u32> = ls[..drafts.len()].iter().map(|l| argmax(l) as u32).collect();
+        let best = ls[..drafts.len()].iter().map(|l| self.picker.pick(l)).collect::<Result<Vec<u32>>>()?;
         let (j, hit_stop) = accepted(drafts, &best, stop);
         let kept = &toks[..=j];
         if j < drafts.len() {
@@ -622,7 +669,12 @@ impl<'m, 'a> Session<'m, 'a> {
         }
         self.history.extend_from_slice(kept);
         self.h_last = Some(hs[j].clone());
-        self.logits = Some(ls.into_iter().nth(j).ok_or_else(|| anyhow!("missing logits for position {j}"))?);
+        // After a rejected draft the next token is the one drawn instead.
+        let drawn = best.get(j).filter(|_| self.picker.temperature > 0.0 && !hit_stop);
+        self.logits = Some(match drawn {
+            Some(&t) => only(t),
+            None => ls.into_iter().nth(j).ok_or_else(|| anyhow!("missing logits for position {j}"))?,
+        });
         self.check_sync()?;
 
         let mut tokens = kept.to_vec();

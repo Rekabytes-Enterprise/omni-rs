@@ -151,6 +151,18 @@ impl Qwen4Gpu {
         Ok(best)
     }
 
+    /// `check` with `pick` choosing each next token from the scores.
+    pub(super) fn check_with(&mut self, tokens: &[u32], pick: &mut dyn FnMut(&[f32]) -> Result<u32>) -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        self.run_undoable(tokens, &mut |m, scores, _| {
+            for row in m.fetch(scores)?.chunks_exact(m.cfg.vocab) {
+                out.push(pick(row)?);
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     pub(super) fn run_undoable(&mut self, tokens: &[u32], take: &mut dyn FnMut(&Self, &CudaSlice<f32>, usize) -> Result<()>) -> Result<()> {
         ensure!(tokens.len() <= self.max_drafts + 1, "{} tokens to check, room for {}", tokens.len(), self.max_drafts + 1);
         let past = self.ngram.as_ref().map(|g| g.past.try_clone()).transpose().map_err(cuda_err("keeping the n-gram history"))?;

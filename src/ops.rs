@@ -4,7 +4,7 @@
 //! rows of `cols` values each, and `matvec` computes out[r] = sum_c W[r][c] * x[c].
 //! Q8_0 products go to the SIMD kernels in `q8`.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use half::{bf16, f16};
 
 use crate::gguf::GgmlType;
@@ -207,6 +207,37 @@ pub fn argmax(x: &[f32]) -> usize {
     x.iter().enumerate().fold((0, f32::NEG_INFINITY), |m, (i, &v)| if v > m.1 { (i, v) } else { m }).0
 }
 
+/// How much of the probability `sample` draws from. The rest is spread over many
+/// unlikely tokens, which put foreign characters into the text.
+const LIKELY: f64 = 0.95;
+
+/// Draws a token by its probability at `temperature` (above 0), from the likeliest
+/// ones that make up `LIKELY` together. `u` is a random number from 0 up to 1.
+pub fn sample(logits: &[f32], temperature: f32, u: f64) -> Result<usize> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    ensure!(max.is_finite() && temperature > 0.0 && !logits.iter().any(|v| v.is_nan()), "can't draw a token: the scores or the temperature are not usable");
+    let weights = logits.iter().map(|&v| ((v - max) as f64 / temperature as f64).exp());
+    let all: f64 = weights.clone().sum();
+    // Tokens this unlikely are never needed; leaving them out makes sorting quick.
+    let mut top: Vec<(f64, usize)> = weights.enumerate().map(|(i, w)| (w, i)).filter(|w| w.0 > 1e-7 * all).collect();
+    top.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut sum = 0.0;
+    let mut n = 0;
+    while n < top.len() && sum < LIKELY * all {
+        sum += top[n].0;
+        n += 1;
+    }
+    let mut left = u * sum;
+    for &(w, i) in &top[..n] {
+        left -= w;
+        if left < 0.0 {
+            return Ok(i);
+        }
+    }
+    // Rounding can leave a rest at the very end.
+    Ok(argmax(logits))
+}
+
 /// The most likely token and its probability.
 pub fn top_prob(logits: &[f32]) -> (u32, f32) {
     let i = argmax(logits);
@@ -231,6 +262,28 @@ pub(crate) fn quantize_q8_0(x: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_are_drawn_by_their_odds() {
+        // Odds of 50, 30, 16, 3 and 1%: the first three make up 96%.
+        let odds = [0.03f64, 0.5, 0.01, 0.16, 0.3];
+        let logits: Vec<f32> = odds.iter().map(|p| p.ln() as f32).collect();
+        let mut n = [0usize; 5];
+        (0..100_000).for_each(|i| n[sample(&logits, 1.0, i as f64 / 1e5).unwrap()] += 1);
+        for (n, want) in n.iter().zip([0.0, 0.5 / 0.96, 0.0, 0.16 / 0.96, 0.3 / 0.96]) {
+            assert!((*n as f64 / 1e5 - want).abs() < 1e-4, "{n}, expected {want}");
+        }
+        // At half the temperature the odds are squared: 25, 9 and 2.56 of 36.66 are needed for 95%.
+        let mut n = [0usize; 5];
+        (0..100_000).for_each(|i| n[sample(&logits, 0.5, i as f64 / 1e5).unwrap()] += 1);
+        for (n, want) in n.iter().zip([0.0, 25.0 / 36.56, 0.0, 2.56 / 36.56, 9.0 / 36.56]) {
+            assert!((*n as f64 / 1e5 - want).abs() < 1e-4, "{n}, expected {want}");
+        }
+        assert_eq!(sample(&logits, 1e-3, 0.999999).unwrap(), 1);
+        assert_eq!(sample(&[f32::NEG_INFINITY, 0.0], 2.0, 0.0).unwrap(), 1);
+        assert!(sample(&[1.0, f32::NAN], 1.0, 0.5).is_err());
+        assert!(sample(&[f32::INFINITY], 1.0, 0.5).is_err());
+    }
 
     fn close(a: f32, b: f32, tol: f32) -> bool {
         (a - b).abs() <= tol * (1.0 + b.abs())

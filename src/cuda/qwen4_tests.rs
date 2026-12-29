@@ -758,6 +758,24 @@ fn chats_go_back_to_save_points() {
     assert!(host.unpark_at(6, &branch, &marks[3].1).is_err());
 }
 
+/// Choosing from the scores in RAM gives the same tokens as choosing on the GPU, and can be undone.
+#[test]
+fn tokens_can_be_chosen_from_scores() {
+    let Some(g) = gpu_mtp(16) else { return };
+    let host = Hosted::new(g);
+    let t = [5u32, 9, 100];
+    for seq in [1, 2] {
+        host.run_model(seq, 0, &[1, 2, 3, 4]).unwrap();
+        let got = if seq == 1 { host.run_drafts(seq, 4, &t) } else { host.run_drafts_with(seq, 4, &t, &mut |s| Ok(crate::ops::argmax(s) as u32)) }.unwrap();
+        host.rollback_kv(seq, 5).unwrap();
+        let after = host.run_model(seq, 5, &[7]).unwrap();
+        host.run_model(9, 0, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(got, host.run_drafts(9, 4, &t).unwrap());
+        host.rollback_kv(9, 5).unwrap();
+        assert_eq!(after, host.run_model(9, 5, &[7]).unwrap());
+    }
+}
+
 /// The MTP block on the CPU, for tokens given with the streams before them.
 /// Returns its streams and its scores for the last one.
 fn reference_guess(r: &Reference, st: &mut crate::reference::LayerState, pos: usize, tokens: &[u32], before: &Rows) -> (Rows, Rows) {

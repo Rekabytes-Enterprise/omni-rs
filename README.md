@@ -483,7 +483,10 @@ How it works:
   `chat_template_kwargs.enable_thinking`, `enable_thinking`, or a
   `reasoning_effort` other than `none`. Qwen4 has three levels, `low`, `high` and `xhigh`, and uses `high` when the
   request names none.
-- **Sampling** is greedy. `temperature` and `top_p` are ignored.
+- **Sampling.** At `temperature` 0, or without one, the most likely token is
+  taken every time. Above 0 it's drawn from the likeliest tokens that make up 95%
+  together. Values from 0.7 to 2 count as 0.7, because higher ones mix other
+  languages into the text. `top_p` is ignored.
 - While a model loads or a long prompt is read, the stream sends SSE comments
   (`: loading the model`, `: reading prompt 512/4000`) to keep the connection
   alive.

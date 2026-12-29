@@ -227,6 +227,10 @@ pub trait Accel: Sync {
     fn run_drafts(&self, _seq: u64, _pos0: usize, _tokens: &[u32]) -> Result<Vec<u32>> {
         bail!("this device doesn't run whole models")
     }
+    /// Like `run_drafts`, but `pick` chooses the next token from the scores after each token.
+    fn run_drafts_with(&self, _seq: u64, _pos0: usize, _tokens: &[u32], _pick: &mut dyn FnMut(&[f32]) -> Result<u32>) -> Result<Vec<u32>> {
+        bail!("this device doesn't run whole models")
+    }
     /// Starts a resident pass: the device keeps these hidden states between
     /// layers (norms, DeltaNet and residual adds run there). `None` when the
     /// device can't run one; then the model uses the per-layer path.

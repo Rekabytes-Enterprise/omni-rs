@@ -2637,6 +2637,10 @@ impl Accel for Hosted {
         self.with(seq, pos0, |m| m.check(tokens))
     }
 
+    fn run_drafts_with(&self, seq: u64, pos0: usize, tokens: &[u32], pick: &mut dyn FnMut(&[f32]) -> Result<u32>) -> Result<Vec<u32>> {
+        self.with(seq, pos0, |m| m.check_with(tokens, pick))
+    }
+
     fn rollback_kv(&self, seq: u64, len: usize) -> Result<()> {
         let pos = self.lock()?.1.pos;
         self.with(seq, pos, |m| m.undo(len))

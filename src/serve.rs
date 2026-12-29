@@ -39,6 +39,9 @@ use crate::{open_static, ram_report, save_hot, setup_gpu, stop_tokens, ExpArgs, 
 const FEED_STEP: usize = 512;
 /// The same for Qwen4, which reads prompts in groups of this size.
 const FEED_STEP_QWEN4: usize = 4096;
+/// Higher temperatures count as this one: many clients ask for 1 by default, and
+/// from there on the model mixes other languages into Malay text.
+const MAX_TEMPERATURE: f32 = 0.7;
 /// Largest request body accepted.
 const MAX_BODY: usize = 64 << 20;
 /// Answers remembered for re-use (see `chat::signature`).
@@ -66,6 +69,7 @@ struct Job {
     tools: Option<Vec<Value>>,
     effort: Effort,
     max_tokens: usize,
+    temperature: f32,
     events: Sender<Event>,
 }
 
@@ -1002,6 +1006,7 @@ fn run_job<'m, 'a>(
     }
 
     // Answer.
+    slot.sess.set_temperature(job.temperature);
     let t_gen = Instant::now();
     let mut parser = OutputParser::new(think);
     let mut generated = String::new();
@@ -1202,7 +1207,7 @@ fn handle(stream: TcpStream, sh: &Shared) -> Result<()> {
                 .map(|n| {
                     json!({
                         "id": n, "object": "model", "created": 0, "owned_by": "omni", "context_length": sh.ctx,
-                        "supported_parameters": ["tools", "tool_choice", "reasoning", "reasoning_effort", "max_tokens", "stream"],
+                        "supported_parameters": ["tools", "tool_choice", "reasoning", "reasoning_effort", "max_tokens", "temperature", "stream"],
                         "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] }
                     })
                 })
@@ -1277,6 +1282,13 @@ fn chat_completions(stream: &TcpStream, req: &Request, sh: &Shared) -> Result<()
         .map(|v| v as usize)
         .unwrap_or(sh.max_tokens)
         .max(1);
+    let temperature = match body.get("temperature").filter(|v| !v.is_null()) {
+        None => 0.0,
+        Some(v) => match v.as_f64().filter(|t| (0.0..=2.0).contains(t)) {
+            Some(t) => (t as f32).min(MAX_TEMPERATURE),
+            None => return send_json(stream, 400, &error_body("invalid_request_error", "temperature must be a number from 0 to 2")),
+        },
+    };
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = body.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
     // With one model any name is accepted; with several, the name picks one.
@@ -1295,7 +1307,7 @@ fn chat_completions(stream: &TcpStream, req: &Request, sh: &Shared) -> Result<()
     let model = requested.unwrap_or(&sh.names[0]).to_string();
 
     let (tx, rx) = channel();
-    let job = Job { model: index, messages, tools, effort, max_tokens, events: tx };
+    let job = Job { model: index, messages, tools, effort, max_tokens, temperature, events: tx };
     let sent = sh.jobs.lock().map_err(|_| anyhow::anyhow!("the job queue lock is poisoned"))?.send(job);
     if sent.is_err() {
         return send_json(stream, 503, &error_body("server_error", "the model worker has stopped; see the server log"));
