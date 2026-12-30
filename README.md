@@ -41,6 +41,7 @@ When a token needs an expert that isn't on the card, there are two ways to go on
 
 - Texts up to 131,072 tokens
 - Streaming, tool calls and three thinking levels
+- Several models on one port: each request picks one by name
 - Several chats, kept in RAM and saved to disk, so they're still there the next time the server starts
 - Copying ahead: rewriting a file from the chat is about twice as fast as writing new text
 - Save points in long texts, so a new question doesn't read the whole text again
@@ -58,6 +59,18 @@ cargo build --release --features cuda
 ```
 
 Then point any app that speaks the OpenAI API at `http://localhost:8090/v1`. All options are in [docs/server.md](docs/server.md).
+
+### Use several models
+
+Give each model a name, and list them all when you start the server:
+
+```sh
+./target/release/omni serve qwen4-35b=PATH/TO/FIRST.gguf my-model=PATH/TO/SECOND.gguf \
+  --port 8090 --gpu --threads 4 --vram-gb 8.2 --kv8 --ctx 131072 \
+  --mtp --mtp-depth 2 --stream-gb 8 --park-gb 2
+```
+
+The first one loads at the start. After that, the `model` name in each request picks the model. Only one is in memory at a time, so switching between two 33 GB models takes about 25 seconds. Each model needs its own folder, with its own `mtp-*.gguf` file.
 
 ## Limits
 

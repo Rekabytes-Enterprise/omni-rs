@@ -40,9 +40,9 @@ How it works:
   loads at start. A request for another model unloads the current one (GPU
   memory, pinned buffers and the file's RAM pages) and then loads the
   requested one, so memory use stays that of a single model. The swap takes
-  about 15 s, and the conversation is read again on the new model. If the new
-  model fails to load, the request gets the error and the previous model
-  loads again. A name the server doesn't have gets a 404 `model_not_found`.
+  about 25 s between two Qwen4-35B files, and the conversation is read again
+  on the new model. If the new model fails to load, the request gets the error
+  and the previous model loads again. A name the server doesn't have gets a 404 `model_not_found`.
 - **Model list for discovery.** `/v1/models` gives each model's
   `context_length`, `supported_parameters` (`tools`, `reasoning`, ...) and
   `architecture.input_modalities` (`text`), the fields OpenRouter's list uses.
