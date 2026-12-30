@@ -80,7 +80,14 @@ Four rewritten files came out word for word the same with and without it. New co
 
 ## What's next
 
-[roadmap.md](roadmap.md) has the ideas we haven't built.
+Two ideas for faster long chats. Neither is built, and the gains are estimates.
+
+| Idea | Why it could help | Risk |
+|---|---|---|
+| Keep the chat's memory in RAM | About 4 tokens/s at 128K, at most | More to copy for each token |
+| Store half of the chat's memory in 4 bits | About 4 more experts per layer at 128K | Quality on long texts isn't known |
+
+[roadmap.md](roadmap.md) has the larger goals.
 
 ## References
 

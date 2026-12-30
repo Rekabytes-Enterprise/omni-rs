@@ -1,24 +1,44 @@
+![Omni roadmap. Our goal: strong AI at home, on the PC you already have](images/roadmap-goal.png)
+
 # Roadmap
 
-What we want to do next, in no fixed order and without dates. To work on something here, open an issue first: [CONTRIBUTING.md](../CONTRIBUTING.md) has the steps.
+**Our goal: everyone can run a strong AI model at home, on the PC they already have.** No subscription, no data sent away, and no expensive graphics card.
 
-## Run on more PCs
+Omni already runs a 35B model on an 8 GB card. Here is where we want to take it. There are no dates, and the order can change.
 
-- **More NVIDIA cards.** Omni was tested on one card, the RTX 3060 Ti. Results from other cards are welcome, good or bad.
-- **Windows, through WSL 2.** Nobody has tried it yet. The open question is whether the card may still copy experts from RAM by itself, because WSL limits that kind of memory.
+![Four goals. Any graphics card: NVIDIA today, then AMD and Intel Arc. Windows: Linux today, then Windows itself. More models: one family today, then small and huge ones. Faster: long chats already work, then as fast as short ones](images/roadmap-goals.png)
 
-## Faster long chats
+## Any graphics card
 
-These are ideas, and the gains are estimates.
-
-| Idea | Why it could help | Risk |
+| | Now | Goal |
 |---|---|---|
-| Keep the chat's memory in RAM | About 4 tokens/s at 128K, at most | More to copy for each token |
-| Store half of the chat's memory in 4 bits | About 4 more experts per layer at 128K | Quality on long texts isn't known |
+| NVIDIA | Works, tested on one card | Tested on many, from 6 GB to 24 GB and more |
+| AMD | Not yet | The same models, at a good speed |
+| Intel Arc | Not yet | The same models, at a good speed |
+
+Omni's programs for the card are written for NVIDIA. AMD and Intel each need their own version, so this is the biggest job on the list.
+
+## Windows
+
+Omni should run on Windows itself, with an installer as simple as the one for Linux.
+
+## More models
+
+![A model for every PC. Old PC: smaller models, a goal. 8 GB card: a 35B model, works today. 24 GB card: far larger models, a goal](images/roadmap-models.png)
+
+- **More families.** Omni runs Qwen4 today. We want people to choose from several, and to install one with a single command.
+- **Bigger models for bigger cards.** Omni splits a model between the card, the RAM and the SSD. The same idea should let a 24 GB card run models far larger than 35B.
+- **Smaller models for smaller PCs.** A laptop or an old PC should have a good choice too.
+
+## Faster, on the same PC
+
+Long chats already work, and Omni reads only what is new in them. We want them to write as fast as short ones, and we want PCs with 16 GB of RAM to be fast enough for daily work.
 
 ## Done
 
 - **0.1.1:** a power limit for the card, an install guide and automatic checks for pull requests.
-- **0.1.0:** Qwen4-35B-A3B on an 8 GB card, texts up to 131,072 tokens, tool calls, thinking levels, pictures, several models on one port, and an installer.
+- **0.1.0:** Qwen4-35B-A3B on an 8 GB card, with long chats, tool calls, thinking levels, pictures, several models on one port, and an installer.
 
-[findings.md](findings.md) has what we tried on the way, and the ideas that didn't work.
+## Help us get there
+
+The easiest way to help is to run Omni on your card and tell us how it went, good or bad. If you know AMD, Intel or Windows, we'd love your help. [CONTRIBUTING.md](../CONTRIBUTING.md) has the steps.

@@ -91,7 +91,7 @@ The installer was also tested on a clean Ubuntu 22.04.
 
 ### Windows
 
-**Not tested yet.** Omni doesn't run on Windows itself. WSL 2, which runs Linux inside Windows, may work. You'd need 32 GB of RAM, because Windows alone can use 7 to 8 GB. WSL gets only half of the RAM unless you raise its limit, so set `memory=20GB` in `.wslconfig`.
+**Not tested yet.** Omni only runs on Linux for now. Windows alone can use 7 to 8 GB of RAM, so a Windows PC would need 32 GB.
 
 ## Install
 
@@ -118,10 +118,16 @@ omni start
 - [Server](docs/server.md): the options, several models, pictures, and how chats are kept
 - [Benchmark](docs/benchmark.md): the coding tests, speeds, scores and what failed
 - [What we learned](docs/findings.md): the measurements, and the ideas that didn't work
-- [Roadmap](docs/roadmap.md): what we want to do next
-- [docs/older-models.md](docs/older-models.md): the older models this engine started with
+- [Roadmap](docs/roadmap.md): where we want to take Omni
 - [Contributing](CONTRIBUTING.md): how to report a problem or send a change
 
 ## License
 
-Omni is free to use, change and share under the [MIT license with the Commons Clause](LICENSE). **You may not sell it.** That includes a paid product or paid hosting that is mostly Omni. The model has its own license, Apache 2.0.
+Omni is open source under the [MIT license](LICENSE). The model has its own license, Apache 2.0.
+
+| | |
+|---|---|
+| Copyright | © 2026 Rekabytes Enterprise |
+| Registration (SSM) | 202503277241 (IP0614333-M) |
+| Business | Registered in Malaysia under the Registration of Businesses Act 1956 |
+| Contact | [hello@rekabytes.com](mailto:hello@rekabytes.com) |

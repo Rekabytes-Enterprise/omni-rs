@@ -58,7 +58,7 @@ fn docs_match_the_settings() {
 #[test]
 fn readme_results_are_in_the_benchmark() {
     let (readme, benchmark) = (std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap(), read("docs/benchmark.md"));
-    let is_result = |l: &&str| l.starts_with('|') && (l.ends_with(" tokens/s |") || l.trim_end_matches(" |").rsplit("| ").next().is_some_and(|r| r.contains(" of ")));
+    let is_result = |l: &&str| l.starts_with('|') && (l.ends_with(" tokens/s |") || l.trim_end_matches(" |").rsplit("| ").next().is_some_and(|r| r.split_once(" of ").is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())));
     let rows: Vec<&str> = readme.lines().filter(is_result).collect();
     assert!(rows.len() > 12, "the README's results are missing");
     for row in rows {
