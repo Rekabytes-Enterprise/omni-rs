@@ -1383,15 +1383,20 @@ fn cuda_err<E: std::fmt::Debug>(what: impl std::fmt::Display) -> impl FnOnce(E) 
 
 /// Keeps freed buffers for the next kernels. By default the driver gives them back
 /// at every wait for the GPU, and reserving 16 MB again takes about 1 ms.
+/// What an earlier model in this process left in the pool is given back first:
+/// it would look like another program's memory when the next model is planned.
 fn keep_freed_memory(ctx: &CudaContext) -> std::result::Result<(), cudarc::driver::DriverError> {
     use cudarc::driver::sys;
     if !ctx.has_async_alloc() {
         return Ok(());
     }
     let (mut pool, mut keep) = (std::ptr::null_mut(), u64::MAX);
-    // SAFETY: the device is open, and the attribute is one u64 that the call only reads.
+    // SAFETY: the device is open, trimming leaves buffers in use alone, and the attribute is one u64 that the call only reads.
     unsafe {
         sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
+        // The pool only gives back buffers whose free the GPU has finished.
+        ctx.synchronize()?;
+        sys::cuMemPoolTrimTo(pool, 0).result()?;
         sys::cuMemPoolSetAttribute(pool, sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, (&raw mut keep).cast()).result()
     }
 }
