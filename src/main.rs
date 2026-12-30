@@ -18,9 +18,11 @@ use omni::chat::Effort;
 use omni::qwen4::{check_tensors, plan_memory, MemoryOptions, Qwen4Config, RAM_RESERVE, VRAM_RESERVE};
 
 mod serve;
+#[cfg(target_os = "linux")]
+mod setup;
 
 #[derive(Parser)]
-#[command(name = "omni", about = "Local LLM inference engine with CUDA kernels (GPU/CPU split)")]
+#[command(name = "omni", version, about = "Local LLM inference engine with CUDA kernels (GPU/CPU split)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -28,6 +30,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Check this PC, download the model and test it.
+    #[cfg(target_os = "linux")]
+    Setup(setup::SetupArgs),
+    /// Start the server with the model from `omni setup`, with options that fit this PC.
+    #[cfg(target_os = "linux")]
+    Start(setup::StartArgs),
     /// Print the model's metadata and config (reads the header only).
     Inspect {
         model: PathBuf,
@@ -430,7 +438,15 @@ impl ExpArgs {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().cmd {
+    run(Cli::parse().cmd)
+}
+
+fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
+        #[cfg(target_os = "linux")]
+        Cmd::Setup(a) => setup::setup(a),
+        #[cfg(target_os = "linux")]
+        Cmd::Start(a) => run(Cli::parse_from(setup::start(a)?).cmd),
         Cmd::Inspect { model, tensors } => inspect(&Header::read_path(&model)?, tensors),
         Cmd::Plan { model, vram_gb, ram_gb, kv8, gpu_layers, ctx, gpu_bw, ram_bw } => {
             let h = Header::read_path(&model)?;

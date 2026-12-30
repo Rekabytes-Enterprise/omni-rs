@@ -1,0 +1,18 @@
+# Builds and publishes a release when a version tag such as v0.1.0 is pushed.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must be the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: tools/build-release.sh release-files
+      - run: gh release create "$GITHUB_REF_NAME" release-files/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
