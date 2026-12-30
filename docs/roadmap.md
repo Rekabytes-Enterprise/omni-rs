@@ -18,6 +18,7 @@ These are ideas, and the gains are estimates.
 
 ## Done
 
+- **0.1.1:** a power limit for the card, an install guide and automatic checks for pull requests.
 - **0.1.0:** Qwen4-35B-A3B on an 8 GB card, texts up to 131,072 tokens, tool calls, thinking levels, pictures, several models on one port, and an installer.
 
 [findings.md](findings.md) has what we tried on the way, and the ideas that didn't work.

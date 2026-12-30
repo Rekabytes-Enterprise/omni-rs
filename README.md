@@ -74,7 +74,24 @@ The RAM that other programs leave free decides the speed. A desktop with a brows
 
 On the PC you work on, use 32 GB. With 16 GB, Omni fits better on a spare PC that does nothing else.
 
-**Windows:** Omni doesn't run on Windows itself. WSL 2, which runs Linux inside Windows, may work, but we haven't tested it. You'd need 32 GB of RAM, because Windows alone can use 7 to 8 GB. WSL gets only half of the RAM unless you raise its limit, so set `memory=20GB` in `.wslconfig`.
+### Tested on
+
+So far, Omni was tested on one PC:
+
+| | |
+|---|---|
+| Card | NVIDIA RTX 3060 Ti, 8 GB, driver 580, limited to 140 W |
+| Link to the card | PCIe 4.0 x16 |
+| CPU | Intel Core i7-11700, 8 cores |
+| RAM | 32 GB DDR4-3200, two sticks |
+| Disk | 512 GB NVMe SSD |
+| System | Ubuntu 26.04 LTS, no screen connected |
+
+The installer was also tested on a clean Ubuntu 22.04.
+
+### Windows
+
+**Not tested yet.** Omni doesn't run on Windows itself. WSL 2, which runs Linux inside Windows, may work. You'd need 32 GB of RAM, because Windows alone can use 7 to 8 GB. WSL gets only half of the RAM unless you raise its limit, so set `memory=20GB` in `.wslconfig`.
 
 ## Install
 
@@ -90,7 +107,7 @@ omni start
 
 ## Limits
 
-- Tested on one card, the RTX 3060 Ti, and on Linux only
+- Tested on [one PC](#tested-on), and on Linux only
 - One request at a time; others wait
 - PNG and JPEG pictures only, no video. A picture larger than about full HD is made smaller first
 - `temperature` stops at 0.7, because higher values mixed other languages into the text
