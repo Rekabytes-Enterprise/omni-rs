@@ -36,6 +36,7 @@ Long chats already work, and Omni reads only what is new in them. We want them t
 
 ## Done
 
+- **0.1.2:** the new roadmap and tidier docs.
 - **0.1.1:** a power limit for the card, an install guide and automatic checks for pull requests.
 - **0.1.0:** Qwen4-35B-A3B on an 8 GB card, with long chats, tool calls, thinking levels, pictures, several models on one port, and an installer.
 
