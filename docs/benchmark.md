@@ -77,6 +77,36 @@ These run without thinking, one try each.
 
 To run them again, start the server on port 8090 and use `eval/bench.py run LABEL`.
 
+## 3. Speed and long texts
+
+The speed depends on what the model writes, so compare only numbers from the same row.
+
+| | Result |
+|---|---:|
+| Writing, five short prompts | about 55 tokens/s |
+| Writing code, short chat | 63 tokens/s |
+| Writing code after 115,000 tokens | 55 tokens/s |
+| Rewriting a whole file | about 135 tokens/s |
+| Reading a 30,400-token text | 1,190 tokens/s |
+| Reading a 130,381-token text | 1,124 tokens/s |
+| Hidden facts found in that text | 5 of 5 |
+| Eight coding tasks solved, with thinking | 8 of 8 |
+| Eight coding tasks solved, without thinking | 7 of 8 |
+
+### Smaller PCs
+
+These ran on the same PC, with less memory allowed. The model wrote one short Python class, which goes faster than the coding tasks above.
+
+| | Writing one class |
+|---|---:|
+| 8 GB card, 19 GB of RAM free | about 70 tokens/s |
+| 6 GB card, 19 GB of RAM free | about 64 tokens/s |
+| 8 GB card, 19 GB of RAM free, a screen using 0.9 GB of the card | about 67 tokens/s |
+| 8 GB card, 12 GB of RAM free | 20 to 32 tokens/s |
+| 8 GB card, 8 GB of RAM free | about 15 tokens/s |
+
+A 4 GB card can't hold the model's fixed parts.
+
 ## What these numbers can't tell you
 
 - Each part of the database test ran once. Another run could score differently.

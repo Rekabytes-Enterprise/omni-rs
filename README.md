@@ -35,7 +35,7 @@ Send a screenshot, a chart or a page design with your question. In this test, Om
 
 ![Show it a screenshot: it finds the wrong line and writes the fix. A full HD screenshot takes 8 seconds to read, and the next question under 1 second](docs/images/pictures.png)
 
-Pictures need one more file, 0.6 GB. `omni setup` downloads it, and [Send pictures](#send-pictures) shows how to do it yourself.
+`omni setup` downloads the file this needs. [docs/server.md](docs/server.md#pictures) shows how apps send a picture.
 
 ## How it fits
 
@@ -55,13 +55,28 @@ When a token needs an expert that isn't on the card, there are two ways to go on
 - Copying ahead: rewriting a file from the chat is about twice as fast as writing new text
 - Save points in long texts, so a new question doesn't read the whole text again
 
+## What you need
+
+| | Minimum | Best |
+|---|---|---|
+| System | 64-bit Linux | 64-bit Linux |
+| Card | NVIDIA with 6 GB, driver 550 | NVIDIA with 8 GB or more |
+| RAM | 16 GB, with 12 GB free | 32 GB, with 19 GB free |
+| Free space | 40 GB, on an SSD | 40 GB, on a fast NVMe SSD |
+
+The RAM that other programs leave free decides the speed. A desktop with a browser can take 8 GB:
+
+| RAM in the PC | Other programs use | Left for Omni | Writing code |
+|---|---|---|---:|
+| 32 GB | up to 12 GB | 19 GB | about 70 tokens/s |
+| 16 GB | 4 GB, a server without a screen | 12 GB | 20 to 32 tokens/s |
+| 16 GB | 8 GB, a desktop | 8 GB | about 15 tokens/s |
+
+On the PC you work on, use 32 GB. With 16 GB, Omni fits better on a spare PC that does nothing else.
+
+**Windows:** Omni doesn't run on Windows itself. WSL 2, which runs Linux inside Windows, may work, but we haven't tested it. You'd need 32 GB of RAM, because Windows alone can use 7 to 8 GB. WSL gets only half of the RAM unless you raise its limit, so set `memory=20GB` in `.wslconfig`.
+
 ## Install
-
-You need a Linux PC with:
-
-- an NVIDIA card with 6 GB of memory or more, and driver 550 or newer
-- 16 GB of RAM or more; 32 GB is best
-- 40 GB of free space on an SSD
 
 ```sh
 curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh
@@ -69,55 +84,9 @@ omni setup
 omni start
 ```
 
-`omni setup` checks the PC, downloads the model (35 GB), tests it, and offers to add Omni to Pi and OpenCode. A download that stops goes on from the same place when you run it again. `omni start` picks the options that fit the PC. If the terminal can't find `omni`, open a new one.
+`omni setup` checks the PC, downloads the model (35 GB) and tests it. It can also limit the card's power, and add Omni to Pi and OpenCode. Any other app that speaks the OpenAI API can use `http://localhost:8090/v1`.
 
-Any other app that speaks the OpenAI API can use `http://localhost:8090/v1`. Only your own PC can connect. To let other devices in, set a key: `omni start --host 0.0.0.0 --api-key YOUR_KEY`.
-
-To update, run the first line again. Each version is on the [releases page](https://github.com/Rekabytes-Enterprise/omni-rs/releases).
-
-Smaller PCs work, but slower. This was measured on the same PC, with less memory allowed:
-
-| | Writing code |
-|---|---:|
-| 8 GB card, 32 GB RAM | about 70 tokens/s |
-| 6 GB card, 32 GB RAM | about 64 tokens/s |
-| 8 GB card, 16 GB RAM | 20 to 32 tokens/s |
-
-### Build it yourself
-
-You need Rust, an NVIDIA card, the CUDA toolkit and the [Q4_K_M model file](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF). For faster writing, put the matching `mtp-*.gguf` file in the same folder.
-
-```sh
-cargo build --release --features cuda
-
-./target/release/omni serve qwen4-35b=PATH/TO/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
-  --port 8090 --gpu --threads 4 --vram-gb 8.2 --kv8 --ctx 131072 \
-  --mtp --mtp-depth 2 --stream-gb 8 --park-gb 2
-```
-
-All options are in [docs/server.md](docs/server.md).
-
-### Send pictures
-
-`omni setup` turns this on. If you start the server yourself, download [`mmproj-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (0.6 GB) and add it:
-
-```sh
-  --images PATH/TO/mmproj-Qwen4-35B-A3B-Q8_0.gguf
-```
-
-Apps send pictures the way the OpenAI API does it, as an `image_url` with a `data:image/png;base64,...` address. A full HD screenshot takes 2,040 tokens and about 8 seconds to read. Questions after that don't read it again.
-
-### Use several models
-
-Give each model a name, and list them all when you start the server:
-
-```sh
-./target/release/omni serve qwen4-35b=PATH/TO/FIRST.gguf my-model=PATH/TO/SECOND.gguf \
-  --port 8090 --gpu --threads 4 --vram-gb 8.2 --kv8 --ctx 131072 \
-  --mtp --mtp-depth 2 --stream-gb 8 --park-gb 2
-```
-
-The first one loads at the start. After that, the `model` name in each request picks the model. Only one is in memory at a time, so switching between two 33 GB models takes about 25 seconds. Each model needs its own folder, with its own `mtp-*.gguf` file.
+[docs/installation.md](docs/installation.md) has all commands, how to update, how to let other devices in, and how to build Omni yourself.
 
 ## Limits
 
@@ -128,12 +97,14 @@ The first one loads at the start. After that, the `model` name in each request p
 
 ## More
 
-- [Benchmark](docs/benchmark.md): the coding tests, the scores and what failed
+- [Installation](docs/installation.md): every step and command
+- [Server](docs/server.md): the options, several models, pictures, and how chats are kept
+- [Benchmark](docs/benchmark.md): the coding tests, speeds, scores and what failed
 - [What we learned](docs/findings.md): the measurements, and the ideas that didn't work
-- [docs/server.md](docs/server.md): server options and how chats are kept
-- [docs/qwen4-plan.md](docs/qwen4-plan.md): the full log of plans and tests
+- [Roadmap](docs/roadmap.md): what we want to do next
 - [docs/older-models.md](docs/older-models.md): the older models this engine started with
+- [Contributing](CONTRIBUTING.md): how to report a problem or send a change
 
 ## License
 
-Omni has the [MIT license](LICENSE). The model has its own license, Apache 2.0.
+Omni is free to use, change and share under the [MIT license with the Commons Clause](LICENSE). **You may not sell it.** That includes a paid product or paid hosting that is mostly Omni. The model has its own license, Apache 2.0.

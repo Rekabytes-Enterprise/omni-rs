@@ -1,7 +1,29 @@
-target/
+# Build files
+/target/
+/release-files/
+
+# Models, and what Omni saves next to them
 *.gguf
+*.gguf.part
 *.bin
 *.hot
 *.chats/
-__pycache__/
 !tests/data/*.gguf
+
+# Secrets and settings of one PC
+.env
+.env.*
+!.env.example
+
+# Design drafts, kept on the owner's PC only
+/docs/mockups/
+
+# Python, logs, editors and systems
+__pycache__/
+*.pyc
+/*.log
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

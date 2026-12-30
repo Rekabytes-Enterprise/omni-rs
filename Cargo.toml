@@ -3,7 +3,7 @@ name = "omni"
 version = "0.1.0"
 edition = "2021"
 description = "Rust inference engine with CUDA kernels for hybrid DeltaNet/attention MoE models. Target: Qwen4-35B-A3B on an 8 GB GPU"
-license = "MIT"
+license-file = "LICENSE"
 
 [lib]
 name = "omni"
