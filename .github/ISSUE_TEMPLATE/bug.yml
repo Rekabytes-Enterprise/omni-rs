@@ -1,0 +1,34 @@
+name: Something is wrong
+description: Omni fails, is slow, or gives wrong answers
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: Include the full message, if there is one.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: How can we make it happen again?
+      placeholder: The command you ran, and what you asked the model.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Omni version
+      description: Run `omni --version`
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Your PC
+      description: The output of `nvidia-smi`, how much RAM you have, and your Linux version.
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    attributes:
+      label: Do you want to fix it?
+      options:
+        - label: Yes, please assign it to me

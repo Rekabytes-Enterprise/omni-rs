@@ -1,0 +1,27 @@
+# Checks every pull request, and main after each merge.
+name: ci
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # GitHub's computers have no NVIDIA card, so the tests in src/cuda are built here but not run.
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked --features cuda --no-run
+      - run: cargo build --release --locked --features cuda
+      - run: target/release/omni --version
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked
+      - run: sh -n install.sh && sh -n tools/build-release.sh
