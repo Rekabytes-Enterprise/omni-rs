@@ -56,7 +56,7 @@ One `mmproj-*.gguf` file serves all models given. Its weights stay out of the ca
 
 ## Run it as a service
 
-`deploy/omni-serve.service` is an example for systemd, with a limit of 19 GB of RAM. Change the paths in it first.
+`deploy/omni-serve.service` is an example for systemd, with a limit of 19 GB of RAM. It uses the folders of the installer. If you put Omni or the model somewhere else, change the paths in it first.
 
 ```sh
 cp deploy/omni-serve.service ~/.config/systemd/user/

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Omni for this user, without sudo. Run it again to update.
 #   curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh
-# For one version, add it at the end: ... | sh -s -- v0.1.0
+# For one version, add it at the end: ... | sh -s -- v0.1.3
 # docs/installation.md tells how to remove it.
 set -eu
 
@@ -26,7 +26,7 @@ main() {
     for tool in curl tar xz sha256sum; do
         command -v $tool >/dev/null || die "it needs the program '$tool'. Install that first."
     done
-    app=$HOME/.local/share/omni
+    app=$HOME/.omni
     link=$HOME/.local/bin/omni
     if [ -e "$link" ] && [ "$(readlink "$link")" != "$app/bin/omni" ]; then
         die "$link is already there and belongs to something else."
@@ -62,7 +62,7 @@ main() {
         *":$HOME/.local/bin:"*) omni=omni ;;
         *) omni=$link ;;
     esac
-    if [ -e "$HOME/.config/omni/config.json" ]; then
+    if [ -e "$app/config.json" ]; then
         echo "If Omni is running, stop it and start it again: $omni start"
     else
         echo "Next, download the model (35 GB): $omni setup"

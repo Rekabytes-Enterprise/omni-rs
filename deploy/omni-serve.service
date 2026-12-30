@@ -6,13 +6,13 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart=/home/rekabytes/projects/omni/target/release/omni serve \
-  qwen4-35b=/home/rekabytes/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
-  --port 8090 --think --gpu --threads 4 --cpus 6,7,14,15 \
+ExecStart=%h/.omni/bin/omni serve \
+  qwen4-35b=%h/.omni/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
+  --port 8090 --think --gpu --threads 4 \
   --vram-gb 8.2 --kv8 --ctx 131072 --park-gb 2 \
   --mtp --mtp-depth 2 --stream-gb 8
-# Wait at boot until the card is ready and gpu-power-limit.service has set 140 W.
-ExecStartPre=/bin/sh -c "for i in $(seq 1 30); do nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits 2>/dev/null | grep -qx 140.00 && exit 0; sleep 2; done; exit 1"
+# Wait at boot until the card is ready.
+ExecStartPre=/bin/sh -c "for i in $(seq 1 30); do nvidia-smi -L >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1"
 Restart=on-failure
 RestartSec=15
 MemoryMax=19G

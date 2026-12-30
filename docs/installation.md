@@ -20,6 +20,19 @@ omni start
 
 If the terminal can't find `omni`, open a new one.
 
+### Where everything is
+
+Omni keeps everything in one folder, `~/.omni`, in your own home folder:
+
+| Folder or file | What it holds |
+|---|---|
+| `~/.omni/bin` | The program |
+| `~/.omni/lib` | NVIDIA's library |
+| `~/.omni/models` | The model, 35 GB |
+| `~/.omni/config.json` | Your settings |
+
+The only thing outside it is a small link, `~/.local/bin/omni`, so that you can type `omni`.
+
 ## Commands
 
 | Command | What it does |
@@ -77,7 +90,7 @@ Run the install line again, then stop Omni and start it again. The model stays.
 To install one version, add it at the end:
 
 ```sh
-curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh -s -- v0.1.0
+curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh -s -- v0.1.3
 ```
 
 Each version is on the [releases page](https://github.com/Rekabytes-Enterprise/omni-rs/releases).
@@ -87,7 +100,7 @@ Each version is on the [releases page](https://github.com/Rekabytes-Enterprise/o
 If you limited the card, run `omni protect --off` first. This then deletes Omni, its settings and the model:
 
 ```sh
-rm -r ~/.local/share/omni ~/.config/omni ~/.local/bin/omni
+rm -r ~/.omni ~/.local/bin/omni
 ```
 
 If you chose another folder for the model, delete that folder too.

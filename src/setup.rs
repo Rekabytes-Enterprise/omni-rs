@@ -134,9 +134,14 @@ fn home() -> Result<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).context("HOME isn't set")
 }
 
+/// The folder for everything of Omni. `install.sh` uses it too.
+fn omni_dir() -> Result<PathBuf> {
+    Ok(home()?.join(".omni"))
+}
+
 /// Remembers the folder that `setup` used.
 fn note() -> Result<PathBuf> {
-    Ok(home()?.join(".config/omni/config.json"))
+    Ok(omni_dir()?.join("config.json"))
 }
 
 fn model_dir() -> Result<PathBuf> {
@@ -146,7 +151,7 @@ fn model_dir() -> Result<PathBuf> {
             return Ok(d.into());
         }
     }
-    Ok(home()?.join(".local/share/omni/models").join(FOLDER))
+    Ok(omni_dir()?.join("models").join(FOLDER))
 }
 
 fn write_json(path: &Path, v: &Value) -> Result<()> {
