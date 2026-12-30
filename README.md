@@ -2,7 +2,7 @@
 
 # Omni
 
-Omni runs a 35-billion-parameter AI model, Qwen4-35B-A3B, on a home PC with an 8 GB graphics card. It's written in Rust, with its own programs for the card (CUDA), and serves the OpenAI chat API.
+Omni is a local inference engine that runs a 35-billion-parameter AI model, Qwen4-35B-A3B, on a home PC with an 8 GB graphics card. It's written in Rust, with its own programs for the card (CUDA), and serves the OpenAI chat API.
 
 The model file is 32.9 GB, four times the card's memory. Omni keeps the busiest parts on the card, the others in RAM, and a large lookup table on the SSD.
 
@@ -29,6 +29,14 @@ A 35B model used Omni and the Pi coding tool to build a small SQL database on it
 
 The finished database passed 112 of 114 hidden tests, and 38 of 41 for harder features added later. [docs/benchmark.md](docs/benchmark.md) has the full results and what failed.
 
+## It reads pictures
+
+Send a screenshot, a chart or a page design with your question. In this test, Omni and the Pi coding tool got a screenshot of a failing test, fixed the file and ran the test again. It passed.
+
+![Show it a screenshot: it finds the wrong line and writes the fix. A full HD screenshot takes 8 seconds to read, and the next question under 1 second](docs/images/pictures.png)
+
+Pictures need one more file, 0.6 GB. `omni setup` downloads it, and [Send pictures](#send-pictures) shows how to do it yourself.
+
 ## How it fits
 
 Each layer of the model has 256 small parts called experts, and each token uses 8 of them. Only the experts move around. The other layers stay on the card.
@@ -47,9 +55,37 @@ When a token needs an expert that isn't on the card, there are two ways to go on
 - Copying ahead: rewriting a file from the chat is about twice as fast as writing new text
 - Save points in long texts, so a new question doesn't read the whole text again
 
-## Start it
+## Install
 
-You need an NVIDIA card, the CUDA toolkit and the [Q4_K_M model file](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF). For faster writing, put the matching `mtp-*.gguf` file in the same folder.
+You need a Linux PC with:
+
+- an NVIDIA card with 6 GB of memory or more, and driver 550 or newer
+- 16 GB of RAM or more; 32 GB is best
+- 40 GB of free space on an SSD
+
+```sh
+curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh
+omni setup
+omni start
+```
+
+`omni setup` checks the PC, downloads the model (35 GB), tests it, and offers to add Omni to Pi and OpenCode. A download that stops goes on from the same place when you run it again. `omni start` picks the options that fit the PC. If the terminal can't find `omni`, open a new one.
+
+Any other app that speaks the OpenAI API can use `http://localhost:8090/v1`. Only your own PC can connect. To let other devices in, set a key: `omni start --host 0.0.0.0 --api-key YOUR_KEY`.
+
+To update, run the first line again. Each version is on the [releases page](https://github.com/Rekabytes-Enterprise/omni-rs/releases).
+
+Smaller PCs work, but slower. This was measured on the same PC, with less memory allowed:
+
+| | Writing code |
+|---|---:|
+| 8 GB card, 32 GB RAM | about 70 tokens/s |
+| 6 GB card, 32 GB RAM | about 64 tokens/s |
+| 8 GB card, 16 GB RAM | 20 to 32 tokens/s |
+
+### Build it yourself
+
+You need Rust, an NVIDIA card, the CUDA toolkit and the [Q4_K_M model file](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF). For faster writing, put the matching `mtp-*.gguf` file in the same folder.
 
 ```sh
 cargo build --release --features cuda
@@ -59,11 +95,11 @@ cargo build --release --features cuda
   --mtp --mtp-depth 2 --stream-gb 8 --park-gb 2
 ```
 
-Then point any app that speaks the OpenAI API at `http://localhost:8090/v1`. All options are in [docs/server.md](docs/server.md).
+All options are in [docs/server.md](docs/server.md).
 
 ### Send pictures
 
-Download [`mmproj-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (0.6 GB) and add it when you start the server:
+`omni setup` turns this on. If you start the server yourself, download [`mmproj-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (0.6 GB) and add it:
 
 ```sh
   --images PATH/TO/mmproj-Qwen4-35B-A3B-Q8_0.gguf
@@ -97,3 +133,7 @@ The first one loads at the start. After that, the `model` name in each request p
 - [docs/server.md](docs/server.md): server options and how chats are kept
 - [docs/qwen4-plan.md](docs/qwen4-plan.md): the full log of plans and tests
 - [docs/older-models.md](docs/older-models.md): the older models this engine started with
+
+## License
+
+Omni has the [MIT license](LICENSE). The model has its own license, Apache 2.0.
