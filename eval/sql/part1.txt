@@ -1,0 +1,25 @@
+Build a small SQL database in Python in this folder, from nothing. Use only the Python standard library, and don't use the sqlite3 module.
+
+Make it a package called `minidb`, split into sensible files (for example a lexer, a parser, an executor and storage).
+
+How it is used:
+- `from minidb import Database, SQLError`
+- `db = Database()` keeps everything in memory. `db = Database("file.db")` keeps it in that file, so a new Database with the same path sees the committed data.
+- `db.execute(sql)` runs one statement. A SELECT returns a list of tuples; anything else returns an empty list. Values are Python int, float, str or None.
+- Every mistake, such as bad syntax, an unknown table or column, or a broken constraint, raises SQLError. A statement that fails changes nothing.
+- `python3 -m minidb file.db "SQL"` runs one statement and prints each row on a line, with the values separated by `|` and NULL as an empty string. On an error it prints `Error: ...` to stderr and exits with status 1.
+
+Results must be the same as SQLite's for all of this:
+- CREATE TABLE [IF NOT EXISTS] with INTEGER, REAL and TEXT columns and PRIMARY KEY, NOT NULL, UNIQUE and DEFAULT. DROP TABLE [IF EXISTS]. An INTEGER PRIMARY KEY that is left out or NULL gets the next number.
+- INSERT with or without a column list, and with several rows. UPDATE and DELETE with WHERE.
+- SELECT with expressions, aliases, `*`, `t.*`, DISTINCT, WHERE, ORDER BY (several keys, ASC and DESC, by alias or column number, NULLs first), LIMIT and OFFSET. SELECT without FROM.
+- Operators: + - * / % (dividing two integers gives an integer, dividing by zero gives NULL), ||, = == != <> < <= > >=, AND, OR, NOT, IS [NOT] NULL, [NOT] IN, [NOT] BETWEEN, [NOT] LIKE (ignores case, with % and _), CASE with and without a base value. NULL follows SQL's three-valued logic. True is 1 and false is 0.
+- Functions: ABS, LENGTH, UPPER, LOWER, ROUND, COALESCE, IFNULL, NULLIF, SUBSTR, REPLACE, TRIM.
+- INNER JOIN and LEFT JOIN with ON, several joins, comma joins, table aliases, joining a table with itself.
+- GROUP BY (one or more expressions), HAVING, COUNT(*), COUNT(x), COUNT(DISTINCT x), SUM, AVG, MIN, MAX, also over no rows.
+- Subqueries: a single value, IN (SELECT ...), [NOT] EXISTS, ones that refer to the outer query, and ones in FROM.
+- UNION and UNION ALL, with ORDER BY and LIMIT on the whole.
+- BEGIN, COMMIT and ROLLBACK, which also cover CREATE and DROP TABLE.
+- Text in single quotes with '' for a quote, names in double quotes, `--` and `/* */` comments, keywords in any case, and an optional `;` at the end.
+
+Write your own tests too, run them, and fix what fails. Finish only when everything on this list works.

@@ -1,0 +1,10 @@
+This folder has `minidb`, a small SQL database in Python. Look at the code first, then add the features below. Use only the standard library, don't use the sqlite3 module, and keep everything that works now working. Results must be the same as SQLite's.
+
+- WITH: one or more common table expressions before a SELECT, where later ones can use earlier ones, and WITH RECURSIVE with UNION and UNION ALL.
+- Window functions with OVER (PARTITION BY ... ORDER BY ...), where both parts are optional: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, SUM, COUNT, AVG, MIN and MAX. With ORDER BY the aggregates run up to the current row and its equals.
+- CREATE VIEW [IF NOT EXISTS] name AS SELECT ..., and DROP VIEW [IF EXISTS]. Views are saved in the file, too.
+- ALTER TABLE t ADD COLUMN ..., ALTER TABLE t RENAME TO ..., and ALTER TABLE t RENAME COLUMN a TO b.
+- INSERT INTO t SELECT ..., and INSERT ... ON CONFLICT (column) DO NOTHING or DO UPDATE SET ..., where `excluded.column` is the value that was refused.
+- INTERSECT and EXCEPT.
+
+Write tests for the new parts, run all tests, and fix what fails. Finish only when everything on this list works.
