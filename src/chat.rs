@@ -27,6 +27,7 @@
 //! comes back.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
@@ -59,6 +60,9 @@ pub struct Prompt {
     /// the client's own system text). Every chat with the same tools starts
     /// with this text, so a server can keep its state and start chats from it.
     pub setup_end: Option<usize>,
+    /// The URL of each picture, by what stands for it in `text`. That is made from the
+    /// picture, so two texts are only the same if their pictures are.
+    pub pictures: HashMap<String, String>,
 }
 
 /// Text of a message's `content`: a string, null, or a list of text parts.
@@ -78,6 +82,25 @@ fn content_text(content: Option<&Value>, what: &str) -> Result<String> {
         }
         Some(other) => bail!("{what}: content must be a string, null or a list of text parts, got {}", short(other)),
     }
+}
+
+/// [`content_text`] where a part may also be a picture, which is added to `pictures`.
+fn content_with_pictures(content: Option<&Value>, what: &str, pictures: &mut HashMap<String, String>) -> Result<String> {
+    let Some(Value::Array(parts)) = content else { return content_text(content, what) };
+    let mut out = String::new();
+    for p in parts {
+        if p.get("type").and_then(Value::as_str) != Some("image_url") {
+            out.push_str(&content_text(Some(&json!([p])), what)?);
+            continue;
+        }
+        let url = p.get("image_url").and_then(|u| u.get("url").unwrap_or(u).as_str()).with_context(|| format!("{what}: a picture has no image_url.url"))?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        url.hash(&mut h);
+        let mark = format!("<|image_pad {:016x}|>", h.finish());
+        out.push_str(&format!("<|vision_start|>{mark}<|vision_end|>"));
+        pictures.entry(mark).or_insert_with(|| url.to_string());
+    }
+    Ok(out)
 }
 
 fn short(v: &Value) -> String {
@@ -294,7 +317,7 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, think: bool, exact: &
     let answer_start = out.len();
     out.push_str("<|im_start|>assistant\n");
     out.push_str(if think { "<think>\n" } else { "<think>\n\n</think>\n\n" });
-    Ok(Prompt { text: out, answer_start, setup_end })
+    Ok(Prompt { text: out, answer_start, setup_end, pictures: HashMap::new() })
 }
 
 /// How long Qwen4 thinks before it answers. Older models only know on and off.
@@ -374,10 +397,11 @@ pub fn render_qwen4(messages: &[Value], tools: Option<&[Value]>, effort: Effort,
     ensure!(!messages.is_empty(), "messages is empty");
     let mut out = qwen4_setup(effort, tools);
     let setup_end = tools.is_some_and(|t| !t.is_empty()).then_some(out.len());
+    let mut pictures = HashMap::new();
     for (i, msg) in tool_results_in_order(messages).into_iter().enumerate() {
         let r = msg.get("role").and_then(Value::as_str).with_context(|| format!("message {i} has no role"))?;
         let what = format!("message {i} ({r})");
-        let content = content_text(msg.get("content"), &what)?;
+        let content = content_with_pictures(msg.get("content"), &what, &mut pictures)?;
         match r {
             "system" | "developer" => out.push_str(&format!("<|im_start|>system\n{content}<|im_end|>\n")),
             "user" => out.push_str(&format!("<|im_start|>user\n{content}<|im_end|>\n")),
@@ -408,7 +432,7 @@ pub fn render_qwen4(messages: &[Value], tools: Option<&[Value]>, effort: Effort,
     if effort == Effort::Off {
         out.push_str("</think>");
     }
-    Ok(Prompt { text: out, answer_start, setup_end })
+    Ok(Prompt { text: out, answer_start, setup_end, pictures })
 }
 
 /// A piece of streamed output.
@@ -728,6 +752,19 @@ mod tests {
         let m = msgs(json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]));
         let e = render(&m, None, false, &HashMap::new()).unwrap_err().to_string();
         assert!(e.contains("images"), "{e}");
+    }
+
+    #[test]
+    fn pictures_are_part_of_the_text() {
+        let chat = |url: &str| msgs(json!([{"role": "user", "content": [{"type": "text", "text": "Look: "}, {"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": " ok?"}]}]));
+        let p = render_qwen4(&chat("data:a"), None, Effort::Off, &HashMap::new()).unwrap();
+        let (mark, url) = p.pictures.iter().next().unwrap();
+        assert_eq!(url, "data:a");
+        assert!(p.text.contains(&format!("<|im_start|>user\nLook: <|vision_start|>{mark}<|vision_end|> ok?<|im_end|>")), "{}", p.text);
+        assert_eq!(p.text, render_qwen4(&chat("data:a"), None, Effort::Off, &HashMap::new()).unwrap().text);
+        assert_ne!(p.text, render_qwen4(&chat("data:b"), None, Effort::Off, &HashMap::new()).unwrap().text);
+        let other = msgs(json!([{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "x"}}]}]));
+        assert!(render_qwen4(&other, None, Effort::Off, &HashMap::new()).is_err());
     }
 
     /// The expected texts come from the template in the GGUF, run by Jinja

@@ -15,6 +15,7 @@ use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut,
 use super::{cuda_err, DevTensor, DnInputs, Gpu, Loc, WType, FREE};
 use crate::config::{LayerKind, ModelConfig};
 use crate::gguf::{GgmlType, GgufFile};
+use crate::image::{position, Patches, Spot, MERGE};
 use crate::model::{experts_cpu, top_experts, Accel, Parked};
 use crate::persist::{R, W};
 use crate::ops::{row_to_f32, sigmoid};
@@ -498,10 +499,11 @@ extern "C" __global__ void hc_combine(float* __restrict__ x, const float* __rest
 }
 // ---- Attention with heads of 256 values, one block per (head, token).
 // head_norm_rope: RMSNorm, then rotation of the first 2 * half values.
-// `stride`: values from one head to the next in x.
+// `stride`: values from one head to the next in x. `places`: three positions for each
+// token, which the pairs of values take in turn, or null for pos0, pos0 + 1, ...
 extern "C" __global__ void head_norm_rope(const float* __restrict__ x, const float* __restrict__ w,
                                           const float* __restrict__ freqs, float* __restrict__ out,
-                                          int heads, int stride, int half, int pos0, float eps, int HD) {
+                                          int heads, int stride, int half, int pos0, float eps, int HD, const int* __restrict__ places) {
     __shared__ float red[8], v[256];
     int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     float a = d < HD ? x[((size_t)t * heads + h) * stride + d] : 0.0f;
@@ -512,7 +514,8 @@ extern "C" __global__ void head_norm_rope(const float* __restrict__ x, const flo
     float o = v[d];
     if (d < 2 * half) {
         float s, c;
-        sincosf((float)(pos0 + t) * freqs[d < half ? d : d - half], &s, &c);
+        const int i = d < half ? d : d - half;
+        sincosf((float)(places ? places[3 * t + i % 3] : pos0 + t) * freqs[i], &s, &c);
         o = d < half ? v[d] * c - v[d + half] * s : v[d] * c + v[d - half] * s;
     }
     out[((size_t)t * heads + h) * HD + d] = o;
@@ -751,7 +754,7 @@ __device__ __forceinline__ unsigned short* block_keys(unsigned char* page, int n
 // normed, then rotated to its first position, `first` + 4 * block.
 extern "C" __global__ void qsa_pool(const float* __restrict__ raw, const float* __restrict__ w,
                                     const float* __restrict__ freqs, unsigned char* const* __restrict__ pages,
-                                    int dim, int nkv, int half, int first, float eps) {
+                                    int dim, int nkv, int half, int first, float eps, int turn, const int* __restrict__ places) {
     __shared__ float red[8], v[256];
     int b = blockIdx.x, d = threadIdx.x, pos = first + 4 * b;
     float a = 0.0f;
@@ -765,7 +768,8 @@ extern "C" __global__ void qsa_pool(const float* __restrict__ raw, const float* 
     float o = v[d];
     if (d < 2 * half) {
         float s, c;
-        sincosf((float)pos * freqs[d < half ? d : d - half], &s, &c);
+        const int i = d < half ? d : d - half;
+        sincosf((float)(places ? places[3 * b + i % 3] : turn + 4 * b) * freqs[i], &s, &c);
         o = d < half ? v[d] * c - v[d + half] * s : v[d] * c + v[d - half] * s;
     }
     block_keys(pages[pos / KV_PAGE], nkv)[(size_t)(pos % KV_PAGE / 4) * dim + d] = float_to_half(o);
@@ -1303,6 +1307,12 @@ pub struct Qwen4Gpu {
     /// Room for two rounds of experts that are in VRAM for one call only.
     ring: Mutex<[CudaSlice<u8>; 2]>,
     pos: usize,
+    /// The pictures in the text.
+    spots: Vec<Spot>,
+    /// Opens pictures, once given its file.
+    pub eyes: Option<Arc<Eyes>>,
+    /// During a pass: the first token of each of its pictures, and what the model reads there.
+    seen: Vec<(usize, Rows)>,
     context: usize,
     /// KV pages take slots of the expert cache.
     share: bool,
@@ -1438,7 +1448,7 @@ impl Qwen4Gpu {
         let kv = attention.into_iter().map(|i| (i, PagedKv::default())).collect();
         let least_free = gpu.mem_info()?.0.into();
         let mtp = o.mtp.map(|(file, _)| drafts::Mtp { file, last: None });
-        Ok(Self { gpu, file, cfg, q, k, kv, freqs, ngram, mtp, max_drafts, undo: None, recent, mail: Mutex::new(mail), ring, pos: 0, context: o.context, share, experts_per_layer: experts, profile: o.profile, times: vec![], since: Instant::now(), least_free })
+        Ok(Self { gpu, file, cfg, q, k, kv, freqs, ngram, mtp, max_drafts, undo: None, recent, mail: Mutex::new(mail), ring, pos: 0, spots: vec![], eyes: None, seen: vec![], context: o.context, share, experts_per_layer: experts, profile: o.profile, times: vec![], since: Instant::now(), least_free })
     }
 
     pub fn pos(&self) -> usize {
@@ -1453,6 +1463,7 @@ impl Qwen4Gpu {
     /// Forgets the text and gives its KV pages back.
     pub fn reset(&mut self) -> Result<()> {
         self.pos = 0;
+        self.spots.clear();
         self.undo = None;
         if let Some(m) = &mut self.mtp {
             m.last = None;
@@ -1488,6 +1499,34 @@ impl Qwen4Gpu {
         Ok(out)
     }
 
+    /// `forward` for a text with pictures. Each starts at one of the tokens, and takes the
+    /// place of `Patches::tokens` of them.
+    pub fn forward_pictures(&mut self, tokens: &[u32], pictures: &[(usize, Patches)], all: bool) -> Result<Rows> {
+        let eyes = self.eyes.clone().context("no vision file was given")?;
+        let (mut seen, mut spots, mut free) = (vec![], self.spots.clone(), 0);
+        for (at, p) in pictures {
+            ensure!(*at >= free && at + p.tokens() <= tokens.len(), "a picture of {} tokens doesn't fit at token {at} of {}", p.tokens(), tokens.len());
+            free = at + p.tokens();
+            spots.push(Spot { at: self.pos + at, rows: p.rows / MERGE, cols: p.cols / MERGE });
+            seen.push((self.pos + at, self.see(&eyes, p).context("looking at a picture")?));
+        }
+        (self.spots, self.seen) = (spots, seen);
+        let out = self.forward(tokens, all);
+        self.seen.clear();
+        out
+    }
+
+    /// Positions of tokens `pos`, `pos + step`, ... for the rotations: the first, when the
+    /// others follow it, or three for each of the `n` tokens.
+    fn places(&self, pos: usize, n: usize, step: usize) -> Result<(i32, Option<CudaSlice<i32>>)> {
+        let first = position(&self.spots, pos)[0] as i32;
+        if !self.spots.iter().any(|s| s.at < pos + n * step && pos < s.at + s.rows * s.cols) {
+            return Ok((first, None));
+        }
+        let all: Vec<i32> = (0..n).flat_map(|i| position(&self.spots, pos + i * step)).map(|p| p as i32).collect();
+        Ok((first, Some(self.gpu.stream.clone_htod(&all).map_err(cuda_err("copying positions"))?)))
+    }
+
     /// Runs tokens and hands the scores of all of them, or of the last one, to `take`,
     /// a few tokens at a time.
     fn run(&mut self, tokens: &[u32], all: bool, take: &mut dyn FnMut(&Self, &CudaSlice<f32>, usize) -> Result<()>) -> Result<()> {
@@ -1499,7 +1538,7 @@ impl Qwen4Gpu {
         let groups = tokens.len().div_ceil(GROUP);
         for (b, chunk) in tokens.chunks(GROUP).enumerate() {
             self.check_room(chunk.len())?;
-            let mut x = self.send(&self.embed(chunk, self.q.hc_count)?)?;
+            let mut x = self.send(&self.embed(chunk, self.pos, self.q.hc_count)?)?;
             let rows = self.start_ngram(chunk);
             for i in 0..self.cfg.n_layers {
                 self.layer(i, &mut x, chunk.len(), &rows).with_context(|| format!("layer {i} at positions {}..{}", self.pos, self.pos + chunk.len()))?;
@@ -1544,15 +1583,21 @@ impl Qwen4Gpu {
             .collect()
     }
 
-    /// The tokens' embeddings, each `times` times.
-    fn embed(&self, tokens: &[u32], times: usize) -> Result<Vec<f32>> {
+    /// The embeddings of tokens at `pos..`, each `times` times.
+    fn embed(&self, tokens: &[u32], pos: usize, times: usize) -> Result<Vec<f32>> {
         let (t, d) = self.file.tensor_data("token_embd.weight")?;
         let mut x = Vec::with_capacity(tokens.len() * times * self.cfg.hidden);
         let mut e = vec![0.0; self.cfg.hidden];
-        for &id in tokens {
+        for (i, &id) in tokens.iter().enumerate() {
             ensure!((id as u64) < t.rows(), "token {id} is outside the vocabulary of {}", t.rows());
-            row_to_f32(t.ty, d, e.len(), id as usize, &mut e)?;
-            (0..times).for_each(|_| x.extend_from_slice(&e));
+            let e = match self.seen.iter().find(|(at, r)| (*at..at + r.len()).contains(&(pos + i))) {
+                Some((at, r)) => r.row(pos + i - at),
+                None => {
+                    row_to_f32(t.ty, d, e.len(), id as usize, &mut e)?;
+                    &e
+                }
+            };
+            (0..times).for_each(|_| x.extend_from_slice(e));
         }
         Ok(x)
     }
@@ -1900,11 +1945,14 @@ impl Qwen4Gpu {
         ensure!(x.len() == n * heads * stride && stride >= dim && dim <= HEAD, "{norm}: {} values for {n} tokens of {heads} heads", x.len());
         let w = self.vector(norm, dim)?;
         let mut out = self.gpu.scratch(n * heads * dim, norm)?;
-        let (dim_i, heads_i, stride_i, half, pos0, eps) = (dim as i32, heads as i32, stride as i32, self.freqs.len() as i32, pos as i32, self.cfg.rms_eps);
+        let (dim_i, heads_i, stride_i, half, eps) = (dim as i32, heads as i32, stride as i32, self.freqs.len() as i32, self.cfg.rms_eps);
+        let (pos0, places) = self.places(pos, n, 1)?;
+        let places = places.as_ref().map(|p| p.device_ptr(&self.gpu.stream));
+        let places_at = places.as_ref().map_or(0, |p| p.0);
         let mut l = self.gpu.stream.launch_builder(&self.k.head_norm_rope);
-        l.arg(x).arg(w).arg(&self.freqs).arg(&mut out).arg(&heads_i).arg(&stride_i).arg(&half).arg(&pos0).arg(&eps).arg(&dim_i);
+        l.arg(x).arg(w).arg(&self.freqs).arg(&mut out).arg(&heads_i).arg(&stride_i).arg(&half).arg(&pos0).arg(&eps).arg(&dim_i).arg(&places_at);
         // SAFETY: x holds n * heads * stride values and w `dim` (checked); out n * heads * dim;
-        // 2 * half <= dim (checked in `new`).
+        // 2 * half <= dim (checked in `new`); places is null or holds 3 * n values.
         unsafe { l.launch(grid(heads, n, 1)) }.map_err(cuda_err(format!("launching head_norm_rope with {norm}")))?;
         Ok(out)
     }
@@ -1961,10 +2009,14 @@ impl Qwen4Gpu {
         if whole > 0 {
             let w = self.vector(&name("k_norm"), dim)?;
             let (dim_i, nkv_i, half, first, eps) = (dim as i32, nkv as i32, self.freqs.len() as i32, (pos - carry) as i32, self.cfg.rms_eps);
+            let (turn, places) = self.places(pos - carry, whole, 4)?;
+            let places = places.as_ref().map(|p| p.device_ptr(&s));
+            let places_at = places.as_ref().map_or(0, |p| p.0);
             let mut l = s.launch_builder(&self.k.qsa_pool);
-            l.arg(&raw).arg(w).arg(&self.freqs).arg(table).arg(&dim_i).arg(&nkv_i).arg(&half).arg(&first).arg(&eps);
+            l.arg(&raw).arg(w).arg(&self.freqs).arg(table).arg(&dim_i).arg(&nkv_i).arg(&half).arg(&first).arg(&eps).arg(&turn).arg(&places_at);
             // SAFETY: raw holds 4 * whole rows of `dim` values and w one; there are
-            // pages for every position below pos + n, each with room for its keys.
+            // pages for every position below pos + n, each with room for its keys;
+            // places is null or holds 3 * whole values.
             unsafe { l.launch(grid(whole, 1, 1)) }.map_err(cuda_err("launching qsa_pool"))?;
         }
         let keep = self.undo.is_some().then_some((pos - carry, raw));
@@ -2499,6 +2551,7 @@ struct Copied {
     kv: Vec<(usize, Vec<Vec<u8>>, Vec<f32>)>,
     /// The residual streams after the last token, with an MTP block.
     last: Vec<f32>,
+    spots: Vec<Spot>,
 }
 
 impl Copied {
@@ -2528,7 +2581,7 @@ impl Qwen4Gpu {
         kv.sort_by_key(|k| k.0);
         let past = self.ngram.as_ref().map_or(Ok(vec![]), |g| self.fetch(&g.past))?;
         let last = self.mtp.as_ref().and_then(|m| m.last.as_ref()).map_or(Ok(vec![]), |l| self.fetch(l))?;
-        Ok(Copied { pos: self.pos, recent: self.recent.clone(), past, deltanet, kv, last })
+        Ok(Copied { pos: self.pos, recent: self.recent.clone(), past, deltanet, kv, last, spots: self.spots.clone() })
     }
 
     /// Restores `c`, with the KV pages of `from`: the same copy, or a later one of the same text.
@@ -2560,6 +2613,7 @@ impl Qwen4Gpu {
             m.last = if c.last.is_empty() { None } else { Some(self.gpu.stream.clone_htod(&c.last).map_err(cuda_err("restoring residual streams"))?) };
         }
         self.recent.clone_from(&c.recent);
+        self.spots.clone_from(&c.spots);
         self.pos = c.pos;
         Ok(())
     }
@@ -2577,6 +2631,11 @@ impl Qwen4Gpu {
             ensure!(fits && (open.is_empty() || open.len() == 3 * dim), "the saved KV cache of layer {l} doesn't fit {} tokens", c.pos);
             // Blocks can only be picked if their keys were kept while the text was read.
             ensure!(self.context <= self.q.indexer_top_k || len.is_multiple_of(4) || !open.is_empty(), "the saved chat has no block keys; it was saved with a shorter --ctx");
+        }
+        let mut free = 0;
+        for s in &c.spots {
+            ensure!(s.at >= free && s.rows > 0 && s.cols > 0, "the saved chat's pictures overlap");
+            free = s.rows.checked_mul(s.cols).and_then(|n| n.checked_add(s.at)).filter(|&end| end <= c.pos).context("the saved chat ends inside a picture")?;
         }
         ensure!(c.last.len() == if self.mtp.is_some() && c.pos > 0 { self.wide() } else { 0 }, "the saved chat's MTP state has the wrong size");
         let dn = self.gpu.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
@@ -2631,6 +2690,24 @@ impl Accel for Hosted {
 
     fn run_model(&self, seq: u64, pos0: usize, tokens: &[u32]) -> Result<Vec<f32>> {
         self.with(seq, pos0, |m| Ok(m.forward(tokens, false)?.data))
+    }
+
+    fn open_eyes(&self, path: &std::path::Path) -> Result<()> {
+        let eyes = Eyes::open(path)?;
+        let mut g = self.lock()?;
+        let (hidden, n) = (g.1.cfg.hidden, g.1.cfg.rope_dims / 2);
+        ensure!(eyes.width() == hidden, "{} gives {} values per token, the model takes {hidden}", path.display(), eyes.width());
+        ensure!(g.1.q.rope_sections.iter().copied().filter(|&s| s > 0).eq([n.div_ceil(3), (n + 1) / 3, n / 3]), "RoPE sections {:?} are not supported with pictures", g.1.q.rope_sections);
+        g.1.eyes = Some(Arc::new(eyes));
+        Ok(())
+    }
+
+    fn can_see(&self) -> bool {
+        self.lock().is_ok_and(|g| g.1.eyes.is_some())
+    }
+
+    fn run_pictures(&self, seq: u64, pos0: usize, tokens: &[u32], pictures: &[(usize, Patches)]) -> Result<Vec<f32>> {
+        self.with(seq, pos0, |m| Ok(m.forward_pictures(tokens, pictures, false)?.data))
     }
 
     fn draft(&self, seq: u64, pos: usize, token: u32, max: usize, judge: &mut dyn FnMut(f32) -> Verdict) -> Result<Vec<u32>> {
@@ -2705,6 +2782,10 @@ impl Accel for Hosted {
         if !c.last.is_empty() {
             w.slice(&c.last)?;
         }
+        // Nor does a chat without pictures say so.
+        if !c.spots.is_empty() {
+            w.slice(&c.spots.iter().flat_map(|s| [s.at, s.rows, s.cols]).map(|v| v as u32).collect::<Vec<_>>())?;
+        }
         Ok(())
     }
 
@@ -2724,7 +2805,10 @@ impl Accel for Hosted {
         }
         let g = self.lock()?;
         let last = if g.1.mtp.is_some() && pos > 0 { r.vec().context("saved without --mtp")? } else { vec![] };
-        let c = Copied { pos, recent, past, deltanet, kv, last };
+        let spots: Vec<u32> = if r.is_done() { vec![] } else { r.vec()? };
+        ensure!(spots.len().is_multiple_of(3), "the saved chat's pictures are cut short");
+        let spots = spots.chunks_exact(3).map(|s| Spot { at: s[0] as usize, rows: s[1] as usize, cols: s[2] as usize }).collect();
+        let c = Copied { pos, recent, past, deltanet, kv, last, spots };
         g.1.check_copy(&c, &c)?;
         Ok(Parked { bytes: c.bytes(), data: Box::new(c) })
     }
@@ -2788,6 +2872,10 @@ fn upload(gpu: &mut Gpu, file: &GgufFile, name: &str) -> Result<()> {
 
 #[path = "qwen4_drafts.rs"]
 mod drafts;
+#[path = "qwen4_eyes.rs"]
+mod eyes;
+pub use eyes::Eyes;
+pub(super) use eyes::KERNELS as EYE_KERNELS;
 
 #[cfg(test)]
 #[path = "qwen4_tests.rs"]

@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Context, Result};
 
+use crate::image::Patches;
 use crate::model::{LayerState, Model, MtpOut, State, MAX_COPY};
 use crate::pace::Pace;
 use crate::persist::{R, W};
@@ -495,16 +496,23 @@ impl<'m, 'a> Session<'m, 'a> {
 
     /// Adds tokens to the conversation (prompt text, or a forced token), in batches.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<()> {
+        self.feed_pictures(tokens, &[])
+    }
+
+    /// `feed` for tokens with pictures (see `Accel::run_pictures`).
+    pub fn feed_pictures(&mut self, tokens: &[u32], pictures: &[(usize, Patches)]) -> Result<()> {
         ensure!(!tokens.is_empty(), "nothing to feed");
         if self.m.cfg.qwen4.is_some() {
             let device = self.m.accel.context("Qwen4 needs --gpu")?;
             let at = self.st.pos;
-            let logits = device.run_model(self.st.id, at, tokens).with_context(|| format!("tokens at positions {at}..{}", at + tokens.len()))?;
+            let run = if pictures.is_empty() { device.run_model(self.st.id, at, tokens) } else { device.run_pictures(self.st.id, at, tokens, pictures) };
+            let logits = run.with_context(|| format!("tokens at positions {at}..{}", at + tokens.len()))?;
             self.logits = Some(logits);
             self.st.pos += tokens.len();
             self.history.extend_from_slice(tokens);
             return self.check_sync();
         }
+        ensure!(pictures.is_empty(), "this model doesn't read pictures");
         for chunk in tokens.chunks(self.batch) {
             let at = self.st.pos;
             let (hs, _) = self.m.run_layers(&mut self.st, chunk, None).with_context(|| format!("tokens at positions {at}..{}", at + chunk.len()))?;

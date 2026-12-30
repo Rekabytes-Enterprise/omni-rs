@@ -1374,7 +1374,7 @@ pub struct Gpu {
 }
 
 fn kernel_source() -> String {
-    format!("{KERNELS}{}", qwen4::KERNELS)
+    format!("{KERNELS}{}{}", qwen4::KERNELS, qwen4::EYE_KERNELS)
 }
 
 fn cuda_err<E: std::fmt::Debug>(what: impl std::fmt::Display) -> impl FnOnce(E) -> anyhow::Error {

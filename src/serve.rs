@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use omni::chat::{self, Effort, Delta, OutputParser, ToolCall};
 use omni::config::ModelConfig;
 use omni::gguf::GgufFile;
+use omni::image::{from_data_url, Patches, Picture, MOST_TOKENS};
 use omni::model::{Model, Parked};
 use omni::session::Session;
 use omni::tokenizer::Tokenizer;
@@ -64,6 +65,8 @@ pub struct ServeOptions {
     pub think: bool,
     pub api_key: Option<String>,
     pub keep: Keep,
+    /// The file that lets Qwen4 read pictures.
+    pub images: Option<PathBuf>,
     pub exp: ExpArgs,
     pub gpu: GpuArgs,
 }
@@ -148,13 +151,14 @@ pub fn serve(o: ServeOptions) -> Result<()> {
     // Claim the port first, so a busy port fails before the model loads.
     let addr = format!("{}:{}", o.host, o.port);
     let listener = TcpListener::bind(&addr).with_context(|| format!("listening on {addr} (is another program using port {}? try --port)", o.port))?;
+    let can_see = o.images.is_some();
     let (jobs_tx, jobs_rx) = channel::<Job>();
     let (ready_tx, ready_rx) = channel::<Result<()>>();
-    let (exp, gpu, ctx, keep) = (o.exp, o.gpu, o.gpu.ctx, o.keep);
+    let (exp, gpu, ctx, keep, images) = (o.exp, o.gpu, o.gpu.ctx, o.keep, o.images);
     std::thread::Builder::new()
         .name("omni-worker".into())
         .spawn(move || {
-            if let Err(e) = worker(&models, exp, gpu, keep, jobs_rx, &ready_tx) {
+            if let Err(e) = worker(&models, exp, gpu, keep, images.as_deref(), jobs_rx, &ready_tx) {
                 // While loading, the main thread reports the error. Later, the
                 // worker is gone and requests get 503.
                 eprintln!("[serve: the model worker stopped: {e:#}]");
@@ -170,7 +174,7 @@ pub fn serve(o: ServeOptions) -> Result<()> {
         if o.think { "on" } else { "off" },
         if o.api_key.is_some() { ", API key required" } else { "" }
     );
-    let shared = std::sync::Arc::new(Shared { names, ctx, max_tokens: o.max_tokens, think: o.think, api_key: o.api_key, jobs: std::sync::Mutex::new(jobs_tx) });
+    let shared = std::sync::Arc::new(Shared { names, ctx, max_tokens: o.max_tokens, think: o.think, api_key: o.api_key, images: can_see, jobs: std::sync::Mutex::new(jobs_tx) });
     for conn in listener.incoming() {
         let stream = match conn {
             Ok(s) => s,
@@ -199,6 +203,8 @@ struct Shared {
     max_tokens: usize,
     think: bool,
     api_key: Option<String>,
+    /// Requests can have pictures.
+    images: bool,
     jobs: std::sync::Mutex<Sender<Job>>,
 }
 
@@ -695,7 +701,7 @@ enum After {
 
 /// Runs the models, one at a time. A failed swap reloads the model that was
 /// loaded before, so one bad file doesn't take the server down.
-fn worker(models: &[(String, PathBuf)], exp: ExpArgs, g: GpuArgs, keep: Keep, jobs: Receiver<Job>, ready: &Sender<Result<()>>) -> Result<()> {
+fn worker(models: &[(String, PathBuf)], exp: ExpArgs, g: GpuArgs, keep: Keep, images: Option<&Path>, jobs: Receiver<Job>, ready: &Sender<Result<()>>) -> Result<()> {
     // Each file is mapped once and kept: the engine needs it for the life of
     // the process. Switching away drops its pages from RAM.
     let mut files: Vec<Option<&'static GgufFile>> = vec![None; models.len()];
@@ -712,7 +718,7 @@ fn worker(models: &[(String, PathBuf)], exp: ExpArgs, g: GpuArgs, keep: Keep, jo
                     f
                 }
             };
-            run_model(path, file, exp, g, keep, &jobs, current, pending.take(), (!started).then_some(ready))
+            run_model(path, file, exp, g, keep, images, &jobs, current, pending.take(), (!started).then_some(ready))
         })()
         .with_context(|| format!("loading model {name:?}"));
         match r {
@@ -762,6 +768,7 @@ fn run_model(
     exp: ExpArgs,
     g: GpuArgs,
     keep: Keep,
+    images: Option<&Path>,
     jobs: &Receiver<Job>,
     me: usize,
     first: Option<Job>,
@@ -772,6 +779,9 @@ fn run_model(
     let cfg = ModelConfig::from_header(&file.header)?;
     let hot = HotList::for_model(path, file, &g);
     let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(&cfg), hot.as_ref())?;
+    if let (Some(p), Some(gpu), true) = (images, &gpu, cfg.qwen4.is_some()) {
+        gpu.open_eyes(p).context("opening the file for pictures (--images)")?;
+    }
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
     let m = m;
@@ -857,6 +867,47 @@ fn run_model(
     }
 }
 
+/// Tokens to read at once.
+#[derive(Default)]
+struct Step {
+    tokens: Vec<u32>,
+    /// The token each picture starts at.
+    pictures: Vec<(usize, Patches)>,
+    /// The text that the tokens spell.
+    spelled: Vec<u8>,
+}
+
+/// Cuts a text into steps of up to `size` tokens. A picture stays in one step.
+fn steps(tok: &Tokenizer, text: &str, pictures: &HashMap<String, String>, size: usize) -> Result<Vec<Step>> {
+    let mut out = vec![Step::default()];
+    let mut rest = text;
+    loop {
+        let next = pictures.iter().filter_map(|(mark, url)| Some((rest.find(mark.as_str())?, mark, url))).min_by_key(|m| m.0);
+        for id in tok.encode(next.map_or(rest, |(at, ..)| &rest[..at]))? {
+            if out.last().is_none_or(|s| s.tokens.len() >= size) {
+                out.push(Step::default());
+            }
+            let step = out.last_mut().context("no step")?;
+            step.tokens.push(id);
+            step.spelled.extend(tok.token_bytes(id)?);
+        }
+        let Some((at, mark, url)) = next else { break };
+        let pad = tok.token_id("<|image_pad|>").context("the model has no token for pictures")?;
+        let patches = Picture::open(&from_data_url(url)?)?.patches(MOST_TOKENS.min(size))?;
+        if out.last().is_none_or(|s| s.tokens.len() + patches.tokens() > size) {
+            out.push(Step::default());
+        }
+        let step = out.last_mut().context("no step")?;
+        let first = step.tokens.len();
+        step.tokens.resize(first + patches.tokens(), pad);
+        step.pictures.push((first, patches));
+        step.spelled.extend(mark.bytes());
+        rest = &rest[at + mark.len()..];
+    }
+    out.retain(|s| !s.tokens.is_empty());
+    Ok(out)
+}
+
 /// Where a request's conversation comes from.
 enum Start<'m, 'a> {
     /// A kept chat that the prompt continues.
@@ -888,6 +939,10 @@ fn run_job<'m, 'a>(
     let think = job.effort != Effort::Off;
     let prompt = if qwen4 { chat::render_qwen4(&job.messages, job.tools.as_deref(), job.effort, exact) } else { chat::render(&job.messages, job.tools.as_deref(), think, exact) }.map_err(|e| BadRequest(format!("{e:#}")))?;
 
+    if !prompt.pictures.is_empty() && !slots.accel.is_some_and(|a| a.can_see()) {
+        return Err(BadRequest("this server can't read pictures; start it with --images FILE".into()).into());
+    }
+
     // Pick where to start, and what is left to read. Nothing changes until
     // the context check has passed.
     let setup_text = prompt.setup_end.map(|b| &prompt.text[..b]);
@@ -917,13 +972,15 @@ fn run_job<'m, 'a>(
         Start::Fresh => (0, 0),
     };
     // A tool block that isn't read yet is read on its own, then its state is saved.
-    let parts: Vec<Vec<u32>> = match (&start, prompt.setup_end) {
+    let feed_step = if qwen4 { FEED_STEP_QWEN4 } else { FEED_STEP };
+    let encode = |text: &str| steps(tok, text, &prompt.pictures, feed_step).map_err(|e| BadRequest(format!("{e:#}")));
+    let parts: Vec<Vec<Step>> = match (&start, prompt.setup_end) {
         (Start::Fresh | Start::Branch(..), Some(b)) if b > base_text => {
-            vec![tok.encode(&prompt.text[base_text..b]).context("encoding the tool block")?, tok.encode(&prompt.text[b..]).context("encoding the prompt")?]
+            vec![encode(&prompt.text[base_text..b])?, encode(&prompt.text[b..])?]
         }
-        _ => vec![tok.encode(&prompt.text[base_text..]).context("encoding the prompt")?],
+        _ => vec![encode(&prompt.text[base_text..])?],
     };
-    let n_new: usize = parts.iter().map(Vec::len).sum();
+    let n_new: usize = parts.iter().flatten().map(|s| s.tokens.len()).sum();
     let prompt_tokens = cached + n_new;
     // Room for the prompt, at least one answer token, and the closing <|im_end|>\n.
     if prompt_tokens + 3 > ctx {
@@ -964,18 +1021,16 @@ fn run_job<'m, 'a>(
     let mut done = 0usize;
     // Bytes of the prompt read, while the tokens spell out its text.
     let mut read = Some(base_text);
-    let feed_step = if qwen4 { FEED_STEP_QWEN4 } else { FEED_STEP };
     // If the client leaves while the prompt is read (a harness's request
     // timeout on a long chat), the read goes on to the end and the chat is
     // kept: the client's retry has the same prompt and only waits for the rest.
     let mut gone = false;
     for (k, part) in parts.iter().enumerate() {
-        for step in part.chunks(feed_step) {
+        for Step { tokens, pictures, spelled } in part {
             let at = cached + done;
-            slots.list[i].sess.feed(step).with_context(|| format!("reading prompt tokens {at}..{} of {prompt_tokens}", at + step.len()))?;
-            done += step.len();
-            let spelled = step.iter().map(|&t| tok.token_bytes(t)).collect::<Result<Vec<_>>>()?.concat();
-            read = read.filter(|&r| prompt.text.as_bytes()[r..].starts_with(&spelled)).map(|r| r + spelled.len());
+            slots.list[i].sess.feed_pictures(tokens, pictures).with_context(|| format!("reading prompt tokens {at}..{} of {prompt_tokens}", at + tokens.len()))?;
+            done += tokens.len();
+            read = read.filter(|&r| prompt.text.as_bytes()[r..].starts_with(spelled)).map(|r| r + spelled.len());
             if let Some(r) = read.filter(|&r| prompt.text.is_char_boundary(r)) {
                 slots.mark(i, r)?;
             }
@@ -1233,7 +1288,7 @@ fn handle(stream: TcpStream, sh: &Shared) -> Result<()> {
                     json!({
                         "id": n, "object": "model", "created": 0, "owned_by": "omni", "context_length": sh.ctx,
                         "supported_parameters": ["tools", "tool_choice", "reasoning", "reasoning_effort", "max_tokens", "temperature", "stream"],
-                        "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] }
+                        "architecture": { "input_modalities": if sh.images { &["text", "image"][..] } else { &["text"] }, "output_modalities": ["text"] }
                     })
                 })
                 .collect();

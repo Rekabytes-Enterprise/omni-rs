@@ -217,6 +217,18 @@ pub trait Accel: Sync {
     fn run_model(&self, _seq: u64, _pos0: usize, _tokens: &[u32]) -> Result<Vec<f32>> {
         bail!("this device doesn't run whole models")
     }
+    /// Opens the file that lets the device read pictures.
+    fn open_eyes(&self, _path: &std::path::Path) -> Result<()> {
+        bail!("this device doesn't read pictures")
+    }
+    fn can_see(&self) -> bool {
+        false
+    }
+    /// `run_model` for tokens with pictures: each starts at a token (by its number in
+    /// `tokens`) and takes the place of `Patches::tokens` of them.
+    fn run_pictures(&self, _seq: u64, _pos0: usize, _tokens: &[u32], _pictures: &[(usize, crate::image::Patches)]) -> Result<Vec<f32>> {
+        bail!("this device doesn't read pictures")
+    }
     /// Guesses up to `max` tokens that follow `token` at position `pos` of a whole
     /// model on the device. `judge` gets the confidence in each guess.
     fn draft(&self, _seq: u64, _pos: usize, _token: u32, _max: usize, _judge: &mut dyn FnMut(f32) -> crate::pace::Verdict) -> Result<Vec<u32>> {

@@ -116,6 +116,11 @@ impl<'a> R<'a> {
         String::from_utf8(self.vec::<u8>()?).context("a text in the saved chat isn't UTF-8")
     }
 
+    /// The whole file was read.
+    pub fn is_done(&self) -> bool {
+        self.left == 0
+    }
+
     /// Checks that the whole file was used.
     pub fn finish(&self) -> Result<()> {
         ensure!(self.left == 0, "the saved chat has {} unexpected bytes at the end", self.left);

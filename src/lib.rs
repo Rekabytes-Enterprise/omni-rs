@@ -5,6 +5,7 @@ pub mod cachesim;
 pub mod chat;
 pub mod config;
 pub mod gguf;
+pub mod image;
 pub mod kquant;
 pub mod model;
 pub mod ops;

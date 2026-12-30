@@ -439,7 +439,7 @@ Checked through the server, at a limit of 131,072 tokens:
 
 The process used at most 17.7 GB of RAM, and the card reached 74 C and 116 W.
 
-Known limits: images aren't supported.
+Known limits: images aren't supported (added on 2026-12-30, below).
 
 **Choosing words** (2026-12-29). `temperature` works, capped at 0.7 and drawing from the likeliest 95%. Without the cut-off,
 about 1,800 words at 0.7 had one slip into another script. At 1 there were many, and a few even with the cut-off.
@@ -459,3 +459,19 @@ they come from rounding at close calls, not from guessing ahead.
 
 The task that failed is `calc`: the program reads a number and doesn't move past it. Asked 14 times each, this version got it
 right 13 times and the one from before the faster reading 12 times, with the same mistake. So it's the model's.
+
+**Pictures** (2026-12-30). The vision part (`src/cuda/qwen4_eyes.rs`) has 27 layers and runs on the card, with its weights copied there
+one layer at a time. Checked against Qwen's own code on four pictures:
+
+| Picture | Tokens | Time | VRAM | Off by |
+|---|---|---|---|---|
+| Full HD, 1920 x 1080 | 2,040 | 4.1 s | 239 MB | 0.17% |
+| Smaller screenshot | 475 | 0.35 s | 92 MB | 0.17% |
+| JPEG | 160 | 0.2 s | 63 MB | 0.15% |
+| Icon | 80 | 0.17 s | 46 MB | 0.14% |
+
+With all 16 heads at once the full HD one took 3 s and 281 MB. The card has 305 MB free, so 8 heads run at a time.
+
+In the text model a picture's tokens have a time, a row and a column as positions, and the text goes on after the largest of
+them. A test compares this with the CPU reference: with the right positions half of the rows after a picture are within 0.4%,
+and with plain ones they are off by 5%.

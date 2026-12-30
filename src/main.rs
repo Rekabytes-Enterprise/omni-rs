@@ -206,6 +206,9 @@ enum Cmd {
         /// chat is dropped when over it.
         #[arg(long, default_value_t = 3.0)]
         park_gb: f64,
+        /// Let Qwen4 read PNG and JPEG pictures, with this file (mmproj-*.gguf).
+        #[arg(long, value_name = "FILE")]
+        images: Option<PathBuf>,
         #[command(flatten)]
         exp: ExpArgs,
         #[command(flatten)]
@@ -472,9 +475,9 @@ fn main() -> Result<()> {
             setup_cpu(&cpu)?;
             chat(&model, max_tokens, think, exp, gpu)
         }
-        Cmd::Serve { models, host, port, name, max_tokens, think, api_key, chats, park_gb, exp, gpu, cpu } => {
+        Cmd::Serve { models, host, port, name, max_tokens, think, api_key, chats, park_gb, images, exp, gpu, cpu } => {
             setup_cpu(&cpu)?;
-            serve::serve(serve::ServeOptions { models, host, port, name, max_tokens, think, api_key, keep: serve::Keep { chats, park_bytes: (park_gb.max(0.0) * 1e9) as usize }, exp, gpu })
+            serve::serve(serve::ServeOptions { models, host, port, name, max_tokens, think, api_key, keep: serve::Keep { chats, park_bytes: (park_gb.max(0.0) * 1e9) as usize }, images, exp, gpu })
         }
         Cmd::Reference { model, text, file, chat, n, max_tokens, batch, score, compare_gpu, cpu } => {
             setup_cpu(&cpu)?;

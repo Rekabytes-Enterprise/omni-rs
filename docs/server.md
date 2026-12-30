@@ -4,7 +4,7 @@
 use the model:
 
 - `POST /v1/chat/completions` (also `/chat/completions`), with streaming,
-  tool calls and `reasoning_content`
+  tool calls, pictures and `reasoning_content`
 - `GET /v1/models`
 
 ```sh
@@ -45,7 +45,7 @@ How it works:
   and the previous model loads again. A name the server doesn't have gets a 404 `model_not_found`.
 - **Model list for discovery.** `/v1/models` gives each model's
   `context_length`, `supported_parameters` (`tools`, `reasoning`, ...) and
-  `architecture.input_modalities` (`text`), the fields OpenRouter's list uses.
+  `architecture.input_modalities` (`text`, and `image` with `--images`), the fields OpenRouter's list uses.
 - **One request at a time.** A single worker thread owns the model. Other
   requests wait in a queue, first come first served.
 - **Several chats kept (`--chats`, default 4).** A request that extends a kept
@@ -100,6 +100,12 @@ How it works:
   template does it. The model's `<tool_call><function=...><parameter=...>`
   blocks become OpenAI `tool_calls`. Parameters declared as strings stay
   strings; others are parsed as JSON.
+- **Pictures (Qwen4, `--images FILE`).** `FILE` is the model's `mmproj-*.gguf`, and one file serves all
+  models given. A message can hold `image_url` parts with a PNG or JPEG as a `data:` URL; the server doesn't
+  fetch web addresses. A token covers 32 x 32 pixels, and a picture gets 64 to 2,048 tokens, so larger ones
+  are shrunk. The file's weights stay out of VRAM: each layer is copied to the card just before its use, and
+  a full HD picture takes 240 MB there for 4 s. The chat's text holds a hash of each picture, so a chat only
+  goes on from a kept one that has the same pictures. A broken picture gets a 400.
 - **Thinking** is off unless `--think` is given or the request sets
   `chat_template_kwargs.enable_thinking`, `enable_thinking`, or a
   `reasoning_effort` other than `none`. Qwen4 has three levels, `low`, `high` and `xhigh`, and uses `high` when the

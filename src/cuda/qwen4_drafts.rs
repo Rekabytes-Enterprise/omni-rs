@@ -39,11 +39,11 @@ impl Qwen4Gpu {
         if layer == self.cfg.n_layers { pos.saturating_sub(1) } else { pos }
     }
 
-    /// Joins tokens with the streams before them into the MTP block's input.
-    fn mtp_input(&self, tokens: &[u32], before: &CudaView<f32>) -> Result<CudaSlice<f32>> {
+    /// Joins tokens at `pos..` with the streams before them into the MTP block's input.
+    fn mtp_input(&self, tokens: &[u32], pos: usize, before: &CudaView<f32>) -> Result<CudaSlice<f32>> {
         let (n, hidden, streams) = (tokens.len(), self.cfg.hidden, self.q.hc_count);
         let name = |s: &str| format!("blk.{}.nextn.{s}.weight", self.cfg.n_layers);
-        let e = self.send(&self.embed(tokens, 1)?)?;
+        let e = self.send(&self.embed(tokens, pos, 1)?)?;
         let e = self.norm_groups(&name("enorm"), &e.slice(..), n, 1)?;
         let h = self.norm(&name("hnorm"), before, n)?;
         let mut both = self.gpu.scratch(2 * n * self.wide(), "the MTP block's input")?;
@@ -69,7 +69,7 @@ impl Qwen4Gpu {
             let m = LEARN_BATCH.min(n - from);
             let part = &tokens[from..from + m];
             let input = if from > 0 {
-                self.mtp_input(part, &x.slice((from - 1) * wide..(from - 1 + m) * wide))?
+                self.mtp_input(part, self.pos + from, &x.slice((from - 1) * wide..(from - 1 + m) * wide))?
             } else {
                 let last = last.as_ref().context("the MTP block doesn't know the token before")?;
                 let mut before = self.gpu.scratch(m * wide, "residual streams")?;
@@ -77,7 +77,7 @@ impl Qwen4Gpu {
                 if m > 1 {
                     copy(&x.slice(..(m - 1) * wide), &mut before.slice_mut(wide..))?;
                 }
-                self.mtp_input(part, &before.slice(..))?
+                self.mtp_input(part, self.pos, &before.slice(..))?
             };
             let (h, _) = self.mix_block(layer, "attn", &input.slice(..), m)?;
             self.store_kv(layer, &h, self.pos + from - 1, m)?;
@@ -93,7 +93,7 @@ impl Qwen4Gpu {
     /// residual streams and the scores for the token after.
     pub(super) fn guess(&mut self, token: u32, before: &CudaSlice<f32>, at: usize) -> Result<(CudaSlice<f32>, CudaSlice<f32>)> {
         let layer = self.cfg.n_layers;
-        let mut x = self.mtp_input(&[token], &before.slice(..))?;
+        let mut x = self.mtp_input(&[token], at + 1, &before.slice(..))?;
         let (h, share) = self.mix_block(layer, "attn", &x.slice(..), 1)?;
         self.store_kv(layer, &h, at, 1)?;
         let y = self.attend(layer, &h, at, 1)?;

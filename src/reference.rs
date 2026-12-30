@@ -116,6 +116,8 @@ pub struct Reference<'a> {
     rounded: HashMap<String, Vec<u8>>,
     /// Round cached keys and values to 8 bits.
     kv8: bool,
+    /// Pictures in the text, and what the model reads for each of their tokens.
+    pub(crate) pictures: Vec<(crate::image::Spot, Rows)>,
 }
 
 impl<'a> Reference<'a> {
@@ -129,7 +131,7 @@ impl<'a> Reference<'a> {
         ensure!(cfg.value_dim == cfg.head_dim, "value heads of {} and key heads of {} are not supported", cfg.value_dim, cfg.head_dim);
         ensure!(cfg.rope_dims.is_multiple_of(2) && cfg.rope_dims <= cfg.head_dim.min(q.indexer_head_dim), "RoPE over {} dims doesn't fit the heads", cfg.rope_dims);
         ensure!(cfg.ssm_conv_kernel >= 2, "a convolution over {} token is not supported", cfg.ssm_conv_kernel);
-        Ok(Self { file, cfg, q, vectors: Mutex::default(), rounded: HashMap::new(), kv8: false })
+        Ok(Self { file, cfg, q, vectors: Mutex::default(), rounded: HashMap::new(), kv8: false, pictures: vec![] })
     }
 
     /// Rounds what the GPU rounds: BF16 matrices to Q8_0, and cached keys and
@@ -256,9 +258,11 @@ impl<'a> Reference<'a> {
     /// Rotates the first `rope_dims` values of a head.
     pub(crate) fn rope(&self, head: &mut [f32], pos: usize) {
         let (d, half) = (self.cfg.rope_dims, self.cfg.rope_dims / 2);
+        let spots: Vec<_> = self.pictures.iter().map(|p| p.0).collect();
+        let pos = crate::image::position(&spots, pos);
         for i in 0..half {
             let freq = 1.0 / self.cfg.rope_base.powf((2 * i) as f32 / d as f32);
-            let (s, c) = (pos as f32 * freq).sin_cos();
+            let (s, c) = (pos[i % 3] as f32 * freq).sin_cos();
             let (a, b) = (head[i], head[i + half]);
             head[i] = a * c - b * s;
             head[i + half] = b * c + a * s;
@@ -526,6 +530,13 @@ impl<'a> Reference<'a> {
     pub fn forward(&self, st: &mut State, tokens: &[u32], mut seen: impl FnMut(usize, &Rows)) -> Result<Rows> {
         ensure!(!tokens.is_empty(), "no tokens to run");
         let mut x = self.streams(tokens)?;
+        for (spot, rows) in &self.pictures {
+            for t in 0..tokens.len() {
+                if let Some(i) = (st.pos + t).checked_sub(spot.at).filter(|&i| i < rows.len()) {
+                    x.row_mut(t).chunks_exact_mut(rows.dim).for_each(|s| s.copy_from_slice(rows.row(i)));
+                }
+            }
+        }
         for i in 0..self.cfg.n_layers {
             self.layer(i, &mut x, tokens, st).with_context(|| format!("layer {i} at positions {}..{}", st.pos, st.pos + tokens.len()))?;
             ensure!(x.data.iter().all(|v| v.is_finite()), "layer {i} gives NaN or infinity at positions {}..{}", st.pos, st.pos + tokens.len());

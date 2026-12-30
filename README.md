@@ -41,6 +41,7 @@ When a token needs an expert that isn't on the card, there are two ways to go on
 
 - Texts up to 131,072 tokens
 - Streaming, tool calls and three thinking levels
+- Pictures: ask about a screenshot, a chart or a page design
 - Several models on one port: each request picks one by name
 - Several chats, kept in RAM and saved to disk, so they're still there the next time the server starts
 - Copying ahead: rewriting a file from the chat is about twice as fast as writing new text
@@ -60,6 +61,16 @@ cargo build --release --features cuda
 
 Then point any app that speaks the OpenAI API at `http://localhost:8090/v1`. All options are in [docs/server.md](docs/server.md).
 
+### Send pictures
+
+Download [`mmproj-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (0.6 GB) and add it when you start the server:
+
+```sh
+  --images PATH/TO/mmproj-Qwen4-35B-A3B-Q8_0.gguf
+```
+
+Apps send pictures the way the OpenAI API does it, as an `image_url` with a `data:image/png;base64,...` address. A full HD screenshot takes 2,040 tokens and about 8 seconds to read. Questions after that don't read it again.
+
 ### Use several models
 
 Give each model a name, and list them all when you start the server:
@@ -76,7 +87,7 @@ The first one loads at the start. After that, the `model` name in each request p
 
 - Tested on one card, the RTX 3060 Ti, and on Linux only
 - One request at a time; others wait
-- No images
+- PNG and JPEG pictures only, no video. A picture larger than about full HD is made smaller first
 - `temperature` stops at 0.7, because higher values mixed other languages into the text
 
 ## More
