@@ -36,9 +36,37 @@ The fast programs for reading round numbers to 11 bits. The model then picks the
 | Rust code | 1,100 of 1,135 | 2.899 | 2.901 |
 | Mixed | 947 of 976 | 3.460 | 3.448 |
 
+That comparison rounds the model's most precise parts and the chat's memory to 8 bits on both sides, as Omni does. Against the model without any rounding, that rounding alone changed 26 of 513 next tokens in a code sample. It predicted the code equally well: perplexity 5.556, against 5.557.
+
 ## 6. A broken number can hide a bug
 
 When a score was "not a number", the program that picks experts skipped its work, and the next one read from a stray address. Such scores now rank last, and a test covers it.
+
+## 7. A list of tools makes the model sensitive
+
+Coding apps send a list of tools, and the model answers with calls in a fixed format. Some calls started in the wrong format, so the app got text instead of an action. After a tool list, changing the input by 0.1% moved even the exact model's scores a lot, and our rounding is about that size.
+
+More exact maths would only make this rarer. Now, once the model starts a call, Omni makes it follow the format.
+
+![Broken tool calls: 14 of 96 before, 0 of 192 after](images/tool-calls.png)
+
+## 8. Thinking needs a limit
+
+We asked for a lift simulator in one HTML file and scored it with 10 logic checks. On two tries the model was still thinking after 60,000 tokens and 15 minutes, and gave no page. Omni now lets it think for half of the answer's limit, up to 16,384 tokens. Then the answer starts.
+
+![Tokens for the same task: 60,000 and no answer before, about 21,000 and 9 out of 10 after](images/thinking-limit.png)
+
+Without thinking the page scored 2 to 7. Medium and max scored 8 or 9 whenever they finished. This was one task with few tries, so it's a rough guide.
+
+![Lift test scores for each thinking level](images/thinking-levels.png)
+
+If a request doesn't set a limit, an answer can now have 32,768 tokens. The old 4,096 would have cut off all but two of these answers. A full 32K answer took 10 minutes at 54 tokens/s.
+
+## 9. Fewer experts explain a quarter of the slowdown
+
+A long chat takes room on the card, so fewer experts fit there. We gave a short chat as few experts as a 128K chat has. That explains only about a quarter of the lost speed. We haven't measured the rest yet.
+
+![Writing speed: 57.7, 53.8, then 43 tokens per second](images/long-chats.png)
 
 ## What we'd try next on 8 GB
 
@@ -46,9 +74,10 @@ None of this is built. The gains are estimates.
 
 | Idea | Why it could help | Risk |
 |---|---|---|
-| Keep the chat's memory in RAM and only its index on the card | A full 128K chat takes 1.5 GB of the card. Moving it would leave about 70 experts per layer there, instead of 53. | About 22 MB more to copy per token, 0.9 ms. Reading may get slower. |
+| Find what else slows long chats | Fewer experts explain about a quarter of the drop from 58 to 43 tokens/s | It may be work that can't be avoided |
+| Copy ahead when a file is rewritten | Most of the text is already in the chat. Calculated: 110 to 130 tokens/s, up from 69 to 75 | No gain for small edits or new code |
+| Keep the chat's memory in RAM | About 4 tokens/s at 128K, at most | More to copy for each token |
 | Store half of the chat's memory in 4 bits | About 4 more experts per layer at 128K | Quality on long texts isn't known |
-| A stronger guesser | More right guesses per check | Needs a trained file that fits this model, and room on the card |
 
 ## References
 
