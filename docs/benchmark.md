@@ -1,0 +1,86 @@
+# Benchmark
+
+A 35B model on an 8 GB card worked on a real coding job for 76 minutes, and the engine didn't fail once. Everything here was measured on one PC on 30 December 2026: RTX 3060 Ti with 8 GB, limited to 140 W and 1,600 MHz, i7-11700, 32 GB RAM. The model is Qwen4-35B-A3B in Q4_K_M.
+
+![A 35B model coding for 76 minutes on an 8 GB card: no failed requests out of 180, 62 tokens per second, a longest chat of 115K tokens, 98% of the chat not read again](images/bench-engine.png)
+
+A coding tool sends the whole chat again with every step. Over 180 requests, that came to 11.5 million tokens. Omni kept its notes on the chat and read only the 2% that was new, which took 4 minutes. Reading all of it each time would have taken about 2.7 hours at 1,190 tokens/s.
+
+## Who does what
+
+| | Its job | What shows it here |
+|---|---|---|
+| Omni, the engine | Runs the model on the card | Speed, long chats, no failed requests |
+| Qwen4, the model | Thinks and writes the code | Most of the test scores |
+| [Pi](https://pi.dev), the coding tool | Opens files, runs commands, shortens long chats | 185 tool calls |
+
+Omni doesn't make the model smarter. But if it calculated something wrong or broke the tool calls, the code would get worse. Good scores show that all three work together.
+
+## 1. Building a SQL database
+
+The Pi coding tool, version 1.12.0, got an empty folder and one request: build a small SQL database in Python, with the same results as SQLite. When that part ended, a second request added harder features to the same code. Nobody helped in between. Thinking was on medium, and each part had a limit of 50 minutes.
+
+### Why a SQL database
+
+It's a hard test for the engine, and the answers can be checked exactly.
+
+- It's long. The job took 180 requests, and the chat grew to 115K tokens twice. Short questions don't test long chats, or whether the engine keeps its notes from one step to the next.
+- Small mistakes show. The parts depend on each other, so a wrong calculation or a broken tool call in the engine could spoil the code.
+- The score isn't an opinion. The same SQL runs in SQLite, and the results match or they don't.
+- It can grow. Part 2 adds features to the same code and shows whether the old parts still work.
+
+### Results
+
+![Hidden tests passed: 112 of 114 for the database, then 38 of 41 for the new features](images/bench-build.png)
+
+| | Part 1: build it | Part 2: add features |
+|---|---:|---:|
+| Hidden tests passed | 112 of 114 | 38 of 41 |
+| Time | 50 min (stopped by the limit) | 26 min |
+| Tokens written | 178,132 | 90,044 |
+| Writing speed | 62 tokens/s | 62 tokens/s |
+| Tool calls | 94 | 91 |
+| Edits that Pi refused | 0 | 3 |
+| Times Pi shortened the chat | 1 | 1 |
+
+The finished database is 3,500 lines of Python. After part 2, it still passed the same 112 tests from part 1.
+
+### How it was scored
+
+The AI never saw the 155 tests. Each one runs the same SQL in the new database and in SQLite 3.46.1, and counts only if both give the same answer.
+
+### What it got wrong
+
+| Area | What fails |
+|---|---|
+| Limits | `LIMIT -1`, which means no limit in SQLite |
+| Groups | `GROUP BY` with a column's new name |
+| `WITH RECURSIVE` | With `UNION`, it doesn't stop when rows repeat |
+| `WITH` | Using it inside `IN (...)` |
+| Window functions | Using them together with `GROUP BY` |
+
+All five give an error, not a wrong answer. At the end of part 2, the AI said everything worked, and its own 70 tests passed. They didn't cover these cases.
+
+## 2. 356 short questions
+
+These run without thinking, one try each.
+
+![Right answers: code 152 of 164, maths 148 of 150, tool calls 18 of 20, facts in long texts 2 of 2, staying in one language 18 of 20](images/bench-questions.png)
+
+| Test | Right | Share |
+|---|---:|---:|
+| Code: [HumanEval](https://github.com/openai/human-eval) | 152 of 164 | 93% |
+| Maths: the first 150 of [GSM8K](https://github.com/openai/grade-school-math) | 148 of 150 | 99% |
+| Tool calls | 18 of 20 | 90% |
+| Finding facts in long texts | 2 of 2 | 100% |
+| Staying in one language | 18 of 20 | 90% |
+
+To run them again, start the server on port 8090 and use `eval/bench.py run LABEL`.
+
+## What these numbers can't tell you
+
+- Each part of the database test ran once. Another run could score differently.
+- The AI compared its work with the real SQLite while testing. The database itself doesn't use it, but this probably helped the score.
+- It's one kind of program, in Python and with no screens. It says little about websites or other languages.
+- HumanEval and GSM8K are public, so the model may have seen some of the questions in training.
+- Other engines and models weren't tested, so this isn't a comparison.

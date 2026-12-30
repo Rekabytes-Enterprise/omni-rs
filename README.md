@@ -18,6 +18,16 @@ The model file is 32.9 GB, four times the card's memory. Omni keeps the busiest 
 | Coding tasks solved, with thinking | 8 of 8 |
 | Coding tasks solved, without thinking | 7 of 8 |
 | HumanEval coding tasks solved, without thinking | 152 of 164 |
+| SQL database built by the AI, hidden tests passed | 112 of 114 |
+| Harder features added to it, hidden tests passed | 38 of 41 |
+
+## Benchmark
+
+A 35B model used Omni and the Pi coding tool to build a small SQL database on its own. It worked for 76 minutes, and the engine didn't fail once.
+
+![A 35B model coding for 76 minutes on an 8 GB card: no failed requests out of 180, 62 tokens per second, a longest chat of 115K tokens, 98% of the chat not read again](docs/images/bench-engine.png)
+
+The finished database passed 112 of 114 hidden tests, and 38 of 41 for harder features added later. [docs/benchmark.md](docs/benchmark.md) has the full results and what failed.
 
 ## How it fits
 
@@ -58,6 +68,7 @@ Then point any app that speaks the OpenAI API at `http://localhost:8090/v1`. All
 
 ## More
 
+- [Benchmark](docs/benchmark.md): the coding tests, the scores and what failed
 - [What we learned](docs/findings.md): the measurements, and the ideas that didn't work
 - [docs/server.md](docs/server.md): server options and how chats are kept
 - [docs/qwen4-plan.md](docs/qwen4-plan.md): the full log of plans and tests
