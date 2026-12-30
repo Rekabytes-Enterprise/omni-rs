@@ -46,6 +46,13 @@ const MAX_TEMPERATURE: f32 = 0.7;
 const MAX_BODY: usize = 64 << 20;
 /// Answers remembered for re-use (see `chat::signature`).
 const MAX_EXACT: usize = 4096;
+/// Most tokens to think for. Some answers never stop thinking on their own.
+const MAX_THINKING: usize = 16384;
+
+/// Tokens to think for in an answer of up to `max_new`, so that room is left to answer.
+fn thinking_room(max_new: usize) -> usize {
+    MAX_THINKING.min(max_new / 2)
+}
 
 pub struct ServeOptions {
     /// `PATH` or `NAME=PATH`, as given on the command line.
@@ -772,6 +779,7 @@ fn run_model(
     let close = tok.encode("<|im_end|>\n")?;
     let newline = tok.encode("\n")?;
     let call_start = tok.encode(chat::CALL_START)?;
+    let think_cut = tok.encode(chat::THINK_CUT)?;
     let (dcfg, batch) = (exp.drafts(moe), exp.batch());
     let new_session = || Session::new(&m, dcfg, batch);
     let fingerprint = file.fingerprint();
@@ -811,7 +819,7 @@ fn run_model(
             return Ok(After::Switch(job));
         }
         let t0 = Instant::now();
-        let r = run_job(&job, &mut slots, &mut exact, &tok, &stop, &close, &newline, &call_start, &new_session, g.ctx, m.cfg.qwen4.is_some());
+        let r = run_job(&job, &mut slots, &mut exact, &tok, &stop, &close, &newline, &call_start, &think_cut, &new_session, g.ctx, m.cfg.qwen4.is_some());
         match r {
             Ok(Some(f)) => {
                 let secs = t0.elapsed().as_secs_f64();
@@ -872,6 +880,7 @@ fn run_job<'m, 'a>(
     close: &[u32],
     newline: &[u32],
     call_start: &[u32],
+    think_cut: &[u32],
     new_session: &dyn Fn() -> Result<Session<'m, 'a>>,
     ctx: usize,
     qwen4: bool,
@@ -1044,6 +1053,18 @@ fn run_job<'m, 'a>(
             stopped = true;
             stop_fed = step.stop_fed;
             break;
+        }
+        if qwen4 && parser.is_thinking() && pending.is_empty() && n >= thinking_room(max_new) && n + think_cut.len() < max_new {
+            slot.sess.feed(think_cut).context("ending the thinking")?;
+            n += think_cut.len();
+            generated.push_str(chat::THINK_CUT);
+            eprintln!("[request: thinking ended at its limit, after {n} tokens]");
+            for d in parser.push(chat::THINK_CUT) {
+                if job.events.send(Event::Delta(d)).is_err() {
+                    slots.go_back(i)?;
+                    return Ok(None);
+                }
+            }
         }
     }
     if !pending.is_empty() {
@@ -1406,6 +1427,13 @@ fn sse(mut s: &TcpStream, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_leaves_room_for_the_answer() {
+        assert_eq!(thinking_room(32768), 16384);
+        assert_eq!(thinking_room(60000), 16384);
+        assert_eq!(thinking_room(4096), 2048);
+    }
 
     #[test]
     fn model_list_names_and_checks() {

@@ -186,8 +186,9 @@ enum Cmd {
         /// name without .gguf.
         #[arg(long)]
         name: Option<String>,
-        /// Longest answer when the request doesn't say (max_tokens).
-        #[arg(long, default_value_t = 4096)]
+        /// Longest answer when the request doesn't say (max_tokens). Thinking gets
+        /// half of an answer's limit, up to 16384 tokens.
+        #[arg(long, default_value_t = 32768)]
         max_tokens: usize,
         /// Let the model think before answering, unless the request turns it
         /// off (chat_template_kwargs.enable_thinking).

@@ -33,6 +33,8 @@ use serde_json::{json, Map, Value};
 
 const THINK_END: &str = "</think>";
 const TOOL_START: &str = "<tool_call>";
+/// Ends thinking that ran too long. Qwen gives this sentence for it in its docs.
+pub const THINK_CUT: &str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n";
 /// How every tool call begins, up to the function's name.
 pub const CALL_START: &str = "<tool_call>\n<function";
 
@@ -445,6 +447,10 @@ impl OutputParser {
         Self { mode: if thinking { Mode::Reasoning } else { Mode::Content }, hold: String::new(), content_started: false, reasoning: String::new(), content: String::new() }
     }
 
+    pub fn is_thinking(&self) -> bool {
+        self.mode == Mode::Reasoning
+    }
+
     fn emit(&mut self, d: Delta, out: &mut Vec<Delta>) {
         match &d {
             Delta::Reasoning(s) if s.is_empty() => return,
@@ -692,6 +698,20 @@ mod tests {
         assert_eq!(p.content, "x < y");
         assert!(calls.is_empty());
         assert_eq!(d, vec![Delta::Content("x ".into()), Delta::Content("< y".into())]);
+    }
+
+    #[test]
+    fn cut_thinking_goes_on_as_an_answer() {
+        let mut p = OutputParser::new(true);
+        // Cut in the middle of what could be the marker.
+        p.push("hmm </thi");
+        assert!(p.is_thinking());
+        p.push(THINK_CUT);
+        assert!(!p.is_thinking());
+        p.push("The answer.");
+        p.finish(None);
+        assert_eq!(p.content, "The answer.");
+        assert!(p.reasoning.starts_with("hmm </thi") && !p.reasoning.contains(THINK_END));
     }
 
     #[test]
