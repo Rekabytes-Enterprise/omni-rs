@@ -2,9 +2,23 @@
 
 A 35B model on an 8 GB card worked on a real coding job for 76 minutes, and the engine didn't fail once. Everything here was measured on one PC on 30 December 2026: RTX 3060 Ti with 8 GB, limited to 140 W and 1,600 MHz, i7-11700, 32 GB RAM. The model is Qwen4-35B-A3B in Q4_K_M.
 
-![A 35B model coding for 76 minutes on an 8 GB card: no failed requests out of 180, 62 tokens per second, a longest chat of 115K tokens, 98% of the chat not read again](images/bench-engine.png)
+![A 35B model coding for 76 minutes on an 8 GB card: no failed requests out of 180, 62 tokens per second, a longest chat of 115K tokens, 98% of the chat remembered](images/bench-engine.png)
 
 A coding tool sends the whole chat again with every step. Over 180 requests, that came to 11.5 million tokens. Omni kept its notes on the chat and read only the 2% that was new, which took 4 minutes. Reading all of it each time would have taken about 2.7 hours at 1,190 tokens/s.
+
+## What this benchmark is about
+
+It answers two questions. Can a home PC with an 8 GB card run a 35B model through a long coding job? And is the AI's work any good?
+
+It doesn't compare Omni with other engines, or the model with other AIs. We only tested this one model on this one engine.
+
+## How to read the scores
+
+A score is how many answers were right, out of all the questions. 112 of 114 means there were 114 tests, and the AI's work passed 112 of them. It doesn't mean that Omni beat 112 others.
+
+A percentage says the same thing in another way. 152 of 164 is 93%, so the AI got 93% of those tasks right, and 100% would be all of them. It isn't how much of the job was finished, or how fast it ran.
+
+Each answer is either right or wrong. One that is almost right counts as wrong.
 
 ## Who does what
 
@@ -31,11 +45,11 @@ It's a hard test for the engine, and the answers can be checked exactly.
 
 ### Results
 
-![Hidden tests passed: 112 of 114 for the database, then 38 of 41 for the new features](images/bench-build.png)
+![Hidden tests passed: 98%, 112 of 114, for the database, then 93%, 38 of 41, for the new features. 100% means every test gave the same answer as SQLite](images/bench-build.png)
 
 | | Part 1: build it | Part 2: add features |
 |---|---:|---:|
-| Hidden tests passed | 112 of 114 | 38 of 41 |
+| Hidden tests passed | 112 of 114 (98%) | 38 of 41 (93%) |
 | Time | 50 min (stopped by the limit) | 26 min |
 | Tokens written | 178,132 | 90,044 |
 | Writing speed | 62 tokens/s | 62 tokens/s |
@@ -65,15 +79,15 @@ All five give an error, not a wrong answer. At the end of part 2, the AI said ev
 
 These run without thinking, one try each.
 
-![Right answers: code 152 of 164, maths 148 of 150, tool calls 18 of 20, facts in long texts 2 of 2, staying in one language 18 of 20](images/bench-questions.png)
+![Right answers: code 93%, maths 99%, tool calls 90%, facts in long texts 100%, staying in one language 90%. 100% means every answer was right](images/bench-questions.png)
 
-| Test | Right | Share |
-|---|---:|---:|
-| Code: [HumanEval](https://github.com/openai/human-eval) | 152 of 164 | 93% |
-| Maths: the first 150 of [GSM8K](https://github.com/openai/grade-school-math) | 148 of 150 | 99% |
-| Tool calls | 18 of 20 | 90% |
-| Finding facts in long texts | 2 of 2 | 100% |
-| Staying in one language | 18 of 20 | 90% |
+| Test | What counts as right | Right | Score |
+|---|---|---:|---:|
+| Code: [HumanEval](https://github.com/openai/human-eval) | The function it wrote passes all the checks that come with the task | 152 of 164 | 93% |
+| Maths: the first 150 of [GSM8K](https://github.com/openai/grade-school-math) | The final number is the correct one | 148 of 150 | 99% |
+| Tool calls | It picks the right tool, such as "read a file", and gives it the right details | 18 of 20 | 90% |
+| Finding facts in long texts | It finds all five facts hidden in the text | 2 of 2 | 100% |
+| Staying in one language | No letters from other alphabets, no word written twice in a row, and not cut short | 18 of 20 | 90% |
 
 To run them again, start the server on port 8090 and use `eval/bench.py run LABEL`.
 

@@ -25,7 +25,7 @@ The model file is 32.9 GB, four times the card's memory. Omni keeps the busiest 
 
 A 35B model used Omni and the Pi coding tool to build a small SQL database on its own. It worked for 76 minutes, and the engine didn't fail once.
 
-![A 35B model coding for 76 minutes on an 8 GB card: no failed requests out of 180, 62 tokens per second, a longest chat of 115K tokens, 98% of the chat not read again](docs/images/bench-engine.png)
+![A 35B model coding for 76 minutes on an 8 GB card: no failed requests out of 180, 62 tokens per second, a longest chat of 115K tokens, 98% of the chat remembered](docs/images/bench-engine.png)
 
 The finished database passed 112 of 114 hidden tests, and 38 of 41 for harder features added later. [docs/benchmark.md](docs/benchmark.md) has the full results and what failed.
 
