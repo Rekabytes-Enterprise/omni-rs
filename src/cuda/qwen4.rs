@@ -43,7 +43,7 @@ __device__ __forceinline__ float block_sum256(float v, float* red) {
     __syncthreads();
     return s;
 }
-// ---- Products with many inputs. y[token][row] = sum over c of w[row][c] x[token][c].
+// Products with many inputs. y[token][row] = sum over c of w[row][c] x[token][c].
 // One block computes a tile of up to 128 rows x 128 tokens. It walks the columns
 // 32 at a time: expands that part of w and x into shared memory once, then each
 // thread multiplies 8 rows by 8 tokens from there.
@@ -163,7 +163,7 @@ extern "C" __global__ void gemm(const Tile* __restrict__ tiles) {
         for (int i = 0; i < 8; ++i)
             if (g + j < t.n && r + i < t.rows) y[(size_t)(g + j) * t.stride + r + i] = acc[i][j];
 }
-// ---- The same products on the tensor cores, for many inputs. They multiply 16-bit
+// The same products on the tensor cores, for many inputs. They multiply 16-bit
 // values and add in 32 bits, so weights and inputs are rounded to 11 bits: much finer
 // than the 4 to 8 bits of the weights in the file. Fragment layouts of mma.m16n8k16:
 // PTX ISA, "Matrix Fragments for mma.m16n8k16 with floating point type".
@@ -225,7 +225,6 @@ __device__ __forceinline__ void load16(const unsigned char* w, int row, int cols
         r.v[2 * i + 1] = half2(a.z * UP, a.w * UP);
     }
 }
-// The same weights as 16-bit values, times UP.
 __device__ __forceinline__ void weights16(const Raw<0>& r, const unsigned char* w, int row, int cols, int c, unsigned int* out) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) out[i] = r.v[i];
@@ -381,7 +380,7 @@ extern "C" __global__ void half_rows(const float* __restrict__ x, unsigned short
     float inv = m > 0.0f ? 1.0f / m : 0.0f;
     for (int i = threadIdx.x; i < cols; i += 256) o[i] = float_to_half(r[i] * inv);
 }
-// ---- Products of Q8_0 weights with up to 8 inputs. A warp takes one row, or one of
+// Products of Q8_0 weights with up to 8 inputs. A warp takes one row, or one of
 // `parts` ranges of its columns, so that matrices with few rows fill the card too.
 #define RT 8
 extern "C" __global__ void rows_q8(const unsigned char* __restrict__ w, const float* __restrict__ x,
@@ -467,7 +466,7 @@ extern "C" __global__ void add_parts(const float* __restrict__ in, float* __rest
     for (int p = 0; p < parts; ++p) s += in[(size_t)p * len + i];
     y[i] = s;
 }
-// ---- Hyper-connections.
+// Hyper-connections.
 // hc_split: in is [n][rank + inject]. low = silu(in / S) for the first `rank`
 // values, share = 2 sigmoid(in / S) for the other `inject`.
 extern "C" __global__ void hc_split(const float* __restrict__ in, float* __restrict__ low, float* __restrict__ share,
@@ -497,7 +496,7 @@ extern "C" __global__ void hc_combine(float* __restrict__ x, const float* __rest
     float* xt = x + (size_t)t * streams * hidden + i;
     for (int k = 0; k < streams; ++k) xt[(size_t)k * hidden] += share[(size_t)t * streams + k] * v;
 }
-// ---- Attention with heads of 256 values, one block per (head, token).
+// Attention with heads of 256 values, one block per (head, token).
 // head_norm_rope: RMSNorm, then rotation of the first 2 * half values.
 // `stride`: values from one head to the next in x. `places`: three positions for each
 // token, which the pairs of values take in turn, or null for pos0, pos0 + 1, ...
@@ -745,7 +744,7 @@ extern "C" __global__ void attn_gate(float* __restrict__ o, const float* __restr
     size_t at = (size_t)blockIdx.y * nh + blockIdx.x;
     o[at * HD + threadIdx.x] *= sigmoidf(qg[at * 2 * HD + HD + threadIdx.x]);
 }
-// ---- Sparse attention: which blocks of 4 tokens a token reads.
+// Sparse attention: which blocks of 4 tokens a token reads.
 // A page holds its blocks' keys as f16 after the 8-bit keys, values and scales.
 __device__ __forceinline__ unsigned short* block_keys(unsigned char* page, int nkv) {
     return (unsigned short*)(page + (size_t)2 * KV_PAGE * nkv * (256 + 16));
@@ -839,7 +838,7 @@ extern "C" __global__ void mtp_join(const float* __restrict__ e, const float* __
         out[(2 * row + 1) * hidden + i] = h[row * hidden + i];
     }
 }
-// ---- N-gram embedding.
+// N-gram embedding.
 // ple_gate: one block per (stream, token). m = key . query / sqrt(D), and
 // out = value * sigmoid(sign(m) sqrt(max(|m|, 1e-6))). key and query are [n][S][D].
 extern "C" __global__ void ple_gate(const float* __restrict__ key, const float* __restrict__ query,
@@ -877,7 +876,7 @@ extern "C" __global__ void ple_conv(const float* __restrict__ gated, const float
     #pragma unroll
     for (int i = 0; i < 9; ++i) past[(size_t)i * wide + c] = h[i];
 }
-// ---- Few tokens at once: the GPU picks the experts and starts those in VRAM itself.
+// Few tokens at once: the GPU picks the experts and starts those in VRAM itself.
 struct MoePlan {
     unsigned long long shared[3];     // the shared expert's gate, up and down matrices
     unsigned long long slots;         // the layer's first slot in the expert cache
@@ -977,7 +976,7 @@ const PIN_SHARE: u64 = 100;
 /// Tokens that DeltaNet, attention and the residual streams take at once.
 const MAX_BATCH: usize = 512;
 /// Tokens run through the model at once. Longer texts are read group by group.
-pub const GROUP: usize = 4096;
+pub const GROUP: usize = crate::settings::READ_STEP;
 /// Tokens from which every expert runs on the GPU. With fewer, copying the
 /// experts that aren't in VRAM takes longer than running them on the CPU.
 const GROUP_FROM: usize = 64;
@@ -1021,7 +1020,6 @@ struct Kernels {
     mtp_join: CudaFunction,
 }
 
-/// Rows and tokens in one tile of the `gemm` kernel.
 const TILE: usize = 128;
 
 /// One block's work in the `gemm` kernel. Addresses are in VRAM.
@@ -1199,7 +1197,6 @@ struct NgramTable {
     file: &'static GgufFile,
     new: HashMap<u64, Box<[u8]>>,
     old: HashMap<u64, Box<[u8]>>,
-    /// Rows per generation.
     room: usize,
     row_bytes: usize,
     offset: usize,
@@ -1263,9 +1260,7 @@ impl NgramTable {
 struct Ngram {
     cfg: NgramConfig,
     table: NgramTable,
-    /// The last inputs of the convolution.
     past: CudaSlice<f32>,
-    /// Time spent waiting for rows.
     wait: Duration,
 }
 
@@ -1307,7 +1302,6 @@ pub struct Qwen4Gpu {
     /// Room for two rounds of experts that are in VRAM for one call only.
     ring: Mutex<[CudaSlice<u8>; 2]>,
     pos: usize,
-    /// The pictures in the text.
     spots: Vec<Spot>,
     /// Opens pictures, once given its file.
     pub eyes: Option<Arc<Eyes>>,
@@ -1455,7 +1449,6 @@ impl Qwen4Gpu {
         self.pos
     }
 
-    /// Expert lookups that weren't in VRAM so far, one per token and expert.
     pub fn expert_misses(&self) -> Result<u64> {
         Ok(self.gpu.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))?.as_ref().context("no expert cache")?.misses)
     }
@@ -1708,7 +1701,6 @@ impl Qwen4Gpu {
         t
     }
 
-    /// What the run used, for the end of a command.
     pub fn report(&self) -> Result<String> {
         let gb = |b: usize| b as f64 / 1e9;
         let (free, total) = self.gpu.mem_info()?;
@@ -1760,7 +1752,6 @@ impl Qwen4Gpu {
     /// # Safety
     /// As for `gemm`.
     unsafe fn gemm16(&self, tiles: &[Tile16]) -> Result<()> {
-        // One kernel for each type of weights.
         for (ty, kernel) in [0, 1, 3].into_iter().zip(&self.k.gemm16) {
             let some: Vec<Tile16> = tiles.iter().filter(|t| t.ty == ty).copied().collect();
             if some.is_empty() {
@@ -1789,7 +1780,6 @@ impl Qwen4Gpu {
         Ok(out)
     }
 
-    /// W x for `n` tokens.
     fn mul(&self, name: &str, x: &CudaSlice<f32>, n: usize) -> Result<CudaSlice<f32>> {
         self.mul_with(name, x, n, if n < GEMM_FROM { Way::Rows } else { Way::Tiles })
     }
@@ -1856,7 +1846,6 @@ impl Qwen4Gpu {
         Ok(y)
     }
 
-    /// An f32 tensor of `len` values.
     fn vector(&self, name: &str, len: usize) -> Result<&CudaSlice<u8>> {
         let (w, t) = self.gpu.resident(name)?;
         ensure!(t.ty == WType::F32 && w.len() == len * 4, "{name}: expected {len} f32 values, found {} bytes of {:?}", w.len(), t.ty);
@@ -2462,7 +2451,6 @@ impl Qwen4Gpu {
         for chunk in chunks {
             let users: Vec<(u32, f32)> = chunk.iter().flat_map(|(_, u)| u.iter().copied()).collect();
             let n = users.len();
-            // The jobs of each token that has any.
             let mut order: Vec<i32> = (0..n as i32).collect();
             order.sort_by_key(|&j| users[j as usize].0);
             let (mut touched, mut start) = (vec![], vec![]);

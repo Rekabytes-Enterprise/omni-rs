@@ -1,7 +1,7 @@
-//! `omni setup` and `omni start`: Omni for people who don't want to know its options.
+//! `omni setup` and `omni start`, for people who don't want to know Omni's options.
 //!
-//! `setup` checks the PC, downloads the model, asks it a test question and adds
-//! Omni to coding tools. `start` picks the options of `omni serve` for this PC.
+//! `setup` checks the PC, downloads the model, tests it and adds Omni to coding tools. `start` picks the options of
+//! `omni serve` for this PC.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -9,10 +9,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
+use omni::settings::{BEST_RAM_GB, DRIVER, FULL_VRAM_GB, LEAST_RAM_GB, LEAST_VRAM_GB, LONGEST_ANSWER, LONGEST_TEXT, MODEL_NAME, PORT, SMALL_CARD_TEXT};
 use serde_json::{json, Value};
 
-/// The name that apps use for the model.
-const NAME: &str = "qwen4-35b";
+use crate::protect::{self, Power, ProtectArgs};
+
 const FOLDER: &str = "qwen4-35b-a3b";
 /// A fixed version of the files, so that the sums below stay right.
 const SOURCE: &str = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06";
@@ -35,8 +36,6 @@ const IMAGES: &str = "mmproj-Qwen4-35B-A3B-Q8_0.gguf";
 
 /// Disk space to leave free, for saved chats.
 const SPARE_DISK: u64 = 5_000_000_000;
-/// The CUDA 12.4 calls need this driver.
-const DRIVER: u32 = 550;
 
 #[derive(clap::Args)]
 pub struct SetupArgs {
@@ -50,7 +49,7 @@ pub struct SetupArgs {
 
 #[derive(clap::Args)]
 pub struct StartArgs {
-    #[arg(long, default_value_t = 8090)]
+    #[arg(long, default_value_t = PORT)]
     port: u16,
     /// Address to listen on. 0.0.0.0 lets other devices connect; set --api-key too.
     #[arg(long, default_value = "127.0.0.1")]
@@ -73,29 +72,28 @@ struct Sizes {
     vram_gb: f64,
     ctx: usize,
     stream_gb: u32,
-    /// What will be slower than on the PC that Omni was made on.
+    /// What won't be as good as on a larger PC.
     warnings: Vec<String>,
 }
 
-/// Picks the sizes, or says why the PC can't run the model. Measured on an RTX
-/// 3060 Ti with less memory allowed: 6 GB of VRAM wrote 64 tokens/s against 70,
-/// 3.9 GB didn't hold the model, and 12 GB of RAM (a 16 GB PC) wrote 20 to 32.
+/// Picks the sizes, or says why the PC can't run the model. docs/benchmark.md has the speeds with less memory.
 fn sizes(card: &Card, ram: u64) -> Result<Sizes> {
     let (vram, ram_gb) = (card.bytes as f64 / 1e9, ram as f64 / 1e9);
     ensure!(card.driver >= DRIVER, "The NVIDIA driver is version {}. Omni needs {DRIVER} or newer. Update the driver, then try again.", card.driver);
-    ensure!(vram >= 6.0, "The {} has {vram:.1} GB of memory. Omni needs a card with 6 GB or more.", card.name);
-    ensure!(ram_gb >= 15.0, "This PC has {} GB of RAM. Omni needs 16 GB or more, and 32 GB is best.", sold_ram(ram));
+    ensure!(vram >= LEAST_VRAM_GB as f64, "The {} has {vram:.1} GB of memory. Omni needs a card with {LEAST_VRAM_GB} GB or more.", card.name);
+    ensure!(sold_ram(ram) >= LEAST_RAM_GB, "This PC has {} GB of RAM. Omni needs {LEAST_RAM_GB} GB or more, and {BEST_RAM_GB} GB is best.", sold_ram(ram));
     let mut warnings = vec![];
-    if vram < 8.0 {
-        warnings.push("The card has less than 8 GB, so chats can be 65,536 tokens long instead of 131,072.".into());
+    let small_card = vram < FULL_VRAM_GB as f64;
+    if small_card {
+        warnings.push(format!("The card has less than {FULL_VRAM_GB} GB, so chats can be {SMALL_CARD_TEXT} tokens long instead of {LONGEST_TEXT}."));
     }
     let low_ram = ram_gb < 23.0;
     if low_ram {
-        warnings.push(format!("With {} GB of RAM, Omni often reads from the SSD. Expect about half the speed, and close other big programs.", sold_ram(ram)));
+        warnings.push(format!("With {} GB of RAM, Omni often reads from the SSD. Expect less than half the speed, and close other big programs.", sold_ram(ram)));
     }
-    // 8.2 of an 8 GB card's 8.59 GB. The rest is for CUDA and for reading pictures.
+    // The rest is for CUDA and for reading pictures.
     let vram_gb = ((vram - 0.38) * 100.0).floor() / 100.0;
-    Ok(Sizes { vram_gb, ctx: if vram < 8.0 { 65536 } else { 131072 }, stream_gb: if low_ram { 4 } else { 8 }, warnings })
+    Ok(Sizes { vram_gb, ctx: if small_card { SMALL_CARD_TEXT } else { LONGEST_TEXT }, stream_gb: if low_ram { 4 } else { 8 }, warnings })
 }
 
 /// Reads a line of `nvidia-smi --query-gpu=name,driver_version,memory.total`.
@@ -119,7 +117,7 @@ fn ram() -> Result<u64> {
     Ok(kib.context("no MemTotal in /proc/meminfo")? * 1024)
 }
 
-/// RAM as the shop says it: Linux keeps a part for itself, so 32 GB shows as 31.
+/// RAM as it is sold: Linux keeps a part for itself, so 32 GB shows as 31.
 fn sold_ram(bytes: u64) -> u64 {
     bytes.div_ceil(2 << 30) * 2
 }
@@ -263,14 +261,56 @@ pub fn setup(a: SetupArgs) -> Result<()> {
     }
     write_json(&note()?, &json!({ "models": dir }))?;
 
+    limit_power(a.yes)?;
     println!("\nStarting the model for a test. This can take a minute.");
-    println!("It works. It answered 17 + 25 = 42 at {:.0} tokens per second.", test()?);
+    let (speed, link) = test()?;
+    println!("It works. It answered 17 + 25 = 42 at {speed:.0} tokens per second.");
+    if let Some(link) = link {
+        println!("{}", about_link(link));
+    }
     connect(&sizes, a.yes)?;
     // The installer's folder is often only in PATH after the next login.
     let found = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("omni").exists()));
     let command = if found { "omni".into() } else { std::env::current_exe()?.display().to_string() };
     println!("\nOmni is ready. Start it with:\n\n  {command} start\n");
     Ok(())
+}
+
+/// Offers to limit the card's power before the first test loads it.
+fn limit_power(yes: bool) -> Result<()> {
+    let Some(p) = Power::read() else { return Ok(()) };
+    if p.is_limited() {
+        println!("\nThe card's power is already limited to {:.0} W.", p.now());
+        return Ok(());
+    }
+    if yes {
+        println!("\nThe card can use its full power. To limit it, run: omni protect");
+        return Ok(());
+    }
+    let (watts, clock) = p.suggested();
+    println!("\nOmni can keep the card busy for hours. The card that Omni was made on shut off under that load until its power was limited.");
+    if ask(&format!("Limit the card from {:.0} W to {watts} W, and to {clock} MHz?", p.now()), false)? {
+        if let Err(e) = protect::protect(ProtectArgs::default()) {
+            println!("{e:#}\nSetup goes on without it. To try again later: omni protect");
+        }
+    }
+    Ok(())
+}
+
+/// PCIe generation and lanes in use, then the most that the card and the PC support.
+type Link = [u32; 4];
+
+fn parse_link(line: &str) -> Option<Link> {
+    let f: Vec<u32> = line.split(',').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    f.try_into().ok()
+}
+
+fn about_link([gen, lanes, best_gen, best_lanes]: Link) -> String {
+    let mut s = format!("The card's link to the PC is PCIe {gen}.0 x{lanes}.");
+    if gen < best_gen || lanes < best_lanes {
+        s += &format!(" It could be {best_gen}.0 x{best_lanes}, which is faster. Check that the card sits firmly in the main slot, without an extension cable.");
+    }
+    s
 }
 
 /// Stops the test server however the test ends.
@@ -288,8 +328,9 @@ fn curl_json(args: &[&str]) -> Option<Value> {
     out.status.success().then(|| serde_json::from_slice(&out.stdout).ok())?
 }
 
-/// Asks the model one question and gives its writing speed.
-fn test() -> Result<f64> {
+/// Asks the model a question. Gives its writing speed, and the card's link while it writes:
+/// a card at rest slows its link down.
+fn test() -> Result<(f64, Option<Link>)> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let log = std::env::temp_dir().join(format!("omni-setup-{}.log", std::process::id()));
     let file = std::fs::File::create(&log)?;
@@ -312,37 +353,43 @@ fn test() -> Result<f64> {
         std::thread::sleep(Duration::from_millis(500));
     }
     let chat = |question: &str, limit: usize| {
-        let body = json!({ "model": NAME, "messages": [{ "role": "user", "content": question }], "max_tokens": limit, "temperature": 0, "reasoning_effort": "none" });
+        let body = json!({ "model": MODEL_NAME, "messages": [{ "role": "user", "content": question }], "max_tokens": limit, "temperature": 0, "reasoning_effort": "none" });
         curl_json(&["-H", "Content-Type: application/json", "-d", &body.to_string(), &format!("{url}/chat/completions")])
     };
     let sum = chat("What is 17 + 25? Reply with the number only.", 20).ok_or_else(|| failed("The model didn't answer:"))?;
     if !sum["choices"][0]["message"]["content"].as_str().unwrap_or("").contains("42") {
         return Err(failed("The model gave a wrong answer to 17 + 25, so something is wrong with this setup:"));
     }
+    // The first answer is slow, because the experts it needs come from the disk.
+    chat("Write a Python class for a queue.", 200).ok_or_else(|| failed("The model stopped answering:"))?;
     let start = Instant::now();
+    let link = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(1));
+        parse_link(&protect::query("pcie.link.gen.current,pcie.link.width.current,pcie.link.gen.max,pcie.link.width.max")?)
+    });
     let code = chat("Write a Python class for a stack, with push, pop and peek.", 200).ok_or_else(|| failed("The model stopped answering:"))?;
     let speed = code["usage"]["completion_tokens"].as_f64().unwrap_or(0.0) / start.elapsed().as_secs_f64();
     std::fs::remove_file(&log).ok();
-    Ok(speed)
+    Ok((speed, link.join().ok().flatten()))
 }
 
 /// Offers to add Omni to the coding tools that this PC has.
 fn connect(s: &Sizes, yes: bool) -> Result<()> {
     let home = home()?;
-    let url = "http://127.0.0.1:8090/v1";
+    let url = format!("http://127.0.0.1:{PORT}/v1");
     let pi = json!({
         "name": "Omni", "baseUrl": url, "api": "openai-completions", "apiKey": "none",
         "models": [{
-            "id": NAME, "name": "Omni Qwen4 35B", "reasoning": true, "input": ["text", "image"],
+            "id": MODEL_NAME, "name": "Omni Qwen4 35B", "reasoning": true, "input": ["text", "image"],
             "thinkingLevelMap": { "off": "none", "minimal": null, "low": "low", "medium": "medium", "high": null, "max": "max" },
-            "contextWindow": s.ctx, "maxTokens": 32768, "compat": { "supportsReasoningEffort": true }
+            "contextWindow": s.ctx, "maxTokens": LONGEST_ANSWER, "compat": { "supportsReasoningEffort": true }
         }]
     });
     let opencode = json!({
         "npm": "@ai-sdk/openai-compatible", "name": "Omni", "options": { "baseURL": url },
-        "models": { NAME: {
+        "models": { MODEL_NAME: {
             "name": "Omni Qwen4 35B", "attachment": true, "tool_call": true, "modalities": { "input": ["text", "image"], "output": ["text"] },
-            "limit": { "context": s.ctx, "output": 32768 }
+            "limit": { "context": s.ctx, "output": LONGEST_ANSWER }
         } }
     });
     let tools = [
@@ -394,7 +441,7 @@ pub fn start(a: StartArgs) -> Result<Vec<String>> {
     let file = |name: &str| dir.join(name).to_str().map(String::from).context("the model folder's name isn't UTF-8");
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(4);
     let mut args: Vec<String> = ["omni", "serve", "--gpu", "--kv8", "--park-gb", "2", "--mtp", "--mtp-depth", "2"].map(String::from).into();
-    args.extend([format!("{NAME}={}", file(PARTS[0].name)?), format!("--images={}", file(IMAGES)?)]);
+    args.extend([format!("{MODEL_NAME}={}", file(PARTS[0].name)?), format!("--images={}", file(IMAGES)?)]);
     args.extend([format!("--host={}", a.host), format!("--port={}", a.port), format!("--threads={threads}")]);
     args.extend([format!("--vram-gb={}", s.vram_gb), format!("--ctx={}", s.ctx), format!("--stream-gb={}", s.stream_gb)]);
     args.extend(a.api_key.map(|k| format!("--api-key={k}")));
@@ -410,7 +457,6 @@ mod tests {
         let card = |line: &str| parse_card(line).unwrap();
         let ti = card("NVIDIA GeForce RTX 3060 Ti, 580.196.07, 8192");
         assert_eq!(ti, Card { name: "NVIDIA GeForce RTX 3060 Ti".into(), driver: 580, bytes: 8192 << 20 });
-        // rkb: the same options as its service.
         assert_eq!(sizes(&ti, 33_000_000_000).unwrap(), Sizes { vram_gb: 8.2, ctx: 131072, stream_gb: 8, warnings: vec![] });
         let six = sizes(&card("RTX 2060, 550.54, 6144"), 33_000_000_000).unwrap();
         assert_eq!((six.vram_gb, six.ctx, six.warnings.len()), (6.06, 65536, 1));
@@ -420,6 +466,13 @@ mod tests {
         assert!(sizes(&card("GTX 1650, 580.1, 4096"), 33_000_000_000).is_err());
         assert!(sizes(&card("RTX 3060 Ti, 535.183.01, 8192"), 33_000_000_000).unwrap_err().to_string().contains("driver"));
         assert!(parse_card("[N/A]").is_none());
+    }
+
+    #[test]
+    fn tells_when_the_link_is_slow() {
+        assert_eq!(about_link(parse_link("4, 16, 4, 16").unwrap()), "The card's link to the PC is PCIe 4.0 x16.");
+        assert!(about_link(parse_link("3, 4, 4, 16").unwrap()).contains("could be 4.0 x16"));
+        assert_eq!(parse_link("[N/A], 16, 4, 16"), None);
     }
 
     #[test]

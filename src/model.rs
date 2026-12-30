@@ -25,7 +25,7 @@
 //! so every RMSNorm multiplies by the stored weight as-is.
 //!
 //! Two layouts can't be read from the file, so they are options (see `Options`).
-//! Tested on "The capital of France is": Tile + PerHead predicts " Paris" at 64%;
+//! Tested on "The capital of France is": Tile + PerHead predicts " Paris";
 //! the other three combinations miss it. Those two are the defaults.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,7 +83,6 @@ pub struct Options {
     pub mtp_order: MtpOrder,
     /// Renormalize the top-k expert weights to sum to 1.
     pub moe_norm_topk: bool,
-    /// Print the RMS of the hidden state after every layer to stderr.
     pub trace: bool,
 }
 
@@ -99,11 +98,7 @@ pub struct MtpOut {
     pub hidden: Vec<f32>,
 }
 
-/// Row chunks per expert matrix on the CPU: half the pool's threads (the
-/// physical cores with hyperthreading), or OMNI_EXPERT_SPLIT for experiments.
-/// Measured on 4 threads / 2 cores, 35B, two prompts: split 1 31.9/33.2
-/// tokens/s, 2 32.2/34.2, 4 30.2/32.8, 8 28.2/30.7 (smaller chunks pay more
-/// per-task overhead than they gain in balance).
+/// Row chunks per expert matrix on the CPU: half the pool's threads, or OMNI_EXPERT_SPLIT. More chunks were slower.
 pub fn expert_split() -> usize {
     static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("OMNI_EXPERT_SPLIT").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n >= 1).unwrap_or_else(|| (rayon::current_num_threads() / 2).max(1)))
@@ -120,7 +115,6 @@ struct ExpertTensor<'d> {
 }
 
 impl ExpertTensor<'_> {
-    /// Rows `rows` of expert `e` times each input, on the calling thread.
     fn matmul_rows(&self, e: usize, xs: &[Vec<f32>], rows: std::ops::Range<usize>) -> Result<Vec<Vec<f32>>> {
         ensure!(e < self.n, "{}: expert {e} out of {}", self.name, self.n);
         ensure!(rows.end <= self.rows && rows.start <= rows.end, "{}: rows {rows:?} out of {}", self.name, self.rows);
@@ -141,16 +135,15 @@ impl ExpertTensor<'_> {
 /// A DeltaNet layer's (S, conv) at some point.
 type DeltaSnap = (Vec<f32>, Vec<f32>);
 
-/// Saved DeltaNet states (one entry per layer; `None` for attention layers
-/// and for layers the device holds), for undoing rejected draft tokens.
+/// Saved DeltaNet states, one per layer, for undoing rejected guesses. `None` for attention layers and for layers the
+/// device holds.
 pub struct Checkpoint {
     snaps: Vec<Option<DeltaSnap>>,
     /// Position of the pass's first token.
     base: usize,
     /// The CPU snapshots are the state after token `base + i` (save_after).
     cpu_after: Option<usize>,
-    /// The device can restore positions base+1..=base+device (its DeltaNet
-    /// snapshots); 0 when it holds no DeltaNet layers or took none.
+    /// The device can restore positions base+1..=base+device.
     device: usize,
     /// The device holds the DeltaNet layers (their `snaps` are None).
     device_dn: bool,
@@ -172,43 +165,35 @@ pub type NormedAndLogits = (Vec<Vec<f32>>, Option<Vec<Vec<f32>>>);
 
 /// One token's routed experts: (expert id, weight).
 pub type Routes = Vec<(u32, f32)>;
-/// Computes the given routes on the CPU; returns each token's weighted sum.
 pub type CpuExperts<'a> = dyn Fn(&[Routes]) -> Result<Vec<Vec<f32>>> + Sync + 'a;
 
-/// Something that can compute some matrix-vector products faster than the CPU
-/// (the CUDA backend). Returns `None` for tensors it doesn't hold, and the
-/// model falls back to the CPU for those.
+/// Computes some of the matrix products faster than the CPU (the CUDA backend). Returns `None` for what it doesn't
+/// hold, and the CPU does that.
 pub trait Accel: Sync {
     fn matvec(&self, name: &str, x: &[f32]) -> Option<Result<Vec<f32>>>;
     /// One product per input vector; `None` falls back to the CPU.
     fn matmul(&self, _name: &str, _xs: &[Vec<f32>]) -> Option<Result<Vec<Vec<f32>>>> {
         None
     }
-    /// A whole DeltaNet layer (projections through output projection) with the
-    /// recurrent state kept on the device. `None` when the device doesn't run it.
+    /// A whole DeltaNet layer, with its state kept on the device.
     fn deltanet(&self, _layer: usize, _seq: u64, _pos0: usize, _xs: &[Vec<f32>]) -> Option<Result<Vec<Vec<f32>>>> {
         None
     }
-    /// Several matrices applied to the same inputs in one submission (one wait
-    /// instead of one per matrix). `None` unless the device holds all of them.
+    /// Several matrices applied to the same inputs in one go. `None` unless the device holds all of them.
     fn matmul_many(&self, _names: &[&str], _xs: &[Vec<f32>]) -> Option<Result<Vec<Vec<Vec<f32>>>>> {
         None
     }
-    /// Attention for consecutive tokens at `pos0..`, with the layer's KV cache
-    /// kept on the device: appends `ks`/`vs`, returns one output per query.
-    /// `seq` is the conversation's id. `None` means this layer runs on the CPU.
+    /// Attention for consecutive tokens at `pos0..`, with the KV cache on the device: appends `ks` and `vs`,
+    /// returns one output per query. `seq` is the conversation's id.
     fn attention(&self, _layer: usize, _seq: u64, _pos0: usize, _qs: &[Vec<f32>], _ks: &[Vec<f32>], _vs: &[Vec<f32>]) -> Option<Result<Vec<Vec<f32>>>> {
         None
     }
-    /// A product where the device computes the last rows while `cpu(r)` computes
-    /// the first `r` rows at the same time. `None` when the device holds no
-    /// rows of this tensor.
+    /// A product where the device computes the last rows while `cpu(r)` computes the first `r` rows.
     fn split_matmul(&self, _name: &str, _xs: &[Vec<f32>], _cpu: &dyn Fn(usize) -> Result<Vec<Vec<f32>>>) -> Option<Result<Vec<Vec<f32>>>> {
         None
     }
-    /// A MoE layer: the device computes the routed experts it holds plus the
-    /// shared expert (scaled by `shared_scale`), and calls `cpu` with the routes
-    /// it doesn't hold, at the same time. Returns each token's full MoE output.
+    /// A MoE layer: the device computes the experts it holds and the shared expert (scaled by `shared_scale`),
+    /// and calls `cpu` with the other routes. Returns each token's output.
     fn moe(&self, _layer: usize, _xs: &[Vec<f32>], _routes: &[Routes], _shared_scale: &[f32], _cpu: &CpuExperts) -> Option<Result<Vec<Vec<f32>>>> {
         None
     }
@@ -217,7 +202,6 @@ pub trait Accel: Sync {
     fn run_model(&self, _seq: u64, _pos0: usize, _tokens: &[u32]) -> Result<Vec<f32>> {
         bail!("this device doesn't run whole models")
     }
-    /// Opens the file that lets the device read pictures.
     fn open_eyes(&self, _path: &std::path::Path) -> Result<()> {
         bail!("this device doesn't read pictures")
     }
@@ -243,20 +227,16 @@ pub trait Accel: Sync {
     fn run_drafts_with(&self, _seq: u64, _pos0: usize, _tokens: &[u32], _pick: &mut dyn FnMut(&[f32]) -> Result<u32>) -> Result<Vec<u32>> {
         bail!("this device doesn't run whole models")
     }
-    /// Starts a resident pass: the device keeps these hidden states between
-    /// layers (norms, DeltaNet and residual adds run there). `None` when the
-    /// device can't run one; then the model uses the per-layer path.
+    /// Starts a resident pass: the device keeps these hidden states between layers. `None` when it can't.
     fn res_begin(&self, _xs: &[Vec<f32>]) -> Option<Result<()>> {
         None
     }
-    /// Resident pass: norm, DeltaNet layer and residual add on the device. With
-    /// `snapshot`, keeps states for undoing tokens of this pass; returns how
-    /// many positions after pos0 can be restored.
+    /// Resident pass: norm, DeltaNet layer and residual add. With `snapshot`, keeps states for undoing this
+    /// pass's tokens, and returns how many positions after pos0 can be restored.
     fn res_deltanet(&self, _layer: usize, _seq: u64, _pos0: usize, _snapshot: bool) -> Result<usize> {
         bail!("this device has no resident pass")
     }
-    /// Resident pass: norms the hidden states with `norm` and returns them,
-    /// plus the logits of `router` applied to them.
+    /// Resident pass: returns the hidden states normed with `norm`, and the logits of `router` for them.
     fn res_norm(&self, _norm: &str, _router: Option<&str>) -> Result<NormedAndLogits> {
         bail!("this device has no resident pass")
     }
@@ -264,8 +244,8 @@ pub trait Accel: Sync {
     fn res_add(&self, _ys: &[Vec<f32>]) -> Result<()> {
         bail!("this device has no resident pass")
     }
-    /// Resident pass: a MoE layer on the last normed states (`hs` is their
-    /// host copy, for `cpu`); the output is added to the hidden states.
+    /// Resident pass: a MoE layer on the last normed states, added to the hidden states. `hs` is their host copy,
+    /// for `cpu`.
     fn res_moe(&self, _layer: usize, _hs: &[Vec<f32>], _routes: &[Routes], _shared_scale: &[f32], _cpu: &CpuExperts) -> Result<()> {
         bail!("this device has no resident pass")
     }
@@ -273,8 +253,7 @@ pub trait Accel: Sync {
     fn res_end(&self) -> Result<Vec<Vec<f32>>> {
         bail!("this device has no resident pass")
     }
-    /// Saves which experts the device caches, for preloading on the next start.
-    /// `None` when the device has no expert cache.
+    /// Saves which experts the device holds, for the next start. `None` without an expert cache.
     fn save_hot(&self, _path: &std::path::Path, _fingerprint: u64) -> Result<Option<usize>> {
         Ok(None)
     }
@@ -282,21 +261,16 @@ pub trait Accel: Sync {
     fn res_peek(&self) -> Result<Vec<Vec<f32>>> {
         bail!("this device has no resident pass")
     }
-    /// Cuts conversation `seq` back to `len` positions on the device: KV caches,
-    /// and DeltaNet states from the last pass's snapshots.
+    /// Cuts conversation `seq` back to `len` positions on the device.
     fn rollback_kv(&self, _seq: u64, _len: usize) -> Result<()> {
         Ok(())
     }
-    /// Copies conversation `seq`'s device state (its KV caches and DeltaNet
-    /// states, plus the MTP draft cache) to host memory. The device keeps its
-    /// copy, so the conversation can go on. `None`: the device holds nothing
-    /// for conversations.
+    /// Copies conversation `seq`'s state from the device to RAM. The device keeps its copy.
     fn park(&self, _seq: u64) -> Result<Option<Parked>> {
         Ok(None)
     }
-    /// Writes a parked state back to the device for conversation `seq` (which
-    /// may differ from the parked conversation's id, to start a copy of it).
-    /// Whatever the device held for other conversations is gone afterwards.
+    /// Writes a parked state back for conversation `seq`, which may be a new one. The device then holds no other
+    /// conversation.
     fn unpark(&self, _seq: u64, _p: &Parked) -> Result<()> {
         Ok(())
     }
@@ -320,7 +294,6 @@ pub trait Accel: Sync {
     fn read_parked(&self, _r: &mut crate::persist::R) -> Result<Parked> {
         bail!("this device can't read a parked state")
     }
-    /// One-line summary for the end of a run (memory used, data moved).
     fn report(&self) -> Option<String> {
         None
     }
@@ -328,14 +301,11 @@ pub trait Accel: Sync {
 
 /// A conversation's device state in host memory (see `Accel::park`).
 pub struct Parked {
-    /// Host bytes held.
     pub bytes: usize,
-    /// The device's own format.
     pub data: Box<dyn std::any::Any + Send>,
 }
 
-/// Routed experts on the CPU: `routes[t]` lists (expert, weight) for token t.
-/// Tokens are grouped by expert so each expert's weights are read once.
+/// Routed experts on the CPU: `routes[t]` lists (expert, weight) for token t. Each expert's weights are read once.
 /// Returns each token's weighted sum.
 pub fn experts_cpu(file: &GgufFile, hidden: usize, layer: usize, xs: &[Vec<f32>], routes: &[Routes]) -> Result<Vec<Vec<f32>>> {
     let p = format!("blk.{layer}.");
@@ -345,10 +315,8 @@ pub fn experts_cpu(file: &GgufFile, hidden: usize, layer: usize, xs: &[Vec<f32>]
             by_expert.entry(e).or_default().push((t, w));
         }
     }
-    // Every matrix is split into `expert_split()` row chunks, so the work
-    // spreads more evenly over the pool when only 1-3 experts miss.
-    // The tasks only see plain weight slices (the model holds the GPU handle,
-    // which can't be shared across threads).
+    // Row chunks spread the work better over the pool when only 1 to 3 experts miss. The tasks only see weight
+    // slices, because the GPU handle can't be shared across threads.
     let part = |n: &str| -> Result<ExpertTensor> {
         let name = format!("{p}ffn_{n}_exps.weight");
         let (t, d) = file.tensor_data(&name)?;
@@ -440,10 +408,6 @@ pub fn top_experts(logits: Vec<Vec<f32>>, k: usize, renormalize: bool) -> Result
         .collect())
 }
 
-/// Most tokens to guess at once when text is copied. With the token before them they fill
-/// a group, whose missed experts the GPU computes: 5.6 ms a token, against 7 for 17 tokens.
-pub const MAX_COPY: usize = 63;
-
 /// Time spent in each part of the forward pass, for `--profile`.
 #[derive(Default)]
 pub struct Profile {
@@ -451,13 +415,9 @@ pub struct Profile {
     cpu_matmul: AtomicU64,
     deltanet: AtomicU64,
     attention: AtomicU64,
-    /// Whole MTP block runs (overlaps the matmul and attention lines).
     mtp: AtomicU64,
-    /// Whole MoE layers (overlaps the matmul lines).
     moe: AtomicU64,
-    /// Routed experts computed on the CPU (part of the CPU matmul line).
     cpu_experts: AtomicU64,
-    /// MoE routers (part of the CPU matmul line).
     router: AtomicU64,
     total: AtomicU64,
 }
@@ -521,8 +481,7 @@ static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub enum LayerState {
-    /// f16 K and V for every past position, `n_head_kv * head_dim` values per
-    /// position. Stays empty when the GPU holds this layer's KV cache.
+    /// f16 K and V for every past position. Empty when the GPU holds this layer's cache.
     Attention { k: Vec<f16>, v: Vec<f16> },
     /// `s`: one [key_dim x value_dim] matrix per value head.
     /// `conv`: the last (kernel - 1) qkv inputs, oldest first.
@@ -530,8 +489,7 @@ pub enum LayerState {
 }
 
 impl State {
-    /// A copy under a new id: an independent conversation that continues from
-    /// the same point. The device state, if any, has to be put back separately
+    /// A copy under a new id, which continues from the same point. The device state has to be put back separately
     /// (`Accel::unpark` with the new id).
     pub fn fork(&self) -> Self {
         Self { id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed), pos: self.pos, layers: self.layers.clone() }
@@ -649,8 +607,8 @@ impl<'a> Model<'a> {
         xs.iter().map(|x| self.matvec(name, x)).collect()
     }
 
-    /// Row sharing: when the accelerator holds pinned rows of this Q8_0 matrix,
-    /// it computes the last rows while the CPU computes the first ones.
+    /// When the accelerator holds pinned rows of this matrix, it computes the last rows while the CPU computes
+    /// the first ones.
     fn split(&self, name: &str, t: &TensorInfo, d: &[u8], xs: &[Vec<f32>]) -> Option<Result<Vec<Vec<f32>>>> {
         if t.ty != GgmlType::Q8_0 {
             return None;
@@ -667,8 +625,8 @@ impl<'a> Model<'a> {
         self.accel.and_then(|a| a.split_matmul(name, xs, &cpu)).map(|r| r.with_context(|| format!("shared product {name}")))
     }
 
-    /// Several projections of the same inputs; batched on the device when it
-    /// holds all of them. Checks each output's length.
+    /// Several projections of the same inputs, in one go when the device holds all of them. Checks each output's
+    /// length.
     fn project_many(&self, names: &[&str], xs: &[Vec<f32>], wants: &[usize]) -> Result<Vec<Vec<Vec<f32>>>> {
         let t0 = Instant::now();
         if let Some(r) = self.accel.and_then(|a| a.matmul_many(names, xs)) {
@@ -683,7 +641,7 @@ impl<'a> Model<'a> {
         names.iter().zip(wants).map(|(n, w)| self.project(n, xs, *w)).collect()
     }
 
-    /// matmul, then check every output has the length the architecture expects.
+    /// `matmul`, then a check of each output's length.
     fn project(&self, name: &str, xs: &[Vec<f32>], want: usize) -> Result<Vec<Vec<f32>>> {
         let ys = self.matmul(name, xs)?;
         ensure!(ys.len() == xs.len(), "{name} returned {} outputs for {} inputs", ys.len(), xs.len());
@@ -715,8 +673,7 @@ impl<'a> Model<'a> {
         Ok(out)
     }
 
-    /// One product per input for expert `e` of a stacked expert tensor
-    /// (`[cols, rows, n_expert]`), reading only that expert's bytes.
+    /// One product per input for expert `e` of a stacked tensor (`[cols, rows, n_expert]`).
     pub fn expert_matmul(&self, name: &str, e: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
         let (t, d) = self.tensor(name)?;
         ensure!(t.dims.len() == 3, "{name} is not a stacked expert tensor: dims {:?}", t.dims);
@@ -732,19 +689,17 @@ impl<'a> Model<'a> {
         .with_context(|| format!("{name}, expert {e}"))
     }
 
-    /// See the free function `experts_cpu`.
     pub fn experts_cpu(&self, layer: usize, xs: &[Vec<f32>], routes: &[Routes]) -> Result<Vec<Vec<f32>>> {
         experts_cpu(self.file, self.cfg.hidden, layer, xs, routes)
     }
 
-    /// The router: softmax over all experts, the top `n_expert_used`, weights
-    /// renormalized to sum to 1 (unless --moe-norm-topk false).
+    /// The router: softmax over all experts, then the top `n_expert_used` with weights that sum to 1 (unless
+    /// --moe-norm-topk false).
     fn route(&self, layer: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<(u32, f32)>>> {
         let logits = self.project(&format!("blk.{layer}.ffn_gate_inp.weight"), xs, self.cfg.n_expert)?;
         self.route_logits(layer, logits)
     }
 
-    /// Top-k routing from router logits (see `route`).
     fn route_logits(&self, layer: usize, logits: Vec<Vec<f32>>) -> Result<Vec<Vec<(u32, f32)>>> {
         let c = &self.cfg;
         ensure!(logits.iter().all(|l| l.len() == c.n_expert), "layer {layer}: router gave logits of the wrong size (expected {})", c.n_expert);
@@ -1052,8 +1007,7 @@ impl<'a> Model<'a> {
         self.forward_batch(state, &[token])
     }
 
-    /// A run of consecutive tokens through every layer as one batch (each weight
-    /// matrix is read once for the whole run). Returns the logits after the last token.
+    /// Consecutive tokens through every layer as one batch. Returns the logits after the last one.
     pub fn forward_batch(&self, state: &mut State, tokens: &[u32]) -> Result<Vec<f32>> {
         let (xs, _) = self.run_layers(state, tokens, None)?;
         let last = xs.last().context("no hidden state after the last layer")?;
@@ -1062,16 +1016,13 @@ impl<'a> Model<'a> {
         Ok(logits)
     }
 
-    /// DeltaNet on the device, timed; `None` when the device doesn't run it.
     fn gpu_deltanet(&self, layer: usize, seq: u64, pos0: usize, xs: &[Vec<f32>]) -> Option<(Result<Vec<Vec<f32>>>, Instant)> {
         let t0 = Instant::now();
         self.accel.and_then(|a| a.deltanet(layer, seq, pos0, xs)).map(|r| (r, t0))
     }
 
-    /// Runs tokens through all layers. Returns each token's hidden state after
-    /// the last layer (before the final norm), and, when `save_after` is given,
-    /// a checkpoint of the recurrent state right after that token, so the
-    /// tokens after it can be undone with `rollback`.
+    /// Runs tokens through all layers. Returns each token's hidden state before the final norm. With
+    /// `save_after`, also a checkpoint of the state right after that token, for `rollback`.
     pub fn run_layers(&self, state: &mut State, tokens: &[u32], save_after: Option<usize>) -> Result<(Vec<Vec<f32>>, Checkpoint)> {
         ensure!(!tokens.is_empty(), "run_layers got no tokens");
         self.cfg.ensure_runnable()?;
@@ -1150,14 +1101,9 @@ impl<'a> Model<'a> {
         Ok((xs, cp))
     }
 
-    /// `run_layers` with the hidden states kept on the device (`res_begin` was
-    /// called). Per MoE layer only the normed input and router logits come
-    /// back (routing and the CPU experts need them); DeltaNet layers, norms and
-    /// residual adds stay on the device. NaN/inf checks run on what comes back:
-    /// the MoE input of layer i covers the residual after layer i's mixer.
-    /// With `snapshot`, the device keeps DeltaNet states for undoing this
-    /// pass's tokens; the second value is how many positions after pos0 it can
-    /// restore (the least over all DeltaNet layers).
+    /// `run_layers` with the hidden states kept on the device. Only the MoE inputs and router logits come back,
+    /// and the NaN checks run on those. With `snapshot`, the second value is how many positions after pos0 the
+    /// device can restore.
     fn run_layers_resident(&self, a: &dyn Accel, state: &mut State, n: usize, pos0: usize, snapshot: bool) -> Result<(Vec<Vec<f32>>, usize)> {
         let mut restorable = usize::MAX;
         for i in 0..self.cfg.n_layers {
@@ -1213,7 +1159,6 @@ impl<'a> Model<'a> {
         Ok((xs, if restorable == usize::MAX { 0 } else { restorable }))
     }
 
-    /// Logits for several hidden states, reading the output head once.
     pub fn logits_batch(&self, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
         let t0 = Instant::now();
         let hs = self.norm("output_norm.weight", xs)?;
@@ -1223,8 +1168,7 @@ impl<'a> Model<'a> {
         Ok(ls)
     }
 
-    /// Undoes the tokens after a checkpoint: restores DeltaNet states, cuts the KV
-    /// caches back to `pos` positions, and sets the position to `pos`.
+    /// Undoes the tokens after a checkpoint and sets the position to `pos`.
     pub fn rollback(&self, state: &mut State, cp: Checkpoint, pos: usize) -> Result<()> {
         ensure!(pos <= state.pos, "rollback to position {pos}, but the state is only at {}", state.pos);
         ensure!(cp.restores(pos), "the checkpoint of the pass at position {} can't restore position {pos}", cp.base);
@@ -1255,11 +1199,10 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// Most draft tokens one verification pass may carry (the GPU path checks
-    /// at most 8 tokens per pass, the draft's first token included).
+    /// Most guesses one pass may check. The GPU path takes 8 tokens, with the one before the guesses.
     pub fn max_drafts(&self) -> usize {
         if self.cfg.qwen4.is_some() {
-            MAX_COPY
+            crate::settings::MOST_COPY
         } else if self.cfg.is_moe() && self.accel.is_some() {
             7
         } else {
@@ -1267,19 +1210,14 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Whether the file has a multi-token-prediction block.
     pub fn has_mtp(&self) -> bool {
         self.cfg.n_nextn > 0 && self.file.header.tensor(&format!("blk.{}.nextn.eh_proj.weight", self.cfg.n_layers)).is_some()
     }
 
-    /// Runs the MTP block on (token, hidden) pairs. Pair k combines the
-    /// embedding of the token at main position k+1 with the main model's hidden
-    /// state at position k, and lands at MTP cache index `k0 + i`. Returns the
-    /// MTP's logits for the last pair when `want_logits` (its guess for the
-    /// token after that one).
-    /// The second value of the result is the MTP block's own output hidden state
-    /// for the last pair (before its final norm); chained drafting feeds it back
-    /// in as the "hidden state" of the next guess.
+    /// Runs the MTP block on (token, hidden) pairs. Pair k joins the embedding of the token at position k+1 with
+    /// the main model's hidden state at position k, and lands at MTP cache index `k0 + i`. Returns the logits for
+    /// the last pair when `want_logits`, and the block's own hidden state for it, which the next guess in a chain
+    /// starts from.
     pub fn mtp_forward(&self, mst: &mut LayerState, k0: usize, toks: &[u32], hidden: &[Vec<f32>], want_logits: bool) -> Result<Option<MtpOut>> {
         ensure!(!toks.is_empty() && toks.len() == hidden.len(), "MTP got {} tokens and {} hidden states", toks.len(), hidden.len());
         let t0 = Instant::now();

@@ -7,17 +7,20 @@ use clap::{Parser, Subcommand};
 use omni::config::ModelConfig;
 use omni::gguf::{GgufFile, Header};
 use omni::q8::Kernel;
-use omni::model::{Accel, HeadMap, Model, MtpHidden, MtpOrder, Options, QLayout, State, MAX_COPY};
+use omni::model::{Accel, HeadMap, Model, MtpHidden, MtpOrder, Options, QLayout, State};
 #[cfg(feature = "cuda")]
 use omni::cuda::qwen4::Qwen4Gpu;
 use omni::reference::{Reference, Rows};
 use omni::session::{DraftConfig, Session};
+use omni::settings;
 use omni::tokenizer::Tokenizer;
 use omni::plan::{gb, make_plan, Device, PlanOptions};
 use omni::chat::Effort;
 use omni::qwen4::{check_tensors, plan_memory, MemoryOptions, Qwen4Config, RAM_RESERVE, VRAM_RESERVE};
 
 mod serve;
+#[cfg(target_os = "linux")]
+mod protect;
 #[cfg(target_os = "linux")]
 mod setup;
 
@@ -36,6 +39,9 @@ enum Cmd {
     /// Start the server with the model from `omni setup`, with options that fit this PC.
     #[cfg(target_os = "linux")]
     Start(setup::StartArgs),
+    /// Limit the card's power, so that hours of work don't overload it.
+    #[cfg(target_os = "linux")]
+    Protect(protect::ProtectArgs),
     /// Print the model's metadata and config (reads the header only).
     Inspect {
         model: PathBuf,
@@ -65,7 +71,7 @@ enum Cmd {
         /// GPU memory bandwidth in GB/s (RTX 3060 Ti: 448).
         #[arg(long, default_value_t = 448.0)]
         gpu_bw: f64,
-        /// Effective RAM bandwidth in GB/s (dual-channel DDR4: ~40-45).
+        /// RAM bandwidth in GB/s (two channels of DDR4: about 40 to 45).
         #[arg(long, default_value_t = 45.0)]
         ram_bw: f64,
     },
@@ -102,7 +108,7 @@ enum Cmd {
         #[command(flatten)]
         cpu: CpuArgs,
     },
-    /// Chat with the model (greedy decoding, CPU only for now).
+    /// Ask the model one question.
     Generate {
         model: PathBuf,
         #[arg(long, required_unless_present = "prompt_file", conflicts_with = "prompt_file")]
@@ -126,9 +132,8 @@ enum Cmd {
         #[command(flatten)]
         cpu: CpuArgs,
     },
-    /// Chat with memory: the conversation's KV cache and DeltaNet state stay
-    /// between messages, so each turn only processes the new text. Reads one
-    /// message per line from stdin; /reset clears the conversation, /exit quits.
+    /// Chat in the terminal. The model remembers the conversation, so each turn only reads the new text. Takes
+    /// one message per line; /reset clears the conversation, /exit quits.
     Chat {
         model: PathBuf,
         #[arg(long, default_value_t = 512)]
@@ -173,30 +178,26 @@ enum Cmd {
         #[command(flatten)]
         cpu: CpuArgs,
     },
-    /// OpenAI-compatible HTTP server for harnesses (Hibiscus and others):
-    /// POST /v1/chat/completions (streaming, tool calls) and GET /v1/models.
-    /// Requests run one at a time; a request that continues the previous
+    /// Start a server that speaks the OpenAI API, for coding tools and other apps: POST /v1/chat/completions
+    /// (streaming, tool calls) and GET /v1/models. Requests run one at a time. One that continues an earlier
     /// conversation only reads its new messages.
     ///
-    /// Give several models as NAME=PATH to let clients pick one by name. One
-    /// model is in memory at a time: a request for another one unloads the
-    /// current model and loads the requested one (the first given loads at start).
+    /// Give several models as NAME=PATH to let apps pick one by name. One model is in memory at a time: a request
+    /// for another one unloads the current model and loads that one. The first one given loads at the start.
     Serve {
         #[arg(required = true, num_args = 1.., value_name = "MODEL")]
         models: Vec<String>,
         /// Address to listen on (0.0.0.0 = reachable from other machines).
         #[arg(long, default_value = "0.0.0.0")]
         host: String,
-        #[arg(long, default_value_t = 8080)]
+        #[arg(long, default_value_t = settings::SERVE_PORT)]
         port: u16,
-        /// Model name for /v1/models when one model is given without NAME=.
-        /// With one model, any name is accepted in requests. Default: the file
-        /// name without .gguf.
+        /// Model name for /v1/models when one model is given without NAME=. Default: the file name without
+        /// .gguf.
         #[arg(long)]
         name: Option<String>,
-        /// Longest answer when the request doesn't say (max_tokens). Thinking gets
-        /// half of an answer's limit, up to 16384 tokens.
-        #[arg(long, default_value_t = 32768)]
+        /// Longest answer when the request doesn't say (max_tokens). Thinking gets at most half of an answer's limit.
+        #[arg(long, default_value_t = settings::LONGEST_ANSWER)]
         max_tokens: usize,
         /// Let the model think before answering, unless the request turns it
         /// off (chat_template_kwargs.enable_thinking).
@@ -205,14 +206,12 @@ enum Cmd {
         /// Require this key as "Authorization: Bearer KEY".
         #[arg(long)]
         api_key: Option<String>,
-        /// Chats kept at once. Each request continues the chat whose text it
-        /// extends; the others wait in RAM (their GPU state copied out), so
-        /// switching between chats doesn't read them again.
-        #[arg(long, default_value_t = 4)]
+        /// Chats kept at once. The others wait in RAM, so switching between chats doesn't read them again.
+        #[arg(long, default_value_t = settings::CHATS)]
         chats: usize,
         /// RAM for chats waiting their turn, in GB. The least recently used
         /// chat is dropped when over it.
-        #[arg(long, default_value_t = 3.0)]
+        #[arg(long, default_value_t = settings::PARK_GB)]
         park_gb: f64,
         /// Let Qwen4 read PNG and JPEG pictures, with this file (mmproj-*.gguf).
         #[arg(long, value_name = "FILE")]
@@ -245,8 +244,8 @@ enum Cmd {
         #[command(flatten)]
         cpu: CpuArgs,
     },
-    /// Replay a route trace (recorded with OMNI_ROUTE_TRACE=path) against
-    /// expert cache policies and print each one's hit rate and loads per token.
+    /// Compare expert cache policies on a trace recorded with OMNI_ROUTE_TRACE=path: each one's hit rate and
+    /// loads per token.
     CacheSim {
         trace: PathBuf,
         /// Cached experts per layer.
@@ -265,8 +264,7 @@ enum Cmd {
 
 #[derive(clap::Args, Clone, Copy)]
 struct GpuArgs {
-    /// Run the matrix products of the GPU layers (from the plan) on the GPU.
-    /// Needs a build with `--features cuda`.
+    /// Use the graphics card. Needs a build with `--features cuda`.
     #[arg(long)]
     gpu: bool,
     /// VRAM for weights, in GB.
@@ -278,32 +276,23 @@ struct GpuArgs {
     /// What to do with layers that don't fit in VRAM.
     #[arg(long, value_enum, default_value_t = Offload::Cpu)]
     offload: Offload,
-    /// Row sharing for the CPU layers (with --offload cpu): the GPU may take up to
-    /// this share of each CPU-layer matrix's rows, copied from pinned RAM, while
-    /// the CPU does the rest at the same time. The share tunes itself per batch
-    /// size; one-token products (where RAM speed is the limit) stay on the CPU.
-    /// 0 turns it off. Pins this share of the CPU layers' weights in RAM.
-    /// Changes rounding a little from run to run; use 0 for byte-identical repeats.
+    /// With --offload cpu: the GPU computes up to this share of each CPU layer's rows, copied from pinned RAM.
+    /// The share tunes itself. 0 turns it off, and repeats are then the same to the byte.
     #[arg(long, default_value_t = 0.5)]
     pcie_frac: f64,
-    /// Longest conversation, in tokens, the GPU KV cache is sized for. Each
-    /// 1,000 tokens costs about 25 MB of VRAM.
+    /// Longest conversation, in tokens. Longer ones take more VRAM.
     #[arg(long, default_value_t = 16384)]
     ctx: usize,
-    /// Store the GPU KV cache as int8 with a scale per 32 values (Q8_0 style)
-    /// instead of f16: half the VRAM per token, so twice the --ctx for the same
-    /// VRAM. Near-lossless, but not bit-identical to f16.
+    /// Store the conversation's cache in 8 bits instead of 16: half the VRAM per token, with almost the same
+    /// results.
     #[arg(long)]
     kv8: bool,
-    /// MoE models: don't load the experts that were hot last time at startup,
-    /// and don't save them after each answer (they go to MODEL.hot).
+    /// MoE models: don't load the experts that were used most last time, and don't save them after each answer
+    /// (they go to MODEL.hot).
     #[arg(long)]
     no_hot_experts: bool,
-    /// MoE models, experimental (Betelgeuse-style): pin this many GB of RAM for
-    /// experts that miss VRAM. Missed experts held there are copied to the GPU
-    /// and run there, while the CPU runs the rest. 0 = off. Counts against
-    /// your RAM budget (the experts' file pages are released in exchange).
-    /// Qwen4 pins the file pages themselves, and keeps no second copy.
+    /// MoE models: pin this many GB of RAM, so that the GPU can compute some of the experts that aren't in VRAM.
+    /// 0 turns it off.
     #[arg(long, default_value_t = 0.0)]
     stream_gb: f64,
 }
@@ -313,7 +302,7 @@ struct CpuArgs {
     /// CPU threads for the layers computed on the CPU.
     #[arg(long, default_value_t = 4)]
     threads: usize,
-    /// Pin to these logical CPUs, like `taskset` (e.g. 6,7,14,15 = physical cores 6 and 7 on rkb).
+    /// Use only these logical CPUs, like `taskset` (example: 6,7,14,15).
     #[arg(long, value_delimiter = ',')]
     cpus: Option<Vec<usize>>,
     /// Q8_0 kernel for the CPU layers.
@@ -321,7 +310,6 @@ struct CpuArgs {
     cpu_kernel: Kernel,
 }
 
-/// Pins the process, starts the thread pool and picks the kernel.
 fn setup_cpu(c: &CpuArgs) -> Result<()> {
     if let Some(cpus) = &c.cpus {
         omni::q8::pin_to_cpus(cpus)?;
@@ -338,12 +326,11 @@ fn setup_cpu(c: &CpuArgs) -> Result<()> {
 enum Offload {
     /// Compute them on the CPU with --threads threads (default).
     Cpu,
-    /// Keep their weights in pinned RAM and stream them to the GPU each token
-    /// (uses about one CPU thread, but limited by PCIe speed).
+    /// Keep their weights in pinned RAM and copy them to the GPU for each token. PCIe speed limits this.
     Stream,
 }
 
-/// Options for layouts that can't be confirmed without a reference model.
+/// Options for trying out other layouts, and for guessing ahead.
 #[derive(clap::Args, Clone, Copy)]
 struct ExpArgs {
     /// How DeltaNet's 32 value heads map onto its 16 key heads.
@@ -355,41 +342,30 @@ struct ExpArgs {
     /// Print each layer's hidden-state RMS to stderr.
     #[arg(long)]
     trace: bool,
-    /// Prompt tokens processed together (each weight is read once per batch).
-    /// Default: 2048 for Qwen4, 32 for other models.
+    /// Prompt tokens read together. Each kind of model has its own default.
     #[arg(long)]
     batch: Option<usize>,
     /// Print where the time went (GPU and CPU products, DeltaNet, attention).
     #[arg(long)]
     profile: bool,
-    /// Speculative decoding with the model's MTP block: it guesses the next
-    /// token, and the main model checks two tokens per pass. Same output, faster.
+    /// Guess the next token with the model's MTP block, and check it in the same pass. Same output, faster.
     #[arg(long)]
     mtp: bool,
-    /// Pause MTP drafting while its running acceptance rate is below this; it
-    /// retries after 32 tokens. Default: 0.65 for the 9B (its break-even on
-    /// rkb), 0.4 for MoE models (measured best on the 35B). Qwen4 ignores this
-    /// and --mtp-min-p: it weighs each guess by its measured cost.
+    /// Pause MTP guesses while fewer than this share are right. Each kind of model has its own default. Qwen4
+    /// ignores this and --mtp-min-p, and weighs each guess by its measured cost.
     #[arg(long)]
     mtp_min: Option<f64>,
-    /// Longest chain of MTP guesses per pass (1 = one guess, no chaining).
-    /// Default: 2 for the 9B (code 9.5 -> 12.4 tokens/s with row sharing), 1 for
-    /// MoE models (on the 35B every verified token adds its own CPU experts, so
-    /// deeper chains lose: depth 1/2/3 ran at ~37/35/33 tokens/s).
+    /// Most MTP guesses in a row per pass. Each kind of model has its own default.
     #[arg(long)]
     mtp_depth: Option<usize>,
-    /// Add another chained MTP guess only when the MTP block gives it at least
-    /// this probability.
+    /// Add another MTP guess only when the block gives it at least this probability.
     #[arg(long, default_value_t = 0.5)]
     mtp_min_p: f32,
-    /// Lookup drafting: when the last 4 tokens appeared earlier in the
-    /// conversation, guess up to this many tokens that followed them (0 = off).
-    /// Helps when answers copy earlier text verbatim (e.g. returning a whole
-    /// file with a small edit); otherwise --mtp alone is faster. Try 8.
-    /// Qwen4 with --mtp guesses up to 63 by default, once 12 tokens are the same.
+    /// When the last tokens appeared earlier in the conversation, guess up to this many tokens that followed them
+    /// (0 turns it off). Helps when an answer copies earlier text. On by default for Qwen4 with --mtp.
     #[arg(long)]
     lookup: Option<usize>,
-    /// Pause lookup drafting while its running acceptance rate is below this.
+    /// Pause lookup guesses while fewer than this share are right.
     #[arg(long, default_value_t = 0.5)]
     lookup_min: f64,
     /// MoE models: renormalize the chosen experts' weights to sum to 1
@@ -416,7 +392,7 @@ impl ExpArgs {
 
     /// --lookup, with the default for this kind of model.
     fn lookup(&self, cfg: &ModelConfig) -> usize {
-        self.lookup.unwrap_or(if cfg.qwen4.is_some() && self.mtp { MAX_COPY } else { 0 })
+        self.lookup.unwrap_or(if cfg.qwen4.is_some() && self.mtp { settings::MOST_COPY } else { 0 })
     }
 
     /// --mtp-depth and --mtp-min, with the defaults for this kind of model.
@@ -447,6 +423,8 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Setup(a) => setup::setup(a),
         #[cfg(target_os = "linux")]
         Cmd::Start(a) => run(Cli::parse_from(setup::start(a)?).cmd),
+        #[cfg(target_os = "linux")]
+        Cmd::Protect(a) => protect::protect(a),
         Cmd::Inspect { model, tensors } => inspect(&Header::read_path(&model)?, tensors),
         Cmd::Plan { model, vram_gb, ram_gb, kv8, gpu_layers, ctx, gpu_bw, ram_bw } => {
             let h = Header::read_path(&model)?;
@@ -690,8 +668,8 @@ fn prefill(m: &Model, st: &mut State, ids: &[u32], batch: usize) -> Result<Vec<f
     Ok(logits)
 }
 
-/// Greedy generation until a stop token or `max_tokens`, printing as it goes.
-/// Returns (tokens, seconds, whether a stop token is already in the state).
+/// Writes the most likely tokens until a stop token or `max_tokens`, printing as it goes. Returns (tokens, seconds,
+/// whether a stop token is already in the state).
 fn respond(sess: &mut Session, tok: &Tokenizer, max_tokens: usize, stop: &[u32]) -> Result<(usize, f64, bool)> {
     use std::io::Write;
     let t0 = Instant::now();
@@ -727,7 +705,6 @@ fn respond(sess: &mut Session, tok: &Tokenizer, max_tokens: usize, stop: &[u32])
     Ok((n, t0.elapsed().as_secs_f64(), stop_fed))
 }
 
-/// Feeds prompt tokens and reports the speed.
 fn feed_prompt(sess: &mut Session, ids: &[u32], batch: usize) -> Result<()> {
     let t0 = Instant::now();
     sess.feed(ids)?;
@@ -758,7 +735,6 @@ struct Predict {
     /// Most likely next tokens to print.
     top: usize,
     max_tokens: usize,
-    /// Prompt tokens run together.
     batch: usize,
     score: bool,
     /// Longest text, prompt and answer together.
@@ -924,8 +900,8 @@ fn compare_qwen4(path: &std::path::Path, text: &str, batch: usize) -> Result<()>
         }
     };
     println!("error of each layer alone, relative to what the layer adds");
-    // The CPU's expert kernel rounds its inputs. Repeating a few tokens brings
-    // all their experts into VRAM, which leaves only the GPU's own error.
+    // The CPU's expert kernel rounds its inputs. Repeating a few tokens brings all their experts into VRAM, which
+    // leaves only the GPU's own error.
     let few = &ids[..ids.len().min(m.experts_per_layer / r.cfg.n_expert_used)];
     let mut xs = vec![r.streams(few)?];
     r.forward(&mut r.state(), few, |_, x| xs.push(x.clone()))?;
@@ -1097,8 +1073,8 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
             eprintln!("[turn {turn}: {} tokens already in the cache, {} new]", sess.pos(), ids.len());
             feed_prompt(&mut sess, &ids, exp.batch())?;
             let (n, secs, stop_fed) = respond(&mut sess, &tok, max_tokens, &stop)?;
-            // Close the assistant's turn so the next message continues the same
-            // conversation. An accepted MTP draft may have fed <|im_end|> already.
+            // Close the turn so that the next message continues the conversation. An accepted guess may
+            // have added <|im_end|> already.
             sess.feed(if stop_fed { &newline } else { &close }).context("closing the turn")?;
             Ok((n, secs))
         })();
@@ -1109,8 +1085,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
                 save_hot(m.accel, hot.as_ref());
             }
             Err(e) => {
-                // A failed turn may leave the state half-updated, so start fresh
-                // rather than continue from something inconsistent.
+                // A failed turn may leave the state half updated, so start fresh.
                 eprintln!("[turn {turn} failed: {e:#}]");
                 eprintln!("[the conversation was cleared so the next message starts fresh]");
                 sess = Session::new(&m, exp.drafts(&m.cfg), exp.batch())?;
@@ -1133,9 +1108,8 @@ fn prefill_check(path: &std::path::Path, text: &str, exp: ExpArgs, g: GpuArgs) -
     let ids = tok.encode(text)?;
     anyhow::ensure!(ids.len() >= 2, "use a longer text: it encodes to {} token(s)", ids.len());
 
-    // Run the two passes one after the other (a GPU KV cache follows one
-    // conversation at a time). Each continues 16 tokens past the prompt, so the
-    // caches must agree too, not just the last logits.
+    // One pass after the other, because the GPU's cache follows one conversation at a time. Each continues 16
+    // tokens past the prompt, so that the caches must agree too.
     let continue_16 = |st: &mut State, mut l: Vec<f32>| -> Result<(Vec<f32>, Vec<u32>)> {
         let first = l.clone();
         let mut gen = Vec::new();
@@ -1187,8 +1161,7 @@ fn prefill_check(path: &std::path::Path, text: &str, exp: ExpArgs, g: GpuArgs) -
 /// Uploads the GPU part of the plan, and pins the rest for streaming when
 /// `--offload stream`. Returns None when --gpu is off.
 #[cfg(feature = "cuda")]
-/// `max_drafts`: most draft tokens a verify pass carries (0 without drafting).
-/// `hot`: the hot-expert list to preload (MoE models), with the model's fingerprint.
+/// `max_drafts`: most guesses a pass checks. `hot`: the list of experts to load, with the model's fingerprint.
 fn setup_gpu(path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, mtp: bool, max_drafts: usize, hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
     let cfg = ModelConfig::from_header(&file.header)?;
     if cfg.qwen4.is_some() {
@@ -1214,10 +1187,8 @@ fn setup_gpu(path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, mtp: b
     if cfg.is_moe() {
         return setup_gpu_moe(file, &cfg, g, mtp, max_drafts, hot);
     }
-    // With --mtp the draft block's matrices go on the GPU too: each draft step
-    // then costs a few ms instead of ~15 on the CPU.
+    // With --mtp the block's matrices go on the GPU too, which makes a guess faster.
     let mtp_bytes = if mtp && cfg.n_nextn > 0 { omni::plan::layer_weight_bytes(&file.header, cfg.n_layers)? } else { 0 };
-    // Streaming needs two staging buffers, each the size of the largest layer.
     let staging = if g.offload == Offload::Stream {
         let mut max = 0;
         for i in 0..cfg.n_layers {
@@ -1303,8 +1274,7 @@ fn gpu_check(path: &std::path::Path, tensor: &str) -> Result<()> {
         let (t, d) = file.tensor_data(name)?;
         let (rows, cols) = (t.rows() as usize, t.cols() as usize);
         let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.37).sin()).collect();
-        // Compare with the exact f32 CPU path (dequantize each row, then dot): the
-        // default CPU kernels quantize the input to int8, which differs by design.
+        // Compare with the exact f32 CPU path. The default CPU kernels round the input to int8.
         let mut cpu = vec![0.0f32; rows];
         let mut row = vec![0.0f32; cols];
         for (r, o) in cpu.iter_mut().enumerate() {
@@ -1370,24 +1340,20 @@ fn cpu_check(path: &std::path::Path, tensor: &str) -> Result<()> {
     Ok(())
 }
 
-/// Opens the model for the rest of the run (the GPU expert cache keeps reading
-/// expert weights from the mapping, so it must outlive everything).
-/// Where the hot-expert list of a model lives (MODEL.hot next to the file),
-/// and the fingerprint (file size) that ties it to that file.
+/// The list of a model's most used experts (MODEL.hot next to the file), and the fingerprint that ties it to that
+/// file.
 struct HotList {
     path: PathBuf,
     fingerprint: u64,
 }
 
 impl HotList {
-    /// `None` when --no-hot-experts or without --gpu.
     fn for_model(model: &std::path::Path, file: &GgufFile, g: &GpuArgs) -> Option<Self> {
         (!g.no_hot_experts && g.gpu).then(|| Self { path: model.with_extension("hot"), fingerprint: file.fingerprint() })
     }
 }
 
-/// Saves the hot-expert list after an answer. Failing to save only costs the
-/// next start its preload, so it warns instead of failing the answer.
+/// Saves the list of experts after an answer. Failing only makes the next start slower, so it warns.
 fn save_hot(accel: Option<&dyn Accel>, hot: Option<&HotList>) {
     let (Some(a), Some(h)) = (accel, hot) else { return };
     if let Err(e) = a.save_hot(&h.path, h.fingerprint) {
@@ -1399,7 +1365,6 @@ fn open_static(path: &std::path::Path) -> Result<&'static GgufFile> {
     Ok(Box::leak(Box::new(GgufFile::open(path)?)))
 }
 
-/// Resident and file-backed RAM of this process, from /proc/self/status (Linux).
 fn ram_report() -> Option<String> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
     let kb = |key: &str| -> Option<f64> { s.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<f64>().ok() };
@@ -1412,24 +1377,21 @@ fn ram_report() -> Option<String> {
     ))
 }
 
-/// MoE models: dense parts, head and KV cache in VRAM, then as many experts per
-/// layer as the remaining budget holds; the rest stay in RAM for the CPU.
+/// MoE models: dense parts, head and KV cache in VRAM, then as many experts per layer as fit. The rest stay in RAM
+/// for the CPU.
 #[cfg(feature = "cuda")]
-/// GPU placement for MoE models. With `mtp`, the MTP block (layer n_layers)
-/// goes up as well: its dense matrices, a KV cache and a layer of the expert
-/// cache. With drafting (`max_drafts` > 0), DeltaNet snapshots for that many
-/// positions per pass, so rejected drafts are undone without re-running them.
+/// GPU placement for MoE models. With `mtp`, the MTP block goes up as well. With `max_drafts` > 0, there is room for
+/// a DeltaNet snapshot per guess, so that wrong ones are undone without a new pass.
 fn setup_gpu_moe(file: &'static GgufFile, cfg: &ModelConfig, g: GpuArgs, mtp: bool, max_drafts: usize, hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
     let t0 = Instant::now();
     let mut gpu = omni::cuda::Gpu::new(0)?;
     let mtp = mtp && cfg.n_nextn > 0;
-    // Layers with weights on the GPU, and with an expert cache.
     let gpu_layers = cfg.n_layers + usize::from(mtp);
     let mut dense = 0usize;
     for t in &file.header.tensors {
         let in_main = t.name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|i| i.parse::<usize>().ok()).is_some_and(|i| i < gpu_layers);
         let quant = matches!(t.ty, omni::gguf::GgmlType::Q8_0 | omni::gguf::GgmlType::Q4K | omni::gguf::GgmlType::Q6K);
-        // The f32 routers go up too: scoring 256 experts per layer is faster there.
+        // The f32 routers too: scoring 256 experts per layer is faster there.
         let router = t.ty == omni::gguf::GgmlType::F32 && t.name.ends_with(".ffn_gate_inp.weight");
         if in_main && (quant || router) && !t.name.contains("_exps") && t.rows() > 1 {
             gpu.upload(file, &t.name).with_context(|| format!("uploading {}", t.name))?;
@@ -1459,15 +1421,13 @@ fn setup_gpu_moe(file: &'static GgufFile, cfg: &ModelConfig, g: GpuArgs, mtp: bo
             gpu.upload_raw_f32(file, &format!("blk.{l}.{n}")).with_context(|| format!("uploading layer {l} {n}"))?;
         }
     }
-    // One snapshot per draft token (~2 MB per layer each); a verify pass carries
-    // at most 7 drafts on this path.
+    // One snapshot per guess, about 2 MB per layer.
     let snaps = max_drafts.min(7);
     gpu.enable_deltanet(&dn, cfg.ssm_groups, cfg.ssm_dt_rank, cfg.ssm_state, cfg.ssm_inner / cfg.ssm_dt_rank, cfg.ssm_conv_kernel, cfg.rms_eps, true, snaps, false)
         .context("setting up GPU DeltaNet")?;
 
-    // Experts: whatever the budget and the card's free memory leave, minus room
-    // for scratch buffers.
-    // A slot fits each part's largest size over all layers (formats can differ).
+    // Experts get what the budget and the card's free memory leave. A slot fits each part's largest size over all
+    // layers.
     let mut slot_bytes = 0u64;
     for part in ["gate", "up", "down"] {
         let mut most = 0;
@@ -1480,16 +1440,14 @@ fn setup_gpu_moe(file: &'static GgufFile, cfg: &ModelConfig, g: GpuArgs, mtp: bo
     let (free, total) = gpu.mem_info()?;
     let budget = (g.vram_gb * 1e9) as u64;
     let used = gpu.bytes + gpu.kv_bytes;
-    // Room left for scratch buffers and the CUDA context's own allocations.
-    // OMNI_VRAM_MARGIN_MB overrides it for experiments.
+    // Room for scratch buffers and CUDA itself. OMNI_VRAM_MARGIN_MB overrides it.
     let margin = std::env::var("OMNI_VRAM_MARGIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(300) * 1_000_000;
-    // VRAM slots that streamed experts are copied into (with --stream-gb).
     const STREAM_RING: usize = 24;
     let (tier_bytes, ring) = if g.stream_gb > 0.0 { ((g.stream_gb * 1e9) as u64, STREAM_RING) } else { (0, 0) };
     let avail = budget.saturating_sub(used).min((free as u64).saturating_sub(margin)).saturating_sub(ring as u64 * slot_bytes);
     let slots = (avail / (slot_bytes * gpu_layers as u64)) as usize;
     gpu.enable_experts(vec![file; gpu_layers], slots, tier_bytes, ring, omni::cuda::CachePolicy::OLDER).context("setting up the expert cache")?;
-    // Experts that were hot last time go in now, not one miss at a time.
+    // Experts that were used most last time go in now, not one miss at a time.
     if let Some(h) = hot.filter(|h| h.path.exists()) {
         let t_hot = Instant::now();
         match gpu.load_hot(&h.path, h.fingerprint) {
@@ -1566,8 +1524,7 @@ fn cache_sim(path: &std::path::Path, slots: usize, n_expert: usize) -> Result<()
         }
     }
     policies.push(("belady (upper bound)".to_string(), Policy::Belady));
-    // A load costs about as much as one CPU-computed miss (measured: ~0.17 ms
-    // each), so "cost" = warm misses + loads per token is what to minimize.
+    // A load costs about as much as a miss that the CPU computes, so cost = misses + loads per token.
     println!("{:<28} {:>8} {:>10} {:>12} {:>12} {:>8}", "policy", "hit %", "warm hit %", "misses/tok", "loads/token", "cost");
     for (name, p) in policies {
         let o = simulate(&steps, n_expert, slots, p).with_context(|| format!("simulating {name}"))?;

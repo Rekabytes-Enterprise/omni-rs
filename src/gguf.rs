@@ -182,7 +182,6 @@ pub struct Header {
 }
 
 impl Header {
-    /// Reads the header of a model: one file, or all parts of a split one.
     pub fn read_path(path: &Path) -> Result<Self> {
         Ok(Self::read_parts(path)?.0)
     }
@@ -306,7 +305,6 @@ impl Header {
         Ok(ends)
     }
 
-    /// Size of the whole model implied by the tensor table, all parts together.
     pub fn expected_file_size(&self) -> Result<u64> {
         Ok(self.expected_part_sizes()?.iter().sum())
     }
@@ -357,9 +355,8 @@ impl GgufFile {
         Ok(Self { header, parts, bases })
     }
 
-    /// Offset of a tensor's data, counting all parts end to end (see `release`).
-    /// Size of the model in bytes, all parts together. Saved chats and hot-expert
-    /// lists carry it to recognise the model they belong to.
+    /// Size of the model in bytes, all parts together. Saved chats and lists of experts carry it to recognise
+    /// their model.
     pub fn fingerprint(&self) -> u64 {
         self.parts.iter().map(|p| p.len() as u64).sum()
     }
@@ -369,9 +366,8 @@ impl GgufFile {
         Ok(self.bases[t.part] + (self.header.data_offsets[t.part] + t.offset) as usize)
     }
 
-    /// Drops this process's pages for a byte range (they are read from disk
-    /// again if touched later). Keeps RAM use down for weights that were copied
-    /// to the GPU. The range must lie in one part, as every tensor does.
+    /// Drops this process's pages for a byte range, to free RAM. They are read from the disk again if needed. The
+    /// range must lie in one part.
     pub fn release(&self, start: usize, len: usize) {
         const PAGE: usize = 4096;
         let part = self.bases.partition_point(|&b| b <= start).saturating_sub(1);
@@ -405,7 +401,6 @@ impl GgufFile {
         }
     }
 
-    /// Starts reading a range from the disk without waiting for it.
     pub fn prefetch(&self, start: usize, len: usize) {
         if let Some((map, from, n)) = self.pages_around(start, len) {
             let _ = map.advise_range(memmap2::Advice::WillNeed, from, n);

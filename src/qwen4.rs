@@ -1,8 +1,7 @@
 //! Qwen4 (`qwen4exp`): its extra settings, the tensors a file must have, and
 //! where each part goes on a machine with a small GPU.
 //!
-//! What differs from `qwen35moe`, and the phases to support it, are described in
-//! docs/qwen4-plan.md. `reference` runs the model.
+//! `reference` runs the model.
 
 use std::collections::HashSet;
 
@@ -351,11 +350,9 @@ pub struct MemoryOptions {
     pub kv8: bool,
 }
 
-/// VRAM for scratch buffers and CUDA's own use. Measured: 0.25 GB with 512
-/// tokens at once, 0.15 GB with 32.
+/// VRAM for scratch buffers and CUDA's own use.
 pub const VRAM_RESERVE: u64 = 300_000_000;
 /// RAM for the program itself: tokenizer, pinned buffers, thread stacks.
-/// Measured: 0.24 GB.
 pub const RAM_RESERVE: u64 = 300_000_000;
 
 #[derive(Debug, Clone)]

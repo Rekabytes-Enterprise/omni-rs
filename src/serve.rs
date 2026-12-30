@@ -1,17 +1,11 @@
-//! `omni serve`: an OpenAI-compatible HTTP server (`/v1/chat/completions`,
-//! `/v1/models`) for harnesses like Hibiscus.
+//! `omni serve`: an OpenAI-compatible HTTP server (`/v1/chat/completions`, `/v1/models`).
 //!
-//! One worker thread owns the model and a single conversation. With several
-//! models (NAME=PATH), one is in memory at a time: a request for another one
-//! unloads the current model, then loads the requested one. Requests queue
-//! up and run one at a time. When a request continues the conversation the
-//! worker already holds (the usual case: the client resends the history plus
-//! one new message), only the new part is read; otherwise the conversation
-//! starts over. 30 of the 35B's 40 layers keep a running state rather than a
-//! cache, so the state can't be cut back to an arbitrary earlier point.
+//! One worker thread owns the model, and requests wait in a queue. With several models
+//! (NAME=PATH), one is in memory at a time. When a request continues a conversation that the
+//! worker keeps, only the new part is read. Most layers keep a running state rather than a
+//! cache, so a conversation can only go back to a save point.
 //!
-//! The HTTP side is a small hand-written HTTP/1.1 server: one thread per
-//! connection, `Connection: close`, JSON bodies with Content-Length.
+//! The HTTP/1.1 server is written by hand: one thread per connection, `Connection: close`.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -28,31 +22,24 @@ use serde_json::{json, Value};
 use omni::chat::{self, Effort, Delta, OutputParser, ToolCall};
 use omni::config::ModelConfig;
 use omni::gguf::GgufFile;
-use omni::image::{from_data_url, Patches, Picture, MOST_TOKENS};
+use omni::image::{from_data_url, Patches, Picture};
 use omni::model::{Model, Parked};
 use omni::session::Session;
+use omni::settings::{MOST_PICTURE_TOKENS, MOST_TEMPERATURE, MOST_THINKING, READ_STEP, SAVE_AFTER_SECS, SAVE_POINTS, SAVE_POINTS_APART};
 use omni::tokenizer::Tokenizer;
 
 use crate::{open_static, ram_report, save_hot, setup_gpu, stop_tokens, ExpArgs, GpuArgs, HotList};
 
-/// Prompt tokens fed per step while reading a prompt; progress is reported
-/// (and the client kept alive) between steps.
+/// Prompt tokens read per step by the older models. Between steps the client hears of the progress.
 const FEED_STEP: usize = 512;
-/// The same for Qwen4, which reads prompts in groups of this size.
-const FEED_STEP_QWEN4: usize = 4096;
-/// Higher temperatures count as this one: many clients ask for 1 by default, and
-/// from there on the model mixes other languages into Malay text.
-const MAX_TEMPERATURE: f32 = 0.7;
 /// Largest request body accepted.
 const MAX_BODY: usize = 64 << 20;
 /// Answers remembered for re-use (see `chat::signature`).
 const MAX_EXACT: usize = 4096;
-/// Most tokens to think for. Some answers never stop thinking on their own.
-const MAX_THINKING: usize = 16384;
 
 /// Tokens to think for in an answer of up to `max_new`, so that room is left to answer.
 fn thinking_room(max_new: usize) -> usize {
-    MAX_THINKING.min(max_new / 2)
+    MOST_THINKING.min(max_new / 2)
 }
 
 pub struct ServeOptions {
@@ -86,9 +73,8 @@ struct Job {
 /// A request that names no model runs on whichever model is loaded.
 const ANY_MODEL: usize = usize::MAX;
 
-/// What the worker sends back for a job, in order: `Loading` when the model
-/// has to be swapped first, `Start`, any `Progress`,
-/// any `Delta`, then `Done` (or `Error` at any point).
+/// What the worker sends back for a job, in this order. `Loading` comes first when the model has to be swapped, and
+/// `Error` can come at any point.
 enum Event {
     Loading,
     Start,
@@ -159,8 +145,7 @@ pub fn serve(o: ServeOptions) -> Result<()> {
         .name("omni-worker".into())
         .spawn(move || {
             if let Err(e) = worker(&models, exp, gpu, keep, images.as_deref(), jobs_rx, &ready_tx) {
-                // While loading, the main thread reports the error. Later, the
-                // worker is gone and requests get 503.
+                // While loading, the main thread reports the error. Later, requests get a 503.
                 eprintln!("[serve: the model worker stopped: {e:#}]");
                 let _ = ready_tx.send(Err(e));
             }
@@ -203,15 +188,12 @@ struct Shared {
     max_tokens: usize,
     think: bool,
     api_key: Option<String>,
-    /// Requests can have pictures.
     images: bool,
     jobs: std::sync::Mutex<Sender<Job>>,
 }
 
-// ---------------------------------------------------------------- worker ----
 
-/// How many conversations the worker keeps, and how much host RAM their
-/// parked device states may use.
+/// How many conversations the worker keeps, and how much RAM their parked states may use.
 #[derive(Clone, Copy)]
 pub struct Keep {
     pub chats: usize,
@@ -244,8 +226,8 @@ struct Mark<'m, 'a> {
     state: Parked,
 }
 
-/// The tool block (see `chat::Prompt::setup_end`) already read: new chats
-/// with the same tools start from a copy of it.
+/// A tool block that was read already (see `chat::Prompt::setup_end`). New chats with the same tools start from a
+/// copy of it.
 struct Setup<'m, 'a> {
     text: String,
     sess: Session<'m, 'a>,
@@ -253,8 +235,7 @@ struct Setup<'m, 'a> {
     saved: bool,
 }
 
-/// The conversations the worker keeps. One of them (`active`) has its state
-/// on the device; the others are parked in host memory.
+/// The conversations the worker keeps. The `active` one is on the device, the others are in RAM.
 struct Slots<'m, 'a> {
     list: Vec<Slot<'m, 'a>>,
     active: Option<usize>,
@@ -265,7 +246,6 @@ struct Slots<'m, 'a> {
     /// which a saved chat must match.
     dir: PathBuf,
     fingerprint: u64,
-    /// Something changed since the last save.
     dirty: bool,
 }
 
@@ -276,8 +256,7 @@ impl<'m, 'a> Slots<'m, 'a> {
             .iter()
             .enumerate()
             .filter(|(i, s)| {
-                // A slot's state must be somewhere: on the device, parked, or
-                // in the session itself (CPU only).
+                // A slot's state is on the device, parked, or in the session itself (CPU only).
                 let reachable = self.accel.is_none() || self.active == Some(*i) || s.parked.is_some();
                 s.clean && reachable && !s.text.is_empty() && text.starts_with(&s.text)
             })
@@ -305,14 +284,14 @@ impl<'m, 'a> Slots<'m, 'a> {
     /// Adds a save point to the active chat `i`, which has read `len` bytes of its text.
     fn mark(&mut self, i: usize, len: usize) -> Result<()> {
         let (Some(acc), sess) = (self.accel, &self.list[i].sess) else { return Ok(()) };
-        if sess.pos() < self.list[i].marks.last().map_or(0, |m| m.sess.pos()) + MARKS_APART {
+        if sess.pos() < self.list[i].marks.last().map_or(0, |m| m.sess.pos()) + SAVE_POINTS_APART {
             return Ok(());
         }
         let Some(state) = acc.mark(sess.st.id).context("making a save point")? else { return Ok(()) };
         let mark = Rc::new(Mark { len, sess: sess.fork(), state });
         let marks = &mut self.list[i].marks;
         marks.push(mark);
-        if marks.len() > MAX_MARKS {
+        if marks.len() > SAVE_POINTS {
             drop_mark(marks);
         }
         self.trim();
@@ -336,8 +315,8 @@ impl<'m, 'a> Slots<'m, 'a> {
         Ok(())
     }
 
-    /// Copies the active conversation's device state to host memory, so
-    /// another one can use the device. An unclean active slot is dropped.
+    /// Copies the active conversation's state to RAM, so that another one can use the device. An unclean slot is
+    /// dropped.
     fn park_active(&mut self) -> Result<()> {
         self.copy_active()?;
         self.trim();
@@ -362,8 +341,8 @@ impl<'m, 'a> Slots<'m, 'a> {
         Ok(())
     }
 
-    /// Frees RAM while over the budget: other chats' save points first, then most
-    /// of the active chat's, then the least recently used parked chats.
+    /// Frees RAM while over the budget: other chats' save points first, then most of the active chat's, then the
+    /// least recently used chats.
     fn trim(&mut self) {
         loop {
             // Chats that branched off each other share save points.
@@ -443,8 +422,7 @@ impl<'m, 'a> Slots<'m, 'a> {
         self.active.context("no active chat after going back")
     }
 
-    /// Adds a new conversation and puts it on the device: a copy of the saved
-    /// setup when `from_setup`, else an empty one.
+    /// Adds a new conversation and puts it on the device, from the saved setup when `from_setup`.
     fn add(&mut self, fresh: Session<'m, 'a>, from_setup: bool) -> Result<usize> {
         self.park_active()?;
         if self.list.len() >= self.keep.chats.max(1) {
@@ -469,17 +447,16 @@ impl<'m, 'a> Slots<'m, 'a> {
         Ok(self.list.len() - 1)
     }
 
-    /// After a failure the device state may not match any slot: forget them
-    /// all. The saved setup is a host copy and stays good.
+    /// After a failure the device state may not match any slot, so all are forgotten. The saved setup is a copy
+    /// in RAM and stays good.
     fn reset(&mut self) {
         self.list.clear();
         self.active = None;
         self.dirty = true;
     }
 
-    /// Writes changed chats, the saved setup and the answer texts to the chat
-    /// directory, and deletes files of chats no longer kept. Each file is
-    /// written to a temporary name and renamed, so a crash leaves the old one.
+    /// Writes changed chats, the saved setup and the answer texts to the chat directory, and deletes the files of
+    /// dropped chats. Files are written under a temporary name first, so a crash leaves the old one.
     fn save(&mut self, exact: &HashMap<String, String>) -> Result<()> {
         if !self.dirty {
             return Ok(());
@@ -530,9 +507,8 @@ impl<'m, 'a> Slots<'m, 'a> {
         Ok(())
     }
 
-    /// Loads the chats saved for this model: the newest `--chats` of them, the
-    /// saved setup and the answer texts. A file that doesn't fit this server
-    /// (other model, settings or format) is skipped and deleted.
+    /// Loads the newest `--chats` saved chats, the saved setup and the answer texts. A file that doesn't fit this
+    /// server is deleted.
     fn load(&mut self, m: &'m Model<'a>, cfg: omni::session::DraftConfig, batch: usize, exact: &mut HashMap<String, String>) {
         let Ok(dir) = std::fs::read_dir(&self.dir) else { return };
         let t = Instant::now();
@@ -596,23 +572,17 @@ impl<'m, 'a> Slots<'m, 'a> {
     }
 }
 
-/// Save points a chat keeps, each about 66 MB for Qwen4 35B.
-const MAX_MARKS: usize = 8;
-/// Tokens from one save point to the next, at least.
-const MARKS_APART: usize = 512;
-
 /// Drops the save point that is missed least.
 fn drop_mark(marks: &mut Vec<Rc<Mark<'_, '_>>>) {
     let at: Vec<usize> = marks.iter().map(|m| m.sess.pos()).collect();
     marks.remove(least_useful(&at));
 }
 
-/// Which of these positions (in order) to give up: one close to its neighbours,
-/// and rather far from the end, as prompts mostly change near the end. The last
-/// one stays.
+/// Which of these positions to give up: one close to its neighbours and rather far from the end, because prompts
+/// mostly change near the end. The last one stays.
 fn least_useful(at: &[usize]) -> usize {
     let end = at.last().copied().unwrap_or(0);
-    let cost = |i: usize| (at[i + 1] - if i > 0 { at[i - 1] } else { 0 }) as f64 / (end - at[i] + FEED_STEP_QWEN4) as f64;
+    let cost = |i: usize| (at[i + 1] - if i > 0 { at[i - 1] } else { 0 }) as f64 / (end - at[i] + READ_STEP) as f64;
     (0..at.len().saturating_sub(1)).min_by(|&a, &b| cost(a).total_cmp(&cost(b))).unwrap_or(0)
 }
 
@@ -623,7 +593,7 @@ const KIND_SETUP: u64 = 1;
 const SETUP_FILE: &str = "setup.bin";
 const EXACT_FILE: &str = "answers.json";
 /// Idle time after which changed chats are saved to disk.
-const SAVE_IDLE: Duration = Duration::from_secs(15);
+const SAVE_IDLE: Duration = Duration::from_secs(SAVE_AFTER_SECS);
 
 /// A name no other file in the directory has.
 fn unique() -> String {
@@ -699,11 +669,10 @@ enum After {
     Stopped,
 }
 
-/// Runs the models, one at a time. A failed swap reloads the model that was
-/// loaded before, so one bad file doesn't take the server down.
+/// Runs the models, one at a time. If a swap fails, the model from before is loaded again.
 fn worker(models: &[(String, PathBuf)], exp: ExpArgs, g: GpuArgs, keep: Keep, images: Option<&Path>, jobs: Receiver<Job>, ready: &Sender<Result<()>>) -> Result<()> {
-    // Each file is mapped once and kept: the engine needs it for the life of
-    // the process. Switching away drops its pages from RAM.
+    // Each file is mapped once and kept, because the engine needs it for the life of the process. Switching away
+    // drops its pages from RAM.
     let mut files: Vec<Option<&'static GgufFile>> = vec![None; models.len()];
     let (mut current, mut previous, mut pending) = (0usize, None::<usize>, None::<Job>);
     let mut started = false;
@@ -758,9 +727,8 @@ fn worker(models: &[(String, PathBuf)], exp: ExpArgs, g: GpuArgs, keep: Keep, im
     }
 }
 
-/// Loads one model and answers requests for it until one asks for another
-/// model. Every error it returns comes from loading. On return, the model's
-/// GPU memory and pinned buffers are freed, and so are its kept chats.
+/// Loads one model and answers requests until one asks for another model. Every error it returns comes from loading.
+/// Its memory is freed on return.
 #[allow(clippy::too_many_arguments)]
 fn run_model(
     path: &Path,
@@ -798,7 +766,7 @@ fn run_model(
     let mut exact: HashMap<String, String> = HashMap::new();
     slots.load(&m, dcfg, batch, &mut exact);
     let save = |slots: &mut Slots, exact: &HashMap<String, String>| {
-        // Saving is a convenience: a failure costs a reread after a restart.
+        // A failure only costs reading the chat again.
         if let Err(e) = slots.save(exact) {
             eprintln!("[chat: couldn't save the chats: {e:#}]");
         }
@@ -852,15 +820,15 @@ fn run_model(
             }
             Ok(None) => eprintln!("[request: the client left]"),
             Err(e) => {
-                // A bad request fails before anything changes. Any other
-                // failure may leave the device state half-updated.
+                // A bad request fails before anything changes. Any other failure may leave the device
+                // state half updated.
                 let bad = e.downcast_ref::<BadRequest>().is_some();
                 if !bad {
                     slots.reset();
                 }
                 let (status, kind) = if bad { (400, "invalid_request_error") } else { (500, "server_error") };
                 eprintln!("[request failed: {e:#}]");
-                // The client may be gone already; nothing more to do then.
+                // The client may be gone already.
                 let _ = job.events.send(Event::Error { status, kind, message: format!("{e:#}") });
             }
         }
@@ -893,7 +861,7 @@ fn steps(tok: &Tokenizer, text: &str, pictures: &HashMap<String, String>, size: 
         }
         let Some((at, mark, url)) = next else { break };
         let pad = tok.token_id("<|image_pad|>").context("the model has no token for pictures")?;
-        let patches = Picture::open(&from_data_url(url)?)?.patches(MOST_TOKENS.min(size))?;
+        let patches = Picture::open(&from_data_url(url)?)?.patches(MOST_PICTURE_TOKENS.min(size))?;
         if out.last().is_none_or(|s| s.tokens.len() + patches.tokens() > size) {
             out.push(Step::default());
         }
@@ -943,8 +911,7 @@ fn run_job<'m, 'a>(
         return Err(BadRequest("this server can't read pictures; start it with --images FILE".into()).into());
     }
 
-    // Pick where to start, and what is left to read. Nothing changes until
-    // the context check has passed.
+    // Pick where to start. Nothing changes until the context check has passed.
     let setup_text = prompt.setup_end.map(|b| &prompt.text[..b]);
     let start = match slots.find(&prompt.text) {
         Some(i) => Start::Continue(i),
@@ -972,7 +939,7 @@ fn run_job<'m, 'a>(
         Start::Fresh => (0, 0),
     };
     // A tool block that isn't read yet is read on its own, then its state is saved.
-    let feed_step = if qwen4 { FEED_STEP_QWEN4 } else { FEED_STEP };
+    let feed_step = if qwen4 { READ_STEP } else { FEED_STEP };
     let encode = |text: &str| steps(tok, text, &prompt.pictures, feed_step).map_err(|e| BadRequest(format!("{e:#}")));
     let parts: Vec<Vec<Step>> = match (&start, prompt.setup_end) {
         (Start::Fresh | Start::Branch(..), Some(b)) if b > base_text => {
@@ -1015,15 +982,13 @@ fn run_job<'m, 'a>(
     };
     slots.list[i].used = Instant::now();
 
-    // Read the new part of the prompt.
     slots.list[i].clean = false;
     let t_read = Instant::now();
     let mut done = 0usize;
     // Bytes of the prompt read, while the tokens spell out its text.
     let mut read = Some(base_text);
-    // If the client leaves while the prompt is read (a harness's request
-    // timeout on a long chat), the read goes on to the end and the chat is
-    // kept: the client's retry has the same prompt and only waits for the rest.
+    // If the client leaves during a long read, the read goes on and the chat is kept, because the client usually
+    // asks again with the same prompt.
     let mut gone = false;
     for (k, part) in parts.iter().enumerate() {
         for Step { tokens, pictures, spelled } in part {
@@ -1038,8 +1003,8 @@ fn run_job<'m, 'a>(
                 gone = true;
                 eprintln!("[request: the client left at {done} of {n_new} new tokens; reading the rest so its retry can go on from there]");
             }
-            // The log shows long reads moving (every 4096 tokens).
-            if n_new > 4096 && done % 4096 < feed_step && done < n_new {
+            // The log shows long reads moving.
+            if n_new > READ_STEP && done % READ_STEP < feed_step && done < n_new {
                 let secs = t_read.elapsed().as_secs_f64();
                 eprintln!("[reading the prompt: {done} of {n_new} new tokens, {:.1} tokens/s]", done as f64 / secs.max(1e-9));
             }
@@ -1071,7 +1036,6 @@ fn run_job<'m, 'a>(
         return Ok(None);
     }
 
-    // Answer.
     slot.sess.set_temperature(job.temperature);
     // After a list of tools, rounding can tip the model into another format here.
     slot.sess.set_phrase(if qwen4 && prompt.setup_end.is_some() { call_start } else { &[] });
@@ -1088,8 +1052,8 @@ fn run_job<'m, 'a>(
             pending.extend(tok.token_bytes(id)?);
             n += 1;
         }
-        // Pass on complete UTF-8 only; a character can span several tokens.
-        // Bytes that can never be valid are passed on as U+FFFD.
+        // Pass on whole UTF-8 characters only, as one can span several tokens. Bytes that can never be valid
+        // become U+FFFD.
         let ready = match std::str::from_utf8(&pending) {
             Ok(_) => pending.len(),
             Err(e) if e.error_len().is_some() => pending.len(),
@@ -1141,8 +1105,8 @@ fn run_job<'m, 'a>(
     }
     let gen_secs = t_gen.elapsed().as_secs_f64();
 
-    // Close the turn so the next request can continue from here. An accepted
-    // MTP draft may have fed <|im_end|> already.
+    // Close the turn so that the next request can continue from here. An accepted guess may have added <|im_end|>
+    // already.
     slot.sess.feed(if stop_fed { newline } else { close }).context("closing the answer's turn")?;
     let answer_text = format!("{}{generated}<|im_end|>\n", &prompt.text[prompt.answer_start..]);
     slot.text.push_str(&generated);
@@ -1172,7 +1136,6 @@ fn run_job<'m, 'a>(
     Ok(Some(Finished { finish_reason, content, reasoning: parser.reasoning.trim().to_string(), tool_calls, prompt_tokens, cached, completion_tokens: n }))
 }
 
-// ------------------------------------------------------------------ HTTP ----
 
 struct Request {
     method: String,
@@ -1279,8 +1242,7 @@ fn handle(stream: TcpStream, sh: &Shared) -> Result<()> {
     match (req.method.as_str(), path) {
         ("GET", "" | "/health") => send_json(&stream, 200, &json!({ "status": "ok" })),
         ("GET", "/models") => {
-            // supported_parameters and architecture follow OpenRouter's /models,
-            // which clients use to tell tool and thinking support.
+            // These two follow OpenRouter's /models, which clients use to see what a model supports.
             let data: Vec<Value> = sh
                 .names
                 .iter()
@@ -1365,7 +1327,7 @@ fn chat_completions(stream: &TcpStream, req: &Request, sh: &Shared) -> Result<()
     let temperature = match body.get("temperature").filter(|v| !v.is_null()) {
         None => 0.0,
         Some(v) => match v.as_f64().filter(|t| (0.0..=2.0).contains(t)) {
-            Some(t) => (t as f32).min(MAX_TEMPERATURE),
+            Some(t) => (t as f32).min(MOST_TEMPERATURE),
             None => return send_json(stream, 400, &error_body("invalid_request_error", "temperature must be a number from 0 to 2")),
         },
     };
@@ -1395,7 +1357,6 @@ fn chat_completions(stream: &TcpStream, req: &Request, sh: &Shared) -> Result<()
     let id = new_id("chatcmpl-");
     let created = now_secs();
 
-    // The first event decides the HTTP status.
     let first = match rx.recv() {
         Ok(e) => e,
         Err(_) => return send_json(stream, 500, &error_body("server_error", "the model worker dropped the request; see the server log")),
@@ -1520,13 +1481,13 @@ mod tests {
         let mut at: Vec<usize> = Vec::new();
         for p in (4096..=131072).step_by(4096) {
             at.push(p);
-            if at.len() > MAX_MARKS {
+            if at.len() > SAVE_POINTS {
                 at.remove(least_useful(&at));
             }
         }
         let gaps: Vec<usize> = at.windows(2).map(|w| w[1] - w[0]).collect();
-        assert_eq!((at.len(), at.last()), (MAX_MARKS, Some(&131072)));
-        assert!(at[0] <= 65536 && gaps[MAX_MARKS - 2] <= 8192, "{at:?}");
+        assert_eq!((at.len(), at.last()), (SAVE_POINTS, Some(&131072)));
+        assert!(at[0] <= 65536 && gaps[SAVE_POINTS - 2] <= 8192, "{at:?}");
         // Going back anywhere rereads at most as much again as follows it, or two steps.
         assert!(at.windows(2).all(|w| w[1] - w[0] <= (131072 - w[0]).max(8192)), "{at:?}");
         assert_eq!(least_useful(&[700]), 0);

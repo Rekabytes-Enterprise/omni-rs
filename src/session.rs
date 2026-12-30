@@ -34,9 +34,10 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, ensure, Context, Result};
 
 use crate::image::Patches;
-use crate::model::{LayerState, Model, MtpOut, State, MAX_COPY};
+use crate::model::{LayerState, Model, MtpOut, State};
 use crate::pace::Pace;
 use crate::persist::{R, W};
+use crate::settings::{COPY_AFTER, MOST_COPY};
 use crate::ops::{argmax, top_prob};
 
 /// Writes one layer's host state. DeltaNet states that are all zero (the
@@ -122,10 +123,9 @@ fn keep_to(phrase: &[u32], before: &[u32], toks: &[u32], best: &mut [u32]) {
     }
 }
 
-/// The tokens that followed the last time the text was as it is now, up to `max`.
-/// `text` ends with the token written last. Of all earlier places, this takes the one
-/// where most tokens before it are the same, the latest if several are, and guesses as
-/// many tokens as were the same. So a copy starts small and grows, and stops at an edit.
+/// The tokens that followed the last time the text was as it is now, up to `max`. `text` ends with the token written
+/// last. Takes the earlier place with the longest match, the latest if several are equal, and guesses as many tokens
+/// as match. So a copy starts small and grows, and stops at an edit.
 fn copy_ahead(text: &[u32], max: usize) -> Vec<u32> {
     let end = text.len();
     let Some(last) = text.last() else { return vec![] };
@@ -135,10 +135,10 @@ fn copy_ahead(text: &[u32], max: usize) -> Vec<u32> {
         if at <= same || text[at - 1 - same] != text[end - 1 - same] {
             continue;
         }
-        let n = text[..at].iter().rev().zip(text.iter().rev()).take(MAX_COPY).take_while(|(a, b)| a == b).count();
+        let n = text[..at].iter().rev().zip(text.iter().rev()).take(MOST_COPY).take_while(|(a, b)| a == b).count();
         if n > same {
             (same, from) = (n, at);
-            if n == MAX_COPY {
+            if n == MOST_COPY {
                 break;
             }
         }
@@ -147,14 +147,9 @@ fn copy_ahead(text: &[u32], max: usize) -> Vec<u32> {
     if from == 0 { vec![] } else { (0..same.min(max)).map(|i| text[from + i % (end - from)]).collect() }
 }
 
-/// Tokens that must be the same before `copy_ahead` guesses that a copy goes on. With
-/// fewer, new code is written slower, because its short phrases repeat by chance.
-const COPY_AFTER: usize = 12;
-
 /// Shortest repeated run (in tokens) that lookup drafting acts on.
 const LOOKUP_MATCH: usize = 4;
-/// With MTP on, lookup drafts only while its running rate is above this
-/// (otherwise MTP's cheaper one-token guess wins on average).
+/// With MTP on, lookup drafts only while its acceptance rate is above this.
 const LOOKUP_OVER_MTP: f64 = 0.6;
 /// Tokens a paused drafter waits before trying again.
 const COOLDOWN: usize = 32;
@@ -168,7 +163,6 @@ struct MtpCache {
     pending: Vec<(u32, Vec<f32>)>,
 }
 
-/// Running acceptance rate and pause state for one drafter.
 #[derive(Debug, Clone, Copy)]
 pub struct Adapt {
     pub min_rate: f64,
@@ -182,7 +176,6 @@ pub struct Adapt {
 
 impl Adapt {
     fn new(min_rate: f64) -> Self {
-        // Start optimistic so the drafter gets a chance to prove itself.
         Self { min_rate, rate: 1.0, cooldown: 0, drafts: 0, proposed: 0, accepted: 0, paused_tokens: 0 }
     }
 
@@ -201,13 +194,11 @@ impl Adapt {
         }
     }
 
-    /// Called once per generated token while paused.
     fn tick(&mut self) {
         if self.cooldown > 0 {
             self.cooldown -= 1;
             self.paused_tokens += 1;
             if self.cooldown == 0 {
-                // Try again from just above the threshold.
                 self.rate = self.min_rate + 0.1;
             }
         }
@@ -219,7 +210,6 @@ impl Adapt {
     }
 }
 
-/// What one `next` call produced.
 pub struct Step {
     /// Tokens to show, in order. All of them are already in the state.
     pub tokens: Vec<u32>,
@@ -264,13 +254,11 @@ fn only(token: u32) -> Vec<f32> {
     scores
 }
 
-/// Drafting settings for a session.
 #[derive(Debug, Clone, Copy)]
 pub struct DraftConfig {
     pub mtp: bool,
     /// Pause MTP while its running acceptance is below this.
     pub mtp_min: f64,
-    /// Longest MTP draft chain, in tokens.
     pub mtp_depth: usize,
     /// Add another chained MTP guess only when its top probability is at least this.
     pub mtp_min_p: f32,
@@ -376,8 +364,7 @@ impl<'m, 'a> Session<'m, 'a> {
         w.usize(self.lookup_len)
     }
 
-    /// Reads a session written by `save`, under a new conversation id, with
-    /// this server's drafting settings. Checks that it fits model `m`.
+    /// Reads a session written by `save`, under a new conversation id. Checks that it fits model `m`.
     pub fn load(m: &'m Model<'a>, cfg: DraftConfig, batch: usize, r: &mut R) -> Result<Self> {
         let mut s = Self::new(m, cfg, batch)?;
         let pos = r.usize()?;
@@ -404,8 +391,7 @@ impl<'m, 'a> Session<'m, 'a> {
         } else {
             None
         };
-        // A chat saved without MTP can't draft with it (its MTP cache would
-        // be missing); one saved with MTP works without, by dropping it.
+        // A chat saved without MTP has no MTP cache to draft with. One saved with MTP works without.
         ensure!(!(s.mtp.is_some() && mtp.is_none()), "the chat was saved without --mtp");
         s.mtp = s.mtp.and(mtp);
         let mut opt = || -> Result<Option<Vec<f32>>> { Ok(if r.bool()? { Some(r.vec()?) } else { None }) };
@@ -427,9 +413,8 @@ impl<'m, 'a> Session<'m, 'a> {
         Ok(s)
     }
 
-    /// A copy under a new conversation id that continues from the same point.
-    /// On a device that holds conversation state, unpark this session's
-    /// parked state under `fork.st.id` before using the fork.
+    /// A copy under a new id that continues from the same point. Unpark this session's parked state under
+    /// `fork.st.id` before using it.
     pub fn fork(&self) -> Self {
         Self {
             m: self.m,
@@ -464,8 +449,7 @@ impl<'m, 'a> Session<'m, 'a> {
         Ok(())
     }
 
-    /// Queues MTP entries for tokens just added at positions `start..`, given
-    /// their hidden states and the hidden state before them.
+    /// Queues MTP entries for tokens just added at `start..`, with the hidden state before them.
     fn queue_mtp(&mut self, tokens: &[u32], hs: &[Vec<f32>], before: Option<Vec<f32>>) {
         let Some(c) = self.mtp.as_mut() else { return };
         for (j, &tok) in tokens.iter().enumerate() {
@@ -476,8 +460,8 @@ impl<'m, 'a> Session<'m, 'a> {
         }
     }
 
-    /// Computes the queued MTP entries plus `extra`, in batches; returns the
-    /// MTP's guess and output hidden state for the last one.
+    /// Computes the queued MTP entries and `extra`. Returns the MTP block's guess and hidden state for the last
+    /// one.
     fn mtp_draft(&mut self, extra: (u32, Vec<f32>)) -> Result<MtpOut> {
         let c = self.mtp.as_mut().context("MTP is off")?;
         let mut pairs = std::mem::take(&mut c.pending);
@@ -494,7 +478,7 @@ impl<'m, 'a> Session<'m, 'a> {
         out.context("MTP returned no logits")
     }
 
-    /// Adds tokens to the conversation (prompt text, or a forced token), in batches.
+    /// Adds tokens to the conversation, in batches.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<()> {
         self.feed_pictures(tokens, &[])
     }
@@ -534,11 +518,9 @@ impl<'m, 'a> Session<'m, 'a> {
         if max == 0 || h.len() < n {
             return Vec::new();
         }
-        // The pattern ends with t0, so the tail of history supplies the first n-1.
         let mut pat: Vec<u32> = h[h.len() - (n - 1)..].to_vec();
         pat.push(t0);
-        // Scan backwards for the most recent earlier occurrence. Position `s` is
-        // where the match starts; the draft is what followed it.
+        // The latest earlier match. `s` is where it starts.
         let last_start = h.len() - (n - 1);
         for s in (0..last_start.saturating_sub(1)).rev() {
             if s + n <= h.len() && h[s..s + n] == pat[..] {
@@ -552,8 +534,7 @@ impl<'m, 'a> Session<'m, 'a> {
         Vec::new()
     }
 
-    /// Produces the next token, plus any accepted draft tokens. `max_new` is how
-    /// many tokens this step may produce (at least 1).
+    /// Produces the next token, and any guesses that were right: at most `max_new` tokens.
     pub fn next(&mut self, stop: &[u32], max_new: usize) -> Result<Step> {
         let logits = self.logits.as_ref().context("next() before any text was fed")?;
         let t0 = self.picker.pick(logits)?;
@@ -565,7 +546,6 @@ impl<'m, 'a> Session<'m, 'a> {
             return self.next_on_device(t0, stop, room);
         }
 
-        // Pick a drafter: lookup when it finds a match, otherwise MTP.
         let mut drafts: Vec<u32> = Vec::new();
         let mut used_lookup = false;
         let mtp_ready = self.mtp.is_some() && self.mtp_stats.active();
@@ -601,8 +581,7 @@ impl<'m, 'a> Session<'m, 'a> {
             self.lookup_len = if accepted == drafts.len() { (self.lookup_len * 2).min(self.cfg.lookup) } else { (self.lookup_len / 2).max(1) };
             self.mtp_stats.tick();
         } else {
-            // Judge MTP by its first guess: deeper guesses are less likely by
-            // nature and are already gated by --mtp-min-p.
+            // Judge MTP by its first guess, because deeper ones are less likely.
             self.mtp_stats.record(drafts.len(), accepted, if accepted > 0 { 1.0 } else { 0.0 });
         }
         Ok(step)
@@ -621,7 +600,7 @@ impl<'m, 'a> Session<'m, 'a> {
             self.history.pop();
         }
         let copied = toks.len() > 1;
-        // A copy says nothing about what the MTP block's guesses cost, so they are kept apart.
+        // A copy says nothing about what the MTP block's guesses cost.
         let guess = self.cfg.mtp && max > 0 && !copied;
         if guess && self.pace.start() {
             let mut judge = |p| {
@@ -669,9 +648,8 @@ impl<'m, 'a> Session<'m, 'a> {
         Ok(Step { tokens: toks, stopped, stop_fed: stopped })
     }
 
-    /// Extends an MTP draft: each guess plus the MTP block's own output hidden
-    /// state gives the next guess. The temporary MTP cache entries are removed
-    /// afterwards, so the cache again holds only real positions.
+    /// Extends an MTP draft: each guess and the block's hidden state give the next guess. The cache entries for
+    /// them are removed afterwards.
     fn chain_mtp(&mut self, drafts: &mut Vec<u32>, mut hidden: Vec<f32>, depth: usize) -> Result<()> {
         let min_p = self.cfg.mtp_min_p;
         let row = self.m.cfg.n_head_kv * self.m.cfg.head_dim;
@@ -705,9 +683,8 @@ impl<'m, 'a> Session<'m, 'a> {
         result
     }
 
-    /// Runs `[t0, drafts...]` in one pass and keeps t0 plus the longest run of
-    /// drafts the main model agrees with (ending early at a stop token).
-    /// `t0_in_mtp`: the MTP entry for t0 was already computed while drafting.
+    /// Runs `[t0, drafts...]` in one pass and keeps t0 and the guesses the main model agrees with. `t0_in_mtp`:
+    /// the MTP entry for t0 exists already.
     fn verify(&mut self, t0: u32, drafts: &[u32], stop: &[u32], t0_in_mtp: bool) -> Result<Step> {
         let p = self.st.pos;
         let mut toks = Vec::with_capacity(drafts.len() + 1);
@@ -727,9 +704,8 @@ impl<'m, 'a> Session<'m, 'a> {
                 // The checkpoint holds the state right after the last kept token.
                 self.m.rollback(&mut self.st, cp, keep_to).with_context(|| format!("rolling back rejected drafts to position {keep_to}"))?;
             } else {
-                // Undo everything after t0, then re-run the accepted drafts to
-                // rebuild the state. Their hidden states and logits from this
-                // pass stay valid.
+                // Undo everything after t0, then run the accepted guesses again to rebuild the state.
+                // Their hidden states and logits from this pass stay valid.
                 self.m.rollback(&mut self.st, cp, p + 1).with_context(|| format!("rolling back rejected drafts at position {}", p + 1))?;
                 if j > 0 {
                     self.m.run_layers(&mut self.st, &drafts[..j], None).with_context(|| format!("re-running {j} accepted draft token(s)"))?;

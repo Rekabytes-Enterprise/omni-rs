@@ -14,9 +14,6 @@ pub const MERGE: usize = 2;
 pub const PATCH_VALUES: usize = 3 * PATCH * PATCH;
 /// Smaller pictures are enlarged to this many pixels, 64 tokens.
 const LEAST_PIXELS: usize = 65_536;
-/// Larger pictures are shrunk to this many tokens: a full HD screenshot takes 2,040.
-/// Reading one takes 240 MB of VRAM, and more tokens would take more.
-pub const MOST_TOKENS: usize = 2048;
 /// No picture is opened that needs more memory than this.
 const MOST_BYTES: u64 = 512 << 20;
 

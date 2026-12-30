@@ -7,11 +7,8 @@
 /// What to do with a guess.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
-    /// Don't check it, and guess no further.
     Drop,
-    /// Check it, and guess no further.
     Last,
-    /// Check it, and guess the token after it.
     More,
 }
 
@@ -40,13 +37,12 @@ pub struct Pace {
     /// This pass's guesses: their confidence, and the chance that all are right.
     confidence: Vec<f32>,
     reach: f64,
-    /// Passes without a guess.
     pub idle: u64,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        // Measured on rkb: 28 ms for one token, 45 for three.
+        // A first guess at (tokens, ms) of a pass. The passes that follow correct it.
         let mut line = [0.0; 5];
         for (n, ms) in [(1.0, 28.0), (3.0, 45.0)] {
             add(&mut line, n, ms, 4.0);

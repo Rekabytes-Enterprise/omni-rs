@@ -167,7 +167,7 @@ impl Qwen4Gpu {
     }
 
     pub(super) fn run_undoable(&mut self, tokens: &[u32], take: &mut dyn FnMut(&Self, &CudaSlice<f32>, usize) -> Result<()>) -> Result<()> {
-        ensure!(tokens.len() <= if self.max_drafts > 0 { crate::model::MAX_COPY + 1 } else { 1 }, "{} tokens are too many to check at once", tokens.len());
+        ensure!(tokens.len() <= if self.max_drafts > 0 { crate::settings::MOST_COPY + 1 } else { 1 }, "{} tokens are too many to check at once", tokens.len());
         let past = self.ngram.as_ref().map(|g| g.past.try_clone()).transpose().map_err(cuda_err("keeping the n-gram history"))?;
         self.undo = Some(Undo { from: self.pos, tokens: tokens.to_vec(), recent: self.recent.clone(), past, conv: None, streams: None, inputs: vec![] });
         let out = self.run(tokens, true, take);

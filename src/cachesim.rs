@@ -31,18 +31,15 @@ pub fn read_trace(path: &std::path::Path) -> Result<Vec<Step>> {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Policy {
-    /// The engine's policy before this module: fill free slots (up to 4 per
-    /// call), then every `every` calls swap up to `count` experts whose decayed
-    /// use count beats the weakest cached one by more than 2; counts halve each round.
+    /// Fill free slots, then every `every` calls swap in up to `count` experts whose use count beats the weakest
+    /// cached one by more than 2. Counts halve each round.
     Rounds { every: u32, count: usize },
     /// Least recently used, at most `k` loads per call.
     Lru { k: usize },
-    /// Use counts decayed by `decay` per token. Up to `fill` missed experts go
-    /// into free slots per call; then up to `k` replace the lowest-count cached
-    /// expert (not used this call) when their count is higher by more than `margin`.
+    /// Use counts decay by `decay` per token. Up to `fill` missed experts go into free slots per call, then up to
+    /// `k` replace the least used cached experts, when their count is higher by more than `margin`.
     Lfu { decay: f32, margin: f32, k: usize, fill: usize },
-    /// Belady's optimum with bypass: unlimited loads, evicts the expert used
-    /// furthest in the future. An upper bound on the hit rate.
+    /// Belady's optimum: unlimited loads, and the expert that is needed last goes out. No policy can hit more.
     Belady,
 }
 
@@ -216,9 +213,7 @@ fn load(c: &mut LayerCache, e: usize, slot: usize) {
     c.map[e] = slot as i32;
 }
 
-/// For each step, the step index of each expert's next use in that step's layer
-/// strictly after it (u64::MAX for never). Stored sparsely per layer would be
-/// smaller; the dense table is fine for traces of a few thousand tokens.
+/// For each step, when each expert is next used in that step's layer (u64::MAX for never).
 fn next_uses(steps: &[Step], n_layers: usize, n_expert: usize) -> Vec<Vec<u64>> {
     let mut next = vec![vec![u64::MAX; n_expert]; n_layers];
     let mut out = vec![Vec::new(); steps.len()];

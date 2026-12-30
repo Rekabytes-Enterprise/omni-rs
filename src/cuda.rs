@@ -1,15 +1,7 @@
 //! CUDA backend (build with `--features cuda`).
 //!
-//! The GPU computes the matrix-vector products of the Q8_0 weight matrices.
-//! Weights live in one of two places:
-//! - **Resident:** copied to VRAM once at start (the plan's GPU layers and the
-//!   output head).
-//! - **Streamed:** kept in pinned (page-locked) RAM and copied over PCIe into one
-//!   of two staging buffers in VRAM when needed. While the GPU computes one
-//!   streamed layer, the next one is already copying into the other buffer.
-//!
-//! Norms, DeltaNet state, attention and the KV cache still run on the CPU, so
-//! each product copies a 16-48 KB vector in and out.
+//! Weights are either resident (copied to VRAM once) or streamed (kept in pinned RAM and copied into one of two
+//! staging buffers, while the GPU computes with the other).
 //!
 //! Kernels are compiled at startup with NVRTC, so the build needs no nvcc.
 
@@ -55,8 +47,7 @@ extern "C" __global__ void matvec_q8_0(const unsigned char* __restrict__ w,
     if (lane == 0) y[row] = sum;
 }
 
-// For 2-4 inputs (MTP verification): one warp per row like matvec_q8_0, one
-// running sum per input, so the weights stream at matvec speed.
+// For 2 to 4 inputs: one warp per row, with one running sum per input.
 #define SMALLT 4
 extern "C" __global__ void matmul_small_q8_0(const unsigned char* __restrict__ w,
                                              const float* __restrict__ x,
@@ -88,7 +79,6 @@ extern "C" __global__ void matmul_small_q8_0(const unsigned char* __restrict__ w
     }
 }
 
-// Exactly 2 inputs (the MTP verification pass), with no per-input branches.
 extern "C" __global__ void matmul2_q8_0(const unsigned char* __restrict__ w,
                                         const float* __restrict__ x,
                                         float* __restrict__ y,
@@ -117,9 +107,8 @@ extern "C" __global__ void matmul2_q8_0(const unsigned char* __restrict__ w,
     }
 }
 
-// Same layout, but for up to MAXT input vectors at once. Each warp computes
-// ROWS consecutive rows, so every input value it loads is used ROWS times, and
-// every weight value is used for all T inputs. x is [T][cols], y is [T][rows].
+// The same layout for up to MAXT inputs. Each warp computes ROWS rows, so every input value it loads is used ROWS
+// times. x is [T][cols], y is [T][rows].
 #define MAXT 16
 #define ROWS 4
 extern "C" __global__ void matmul_q8_0(const unsigned char* __restrict__ w,
@@ -169,13 +158,9 @@ extern "C" __global__ void matmul_q8_0(const unsigned char* __restrict__ w,
         }
     }
 }
-// Attention over an f16 KV cache for one (head, query) per block, head size 256.
-// Each of the 8 warps walks every 8th cached position with an online softmax
-// (running max m, running sum l, running output acc), then the warps merge.
-// q is [T][nh][256] f32, kc/vc are [pos][nkv][256] f16, out is [T][nh][256].
-// Attention for one (head, token): online softmax over positions 0..pos0+t.
-// The KV cache is f16 (Q8 = false) or Q8_0-style (Q8 = true): int8 values
-// with one f16 scale per 32 (ks/vs), half the VRAM.
+// Attention over a KV cache for one (head, query) per block. Each of the 8 warps walks every 8th cached position with
+// an online softmax (running max m, sum l, output acc), then the warps merge. q is [T][nh][256] f32, kc and vc are
+// [pos][nkv][256] f16 or, with Q8, int8 with one f16 scale per 32 values (ks, vs). out is [T][nh][256].
 template <bool Q8>
 __device__ __forceinline__ void attn_body(const float* __restrict__ q, const void* __restrict__ kc,
                                           const void* __restrict__ vc, const unsigned short* __restrict__ ks,
@@ -250,17 +235,10 @@ extern "C" __global__ void attn_q8(const float* __restrict__ q, const signed cha
                                    int pos0, int nh, int nkv, float scale) {
     attn_body<true>(q, kc, vc, ks, vs, out, pos0, nh, nkv, scale);
 }
-// ---- Grouped-query attention, one KV head per block --------------------
-// The model's 16 query heads share 2 KV heads, 8 each. A block takes one KV
-// head, its 8 query heads (one per warp) and one token, and walks the
-// visible positions in tiles of 32: the tile's K and V rows go to shared
-// memory once and all 8 heads use them, so the KV cache is read once per
-// token instead of once per head. In a tile, lane j scores position j, then
-// the warp folds the tile into its running softmax (max m, sum l, output
-// acc; lane i owns output values 8i..8i+7).
-// Long positions ranges are split over gridDim.z blocks (when few tokens are
-// in flight, so the GPU has enough blocks); each writes its unnormalized
-// output and (m, l) to part buffers, and attn_merge combines them.
+// Attention with one KV head per block, so the cache is read once per token instead of once per head. The 8 query
+// heads that share a KV head get one warp each. The block walks the positions in tiles of 32 and puts each tile's K
+// and V rows in shared memory. Lane j scores position j, then the warp folds the tile into its running softmax. Long
+// ranges are split over gridDim.z blocks, which write unnormalized parts that attn_merge combines.
 #define AT_TILE 32
 // A page holds one layer's keys and values for KV_PAGE positions:
 // int8 K [pos][nkv][256], int8 V, then f16 K scales [pos][nkv][8] and V scales.
@@ -294,7 +272,6 @@ __device__ __forceinline__ void attn_gqa_body(const float* __restrict__ q, const
     const int begin = split * per_split;
     const int end = min(n_pos, begin + per_split);
     const float NEG_INF = __int_as_float(0xff800000);
-    // The 8 heads of this KV head are consecutive in q: [t][h][256].
     const float* qsrc = q + ((size_t)t * nh + kvh * 8) * HD;
     for (int i = threadIdx.x; i < 8 * HD; i += blockDim.x) sq[i] = qsrc[i];
     const float* qh = sq + warp * HD;
@@ -406,8 +383,6 @@ extern "C" __global__ void attn_gqa_q8(const float* __restrict__ q, const signed
                                        float* __restrict__ part_ml, int pos0, int nh, int nkv, float scale, int per_split) {
     attn_gqa_body<true>(q, kc, vc, ks, vs, part_o, part_ml, pos0, nh, nkv, scale, per_split);
 }
-// Combines the splits of attn_gqa: one block per (head, token), thread d
-// for output value d.
 extern "C" __global__ void attn_merge(const float* __restrict__ part_o, const float* __restrict__ part_ml,
                                       float* __restrict__ out, int nh, int splits) {
     const int HD = 256;
@@ -429,8 +404,7 @@ extern "C" __global__ void attn_merge(const float* __restrict__ part_o, const fl
     }
     out[((size_t)t * nh + h) * HD + d] = o / L;
 }
-// ---- K-quants (Q4_K, Q6_K): one warp per row, lane i handles values 8i..8i+7
-// of each 256-value block. Up to KMAXT inputs per launch: x is [T][cols].
+// K-quants: one warp per row. Lane i handles values 8i..8i+7 of each 256-value block. x is [T][cols].
 #define KMAXT 8
 __device__ __forceinline__ void q4k_lane(const unsigned char* blk, int lane, float* w) {
     float d = half_to_float((unsigned short)(blk[0] | (blk[1] << 8)));
@@ -461,8 +435,7 @@ __device__ __forceinline__ void q6k_lane(const unsigned char* blk, int lane, flo
     #pragma unroll
     for (int i = 0; i < 8; ++i) w[i] = ds * (float)((((ql[i] >> sl) & 15) | (((qh[i] >> sh) & 3) << 4)) - 32);
 }
-// x is staged in shared memory once per block when it fits (use_smem), so the
-// 8 warps of a block read it from there instead of each fetching it from cache.
+// x goes to shared memory once per block when it fits (use_smem), so the 8 warps don't each fetch it.
 #define KQ_MATMUL(NAME, BYTES, LANEFN)                                                     \
 extern "C" __global__ void NAME(const unsigned char* __restrict__ w,                       \
                                 const float* __restrict__ x, float* __restrict__ y,         \
@@ -527,12 +500,9 @@ extern "C" __global__ void swiglu_f32(float* __restrict__ g, const float* __rest
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { float v = g[i]; g[i] = v / (1.0f + expf(-v)) * u[i]; }
 }
-// ---- Fused MoE: one job = (token, one expert or the shared expert, weight).
-// moe_gate_up: h[j][r] = silu(gate_r . x_t) * (up_r . x_t) for every job j.
-// moe_down:    ys[j][r] = w_j * (down_r . h[j]).
-// Both skip a job whose gate address is 0.
-// Weight types per job: 1 = Q4_K, 2 = Q6_K, 3 = Q8_0, 4 = Q4_0 (the last two have
-// 8 blocks per 256 values).
+// MoE: one job is (token, one expert or the shared expert, weight). moe_gate_up: h[j][r] = silu(gate_r . x_t) * (up_r
+// . x_t) for job j. moe_down: ys[j][r] = w_j * (down_r . h[j]). Both skip a job whose gate address is 0. Weight
+// types: 1 = Q4_K, 2 = Q6_K, 3 = Q8_0, 4 = Q4_0.
 struct MoeJob {
     unsigned long long gate, up, down;
     int t;
@@ -596,11 +566,8 @@ extern "C" __global__ void moe_down(const MoeJob* __restrict__ jobs, const float
     float s = warp_sum(kq_row_partial((const unsigned char*)jb.down + row * rd, jb.dty, h + (size_t)j * ffn, ffn, lane));
     if (lane == 0) ys[(size_t)j * hidden + row] = jb.w * s;
 }
-// ---- Gated DeltaNet on the GPU (state stays in VRAM).
-// dn_conv: causal depthwise conv (kernel 4) + SiLU over all channels, T tokens.
-// `stride`: values from one token of qkv to the next.
-// With n_snap > 0, the window after token t (t < n_snap) is also written to
-// snap[t] (3*ch floats each), for undoing later tokens.
+// Gated DeltaNet. dn_conv is a causal depthwise conv (kernel 4) and SiLU over all channels. `stride` is the distance
+// between tokens in qkv. With n_snap > 0, the window after token t also goes to snap[t], to undo later tokens.
 extern "C" __global__ void dn_conv(const float* __restrict__ qkv, const float* __restrict__ w,
                                    float* __restrict__ state, float* __restrict__ out, int ch, int T,
                                    float* __restrict__ snap, int n_snap, int stride) {
@@ -628,10 +595,9 @@ __device__ __forceinline__ float block_sum128(float v, float* red) {
     __syncthreads();
     return s;
 }
-// dn_step: one block per value head, 128 threads (one per value dim j); S[h][i][j].
-// `zs` and `bs`: values from one token to the next in z, and in bb and aa.
-// Qwen4 scales q and k by 1/sqrt(sum + 1e-6) and gates with sigmoid(z). Older
-// models scale by 1/max(sqrt(sum), 1e-6) and gate with silu(z).
+// dn_step: one block per value head, one thread per value dim j, S[h][i][j]. `zs` and `bs` are the distances between
+// tokens in z, and in bb and aa. Qwen4 scales q and k by 1/sqrt(sum + 1e-6) and gates with sigmoid(z). Older models
+// scale by 1/max(sqrt(sum), 1e-6) and gate with silu(z).
 extern "C" __global__ void dn_step(const float* __restrict__ mixed, const float* __restrict__ z,
                                    const float* __restrict__ bb, const float* __restrict__ aa,
                                    const float* __restrict__ A, const float* __restrict__ dtb,
@@ -660,7 +626,6 @@ extern "C" __global__ void dn_step(const float* __restrict__ mixed, const float*
         for (int i = 0; i < D; ++i) kvs += Sh[i * D + j] * ks[i];
         float delta = beta * (vv - decay * kvs);
         float o = 0.0f;
-        // With n_snap > 0, S after token t (t < n_snap) also goes to snapS[t].
         float* sn = t < n_snap ? snapS + (size_t)t * nv * D * D + (size_t)h * D * D : nullptr;
         for (int i = 0; i < D; ++i) {
             float s = decay * Sh[i * D + j] + ks[i] * delta;
@@ -675,11 +640,9 @@ extern "C" __global__ void dn_step(const float* __restrict__ mixed, const float*
         __syncthreads();
     }
 }
-// dn_step for Qwen4 with 1024 threads a head. S stays in registers from the first token
-// to the last: eight groups of 128 threads hold 16 rows each. The first group also does
-// the work on single vectors, for the next token while the others use this one's. With
-// S' = decay S + k delta, the output S'q is decay Sq + (k.q) delta, so one pass over S
-// gives both sums.
+// dn_step for Qwen4 with 1024 threads a head. S stays in registers for all tokens: eight groups of 128 threads hold
+// 16 rows each. The first group also prepares the next token's vectors. With S' = decay S + k delta, the output S'q
+// is decay Sq + (k.q) delta, so one pass over S gives both sums.
 struct __align__(16) DnToken { float q[128], k[128], v[128], beta, decay, kq; };
 extern "C" __global__ __launch_bounds__(1024) void dn_step_wide(const float* __restrict__ mixed, const float* __restrict__ z,
                                         const float* __restrict__ bb, const float* __restrict__ aa,
@@ -698,7 +661,6 @@ extern "C" __global__ __launch_bounds__(1024) void dn_step_wide(const float* __r
     #pragma unroll
     for (int i = 0; i < R; ++i) s[i] = mine[i * D];
     float qv = 0.0f, kv = 0.0f, vv = 0.0f, o = 0.0f;
-    // Reads token t's vectors and starts their sums.
     #define DN_READ(t) \
         if (lead) { \
             const float* m = mixed + (size_t)(t) * ch; \
@@ -706,7 +668,6 @@ extern "C" __global__ __launch_bounds__(1024) void dn_step_wide(const float* __r
             const float a = warp_sum(qv * qv), b = warp_sum(kv * kv), c = warp_sum(qv * kv); \
             if (first) { red[0][warp] = a; red[1][warp] = b; red[2][warp] = c; } \
         }
-    // Once the sums are there, scales the vectors.
     #define DN_SHARE(t) \
         if (lead) { \
             const float a = rsqrtf(red[0][0] + red[0][1] + red[0][2] + red[0][3] + 1e-6f) * rsqrtf((float)D); \
@@ -720,7 +681,6 @@ extern "C" __global__ __launch_bounds__(1024) void dn_step_wide(const float* __r
                 n.kq = (red[2][0] + red[2][1] + red[2][2] + red[2][3]) * a * b; \
             } \
         }
-    // The output of token t, once the sum of its squares is there.
     #define DN_OUT(t) \
         if (lead) { \
             const float inv = rsqrtf((red[3][0] + red[3][1] + red[3][2] + red[3][3]) / (float)D + eps); \
@@ -777,9 +737,7 @@ extern "C" __global__ __launch_bounds__(1024) void dn_step_wide(const float* __r
     #pragma unroll
     for (int i = 0; i < R; ++i) mine[i * D] = s[i];
 }
-// ---- Resident hidden state (the decode path keeps x on the GPU between layers).
-// rmsnorm_rows: one block per row; y = x / sqrt(mean(x^2) + eps) * w.
-// w holds `groups` rows of weights, used in turn.
+// rmsnorm_rows: one block per row, y = x / sqrt(mean(x^2) + eps) * w. w holds `groups` rows of weights, used in turn.
 extern "C" __global__ void rmsnorm_rows(const float* __restrict__ x, const float* __restrict__ w,
                                         float* __restrict__ y, int cols, float eps, int groups) {
     __shared__ float red[32];
@@ -804,8 +762,7 @@ extern "C" __global__ void add_into(float* __restrict__ x, const float* __restri
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];
 }
-// moe_accum: x[t] += cpu[t] + the job outputs of token t, in job order (the
-// same order the host path sums them in).
+// x[t] += cpu[t] + the outputs of token t's jobs, in the order the CPU path adds them.
 extern "C" __global__ void moe_accum(float* __restrict__ x, const float* __restrict__ cpu,
                                      const float* __restrict__ ys, const MoeJob* __restrict__ jobs,
                                      int n_jobs, int hidden) {
@@ -889,8 +846,7 @@ struct Staging {
     bytes: u64,
 }
 
-/// The last `gmax` rows of a CPU-layer matrix, pinned in RAM so the GPU can take
-/// a share of its rows each call (see `split_matmul`).
+/// The last rows of a CPU-layer matrix, pinned in RAM so the GPU can compute some of them (see `split_matmul`).
 struct SplitTensor {
     host: PinnedHostSlice<u8>,
     gmax: usize,
@@ -917,14 +873,12 @@ fn split_bucket(n: usize) -> usize {
 struct DnState {
     layers: HashMap<usize, (CudaSlice<f32>, CudaSlice<f32>)>,
     owner: HashMap<usize, (u64, usize)>,
-    /// Per layer: `max_snap` copies of (S, conv window), taken after each of a
-    /// pass's first tokens when asked (draft verification), so rejected tokens
-    /// are undone with a device copy instead of a re-run. One float each when
-    /// snapshots are off.
+    /// Per layer: copies of (S, conv window) after each of a pass's first tokens, so that rejected guesses can be
+    /// undone without a new pass.
     snaps: HashMap<usize, (CudaSlice<f32>, CudaSlice<f32>)>,
     max_snap: usize,
-    /// Per layer: (conversation, position of the pass's first token, snapshots
-    /// taken). Snapshot k is the state after position base + k.
+    /// Per layer: (conversation, position of the pass's first token, snapshots taken). Snapshot k is the state
+    /// after position base + k.
     snap_at: HashMap<usize, (u64, usize, usize)>,
     nk: usize,
     nv: usize,
@@ -943,13 +897,9 @@ struct DnInputs<'a> {
     z_stride: usize,
     beta: CudaView<'a, f32>,
     alpha: CudaView<'a, f32>,
-    /// For both beta and alpha.
     ba_stride: usize,
 }
 
-/// Routed experts cached in VRAM: `slots` per layer, each holding one expert's
-/// gate, up and down matrices. Filled on misses while slots are free, then
-/// swapped by usage: experts the router keeps picking replace unused ones.
 /// A cache slot without an expert.
 const FREE: i32 = -1;
 /// A cache slot that holds a page of a KV cache instead of an expert.
@@ -958,51 +908,39 @@ const LENT: i32 = -2;
 struct ExpertCache {
     policy: CachePolicy,
     arena: CudaSlice<u8>,
-    /// The arena's address. Kernels started with it are not tracked by `arena`: they
-    /// wait for `loaded` of their layer and leave an event in `read`. So a load for one
-    /// layer doesn't hold up the others.
+    /// The arena's address. Kernels started with it aren't tracked by `arena`. They wait for `loaded` of their
+    /// layer and leave an event in `read`, so a load for one layer doesn't hold up the others.
     arena_at: u64,
-    /// Per layer: the last load, on the copy stream.
     loaded: Vec<Option<cudarc::driver::CudaEvent>>,
-    /// Per layer: the last kernels that read its slots by address.
     read: Vec<Option<cudarc::driver::CudaEvent>>,
     slots: usize,
     slot_bytes: usize,
-    /// Per layer: (offset in slot, bytes, type, rows, cols) for gate, up, down.
-    /// Formats can differ between layers (Q4_K_M uses Q6_K for some layers'
-    /// down matrices), so each part's room in a slot is its largest size.
+    /// Per layer: where gate, up and down sit in a slot. Formats can differ between layers, so each part gets the
+    /// room of its largest size.
     parts: Vec<[ExpertPart; 3]>,
     /// [layer][expert] -> slot, or -1.
     map: Vec<Vec<i32>>,
-    /// [layer][slot] -> expert, or FREE or LENT.
     owner: Vec<Vec<i32>>,
     counts: Vec<Vec<f32>>,
     calls: Vec<u32>,
     /// Per layer: the stacked gate/up/down tensors in the file, and their file offsets.
     src: Vec<[(&'static [u8], usize); 3]>,
-    /// The file each layer comes from.
     files: Vec<&'static GgufFile>,
     hits: u64,
     misses: u64,
     fills: u64,
     swaps: u64,
-    /// Time spent in cache upkeep (loads run on the critical path).
     upkeep_ns: u64,
-    /// Pinned buffers, one slot each, used in turn: an expert is copied from the
-    /// file into one, then DMA'd to VRAM on the copy stream while the next layer
-    /// runs. A buffer's own event makes reuse wait for its previous copy.
+    /// Pinned buffers for one expert each, used in turn. An expert goes from the file into one, then to VRAM on
+    /// the copy stream.
     staging: Vec<cudarc::driver::PinnedHostSlice<u8>>,
     next_stage: usize,
-    /// Of upkeep_ns, the time copying from the file into staging.
     copy_ns: u64,
-    /// Upkeep of the last MoE call (layer, missed experts, experts used), run
-    /// later by `flush_upkeep`: on the resident path while the GPU works on
-    /// the next layer, so the copies don't hold up the MoE sum.
+    /// Cache work left from the last MoE call. `flush_upkeep` does it while the GPU works on the next layer.
     pending: Option<Pending>,
     tier: Option<Tier>,
     /// Shares missed experts between the CPU and the GPU (see `split`).
     split: Option<split::Split>,
-    /// Missed experts run on the GPU from the streaming tier.
     streamed: u64,
 }
 
@@ -1021,18 +959,13 @@ impl ExpertCache {
 /// experts the CPU computed (candidates for the streaming tier).
 type Pending = (usize, Vec<usize>, Vec<usize>, Vec<usize>);
 
-/// Betelgeuse-style streaming tier (`--stream-gb`): whole expert slot images
-/// in pinned RAM, `per_layer` slots per layer. A missed expert held here can be
-/// DMA'd into `ring` (a few VRAM slots) and run on the GPU while the CPU runs
-/// the other missed experts. Filled with experts the CPU computed, in the idle
-/// time while the GPU runs the next layer; their file pages are released, so
-/// RAM use stays about the same.
+/// Experts in pinned RAM (`--stream-gb`). A missed expert held here is copied into `ring` in VRAM and run on the GPU,
+/// while the CPU runs the others. It is filled between layers with experts the CPU computed, and their file pages are
+/// released, so RAM use stays about the same.
 struct Tier {
     host: cudarc::driver::PinnedHostSlice<u8>,
     per_layer: usize,
-    /// [layer][expert] -> slot within the layer's range, or -1.
     map: Vec<Vec<i32>>,
-    /// [layer][slot] -> expert, or -1.
     owner: Vec<Vec<i32>>,
     ring: CudaSlice<u8>,
     ring_slots: usize,
@@ -1041,17 +974,13 @@ struct Tier {
     fills: u64,
 }
 
-/// Experts brought into the streaming tier per MoE call, and how much more a
-/// newcomer must be used than the entry it replaces (each fill is a 2 MB
-/// memcpy, so churn costs real time).
+/// Experts brought into the tier per MoE call, and how much more a newcomer must be used than the one it replaces.
+/// Each fill copies 2 MB.
 const TIER_FILL_PER_CALL: usize = 1;
 const TIER_MARGIN: f32 = 2.0;
 
-/// Cost model for splitting a layer's missed experts between the CPU and the
-/// GPU: (ms per CPU round, ms per streamed expert). The CPU works in rounds:
-/// `split` row chunks per matrix over the pool's threads, so 1 and 2 missed
-/// experts take the same time on 4 threads. A streamed expert costs one 2 MB
-/// DMA (~0.085 ms at 25 GB/s). OMNI_STREAM_COST="round_ms,dma_ms" overrides.
+/// What a missed expert costs: (ms per CPU round, ms per copy to the GPU). In one round the CPU computes about as
+/// many experts as the thread pool can share. OMNI_STREAM_COST="round_ms,dma_ms" overrides.
 fn stream_cost() -> (f32, f32) {
     static C: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
     *C.get_or_init(|| {
@@ -1065,9 +994,8 @@ fn stream_cost() -> (f32, f32) {
     })
 }
 
-/// How many of `m` missed experts to stream (at most `avail`, the ones the
-/// tier holds), so that the CPU's rounds and the GPU's copies finish together
-/// as early as possible. `per_round`: experts the CPU finishes per round.
+/// How many of `m` missed experts to copy to the GPU, of the `avail` the tier holds, so that the CPU and the GPU
+/// finish together. `per_round`: experts the CPU finishes per round.
 fn stream_count(m: usize, avail: usize, per_round: usize) -> usize {
     let (round, dma) = stream_cost();
     let per_round = per_round.max(1);
@@ -1085,8 +1013,7 @@ fn expert_images(src: &[(&'static [u8], usize); 3], parts: &[ExpertPart; 3], e: 
     [0, 1, 2].map(|k| &src[k].0[e * parts[k].1..(e + 1) * parts[k].1])
 }
 
-/// Copies expert `e`'s gate, up and down bytes from the file into `dst`, laid
-/// out like a cache slot (`parts` gives the offsets), with a parallel memcpy.
+/// Copies expert `e` from the file into `dst`, laid out like a cache slot.
 fn fill_image(parts: &[ExpertPart; 3], src: &[(&'static [u8], usize); 3], layer: usize, e: usize, dst: &mut [u8]) -> Result<()> {
     use rayon::prelude::*;
     const CHUNK: usize = 128 * 1024;
@@ -1118,28 +1045,22 @@ const STAGING_BUFFERS: usize = 16;
 /// Where one expert matrix sits in a cache slot: (offset, bytes, type, rows, cols).
 type ExpertPart = (usize, usize, WType, usize, usize);
 
-/// Expert cache policy. Override with OMNI_CACHE="rounds,every,count" or
-/// "lfu,decay,margin,loads"; `omni cache-sim` compares them on route traces.
+/// Which experts stay in VRAM. OMNI_CACHE="rounds,every,count" or "lfu,decay,margin,loads" overrides it, and `omni
+/// cache-sim` compares them.
 #[derive(Clone, Copy, Debug)]
 pub enum CachePolicy {
-    /// Fill free slots (up to 4 per call); every `every` calls per layer swap
-    /// up to `count` uncached experts in whose use count beats the weakest
-    /// cached one by more than 2; counts halve each round.
+    /// Fills free slots first. Then, every `every` calls per layer, swaps in up to `count` experts used at least
+    /// 3 times more than the weakest cached one. Counts halve each round.
     Rounds { every: u32, count: usize },
-    /// Use counts decay by `decay` per token; after each call up to `loads`
-    /// missed experts come in, each replacing the lowest-count cached expert not
-    /// used in that call when its count is higher by more than `margin`.
+    /// Counts decay by `decay` per token. After each call up to `loads` missed experts replace the least used
+    /// ones, when their count is higher by more than `margin`.
     Lfu { decay: f32, margin: f32, loads: usize },
 }
 
 impl CachePolicy {
-    /// Measured with async loads and deferred upkeep (35B, two prompts, two
-    /// runs each): rounds 4/1 33.8/36.5 tokens/s, 16/4 33.6/35.6, 8/2
-    /// 33.8/34.6, 2/1 32.8/35.2; lfu 0.98,2,1 30.0/31.5. Small, even swap
-    /// rounds hide behind the next layer's GPU work; bursts don't.
+    /// The fastest of the policies tried with the older 35B model.
     pub const OLDER: Self = Self::Rounds { every: 4, count: 1 };
-    /// Qwen4 with a third of its experts in VRAM: this finds 80% of the lookups
-    /// there, `OLDER` 74%, which writes 36-45 tokens/s instead of 33-42.
+    /// Finds more of Qwen4's experts in VRAM than `OLDER` does.
     pub const QWEN4: Self = Self::Lfu { decay: 0.98, margin: 1.5, loads: 1 };
 }
 
@@ -1165,8 +1086,7 @@ fn cache_policy(default: CachePolicy) -> CachePolicy {
     named.unwrap_or(default)
 }
 
-/// With OMNI_ROUTE_TRACE=path, appends one line per token per MoE call:
-/// "layer e1 e2 ...". `omni cache-sim` replays it to compare cache policies.
+/// With OMNI_ROUTE_TRACE=path, appends one line per token per MoE call: "layer e1 e2 ...", for `omni cache-sim`.
 fn route_trace(layer: usize, routes: &[crate::model::Routes]) -> Result<()> {
     use std::io::Write;
     static FILE: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
@@ -1215,12 +1135,9 @@ fn job_type(ty: WType) -> Result<i32> {
 
 /// One MoE layer's GPU work in flight, and the CPU experts' result.
 struct MoeDone {
-    /// CPU experts' weighted sum per token.
     out: Vec<Vec<f32>>,
-    /// Job outputs (n_jobs x hidden), already weighted.
     yd: CudaSlice<f32>,
     jd: CudaSlice<u8>,
-    /// Token of each job, in job order.
     job_tokens: Vec<usize>,
 }
 
@@ -1283,17 +1200,15 @@ impl ParkedGpu {
     }
 }
 
-/// f16 K and V for the attention layers the GPU holds, sized for `max_ctx` positions.
 /// One attention layer's K and V caches in VRAM.
 enum KvLayer {
     F16 { k: CudaSlice<u16>, v: CudaSlice<u16> },
-    /// int8 values with one f16 scale per 32 (Q8_0 style): 272 bytes per head
-    /// row of 256 against 512 for f16.
+    /// int8 values with one f16 scale per 32: about half the size of f16.
     Q8 { k: CudaSlice<u8>, v: CudaSlice<u8>, ks: CudaSlice<u16>, vs: CudaSlice<u16> },
 }
 
-/// Q8_0-style quantization of rows: per 32 values, scale d = max|x| / 127
-/// (stored as f16) and q = round(x / d). Returns (values, scales).
+/// Quantizes rows: per 32 values, scale d = max|x| / 127 (stored as f16) and q = round(x / d). Returns (values,
+/// scales).
 fn quantize_q8_rows(rows: &[Vec<f32>]) -> (Vec<u8>, Vec<u16>) {
     let n: usize = rows.iter().map(Vec::len).sum();
     let mut q = Vec::with_capacity(n);
@@ -1314,9 +1229,8 @@ struct KvCache {
     max_ctx: usize,
     nkv: usize,
     hd: usize,
-    /// Per layer: the conversation whose positions are in its cache, and how
-    /// many it holds. Per layer because the MTP block's layer holds the draft
-    /// cache (conversation 0), not the main conversation.
+    /// Per layer: the conversation whose positions are in its cache, and how many it holds. The MTP block's layer
+    /// holds the draft cache (conversation 0).
     owner: HashMap<usize, (u64, usize)>,
 }
 
@@ -1354,22 +1268,16 @@ pub struct Gpu {
     attn_merge: CudaFunction,
     /// OMNI_ATTN=old: the per-head attention kernels (for comparing).
     attn_old: bool,
-    /// Streaming multiprocessors, for sizing attention splits.
     sms: usize,
     kv: Mutex<Option<KvCache>>,
     splits: HashMap<String, SplitTensor>,
     split_stage: Mutex<Option<CudaSlice<u8>>>,
-    /// Current GPU share per batch bucket, tuned so the GPU part and the CPU
-    /// part finish together.
+    /// GPU share per batch bucket, tuned so that the GPU and the CPU finish together.
     split_frac: Mutex<[f64; SPLIT_BUCKETS]>,
     split_max: f64,
-    /// Bytes pinned for row sharing.
     pub split_pinned: u64,
-    /// Bytes of VRAM reserved for the KV cache.
     pub kv_bytes: u64,
-    /// Weight bytes resident in VRAM.
     pub bytes: u64,
-    /// Weight bytes held in pinned RAM for streaming.
     pub pinned_bytes: u64,
 }
 
@@ -1381,10 +1289,8 @@ fn cuda_err<E: std::fmt::Debug>(what: impl std::fmt::Display) -> impl FnOnce(E) 
     move |e| anyhow!("{what}: {e:?}")
 }
 
-/// Keeps freed buffers for the next kernels. By default the driver gives them back
-/// at every wait for the GPU, and reserving 16 MB again takes about 1 ms.
-/// What an earlier model in this process left in the pool is given back first:
-/// it would look like another program's memory when the next model is planned.
+/// Keeps freed buffers for the next kernels, because reserving 16 MB again takes about 1 ms. Buffers of an earlier
+/// model are given back first, or they would look like another program's memory.
 fn keep_freed_memory(ctx: &CudaContext) -> std::result::Result<(), cudarc::driver::DriverError> {
     use cudarc::driver::sys;
     if !ctx.has_async_alloc() {
@@ -1499,13 +1405,11 @@ impl Gpu {
         })
     }
 
-    /// (free, total) VRAM in bytes.
     pub fn mem_info(&self) -> Result<(usize, usize)> {
         self.ctx.mem_get_info().map_err(cuda_err("asking the GPU for its free memory"))
     }
 
-    /// Hands the pool's unused memory back to the card, so that buffers left over
-    /// from short passes don't stand in the way of larger ones.
+    /// Hands the pool's unused memory back to the card.
     fn trim_pool(&self) -> Result<()> {
         use cudarc::driver::sys;
         if !self.ctx.has_async_alloc() {
@@ -1547,7 +1451,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// Uploads every Q8_0 matrix of a layer into VRAM; returns how many.
     pub fn upload_prefix(&mut self, file: &GgufFile, prefix: &str) -> Result<usize> {
         let names = layer_matrices(file, prefix);
         for n in &names {
@@ -1556,8 +1459,8 @@ impl Gpu {
         Ok(names.len())
     }
 
-    /// Copies layer `blk`'s Q8_0 matrices into pinned RAM, to be streamed to the
-    /// GPU each token. Call `start_streaming` after the last one.
+    /// Copies layer `blk`'s Q8_0 matrices into pinned RAM, to be streamed. Call `start_streaming` after the last
+    /// one.
     pub fn add_streamed_layer(&mut self, file: &GgufFile, blk: usize) -> Result<()> {
         ensure!(self.staging.lock().map_err(|_| anyhow!("staging lock poisoned"))?.is_none(), "layer {blk} added after streaming started");
         let names = layer_matrices(file, &format!("blk.{blk}."));
@@ -1584,7 +1487,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// Bytes the two staging buffers need: twice the largest streamed layer.
     pub fn staging_bytes(&self) -> u64 {
         2 * self.streamed.iter().map(|l| l.host.len() as u64).max().unwrap_or(0)
     }
@@ -1609,9 +1511,8 @@ impl Gpu {
         Ok(())
     }
 
-    /// Starts an async copy of streamed layer `layer` into staging buffer `slot`.
-    /// cudarc orders it after earlier kernels that read the buffer, and later
-    /// kernels that read it wait for the copy, all on the GPU.
+    /// Starts a copy of streamed layer `layer` into staging buffer `slot`. cudarc makes it wait for earlier
+    /// kernels that read the buffer, and later kernels wait for the copy.
     fn copy_into(&self, st: &mut Staging, slot: usize, layer: usize) -> Result<()> {
         let l = &self.streamed[layer];
         ensure!(st.bufs[slot].len() >= l.host.len(), "staging buffer {slot} ({} bytes) is smaller than layer {} ({} bytes)", st.bufs[slot].len(), l.blk, l.host.len());
@@ -1653,8 +1554,7 @@ impl Gpu {
         self.stream.clone_dtoh(&yd).map_err(cuda_err(format!("copying the result of {name} back from the GPU")))
     }
 
-    /// An uninitialised f32 device buffer for a kernel output (skips the memset
-    /// launch alloc_zeros adds; on the decode path every launch counts).
+    /// A device buffer for a kernel output, not set to zero.
     fn scratch(&self, n: usize, what: &str) -> Result<CudaSlice<f32>> {
         // SAFETY: callers only pass the buffer as the output of kernels that
         // write every element (matmul_*, moe_gate_up/down, dn_conv, dn_step)
@@ -1768,8 +1668,7 @@ impl Gpu {
         Ok(())
     }
 
-    /// Pins the last `max_frac` of a CPU-layer matrix's rows so the GPU can
-    /// share its work. Call `start_split` after the last one.
+    /// Pins the last `max_frac` of a CPU-layer matrix's rows for the GPU. Call `start_split` after the last one.
     pub fn add_split_tensor(&mut self, file: &GgufFile, name: &str, max_frac: f64) -> Result<()> {
         let (rows, cols, len) = Self::check_matrix(file, name)?;
         let row_bytes = len / rows;
@@ -1796,7 +1695,6 @@ impl Gpu {
         Ok(names.len())
     }
 
-    /// Allocates the staging buffer for row sharing.
     pub fn start_split(&mut self, max_frac: f64) -> Result<()> {
         let size = self.splits.values().map(|s| s.gmax * s.row_bytes).max().unwrap_or(0);
         if size == 0 {
@@ -1809,9 +1707,8 @@ impl Gpu {
         for v in f.iter_mut() {
             *v = v.min(max_frac);
         }
-        // Single-token products are limited by RAM speed, and the PCIe copy reads
-        // the same RAM: measured 9.8 -> 8.3 tokens/s with sharing on. So one-token
-        // products stay on the CPU; batches (draft verification, prompts) share.
+        // Products of one token are limited by RAM speed, and the copy reads the same RAM, so they stay on
+        // the CPU.
         f[0] = 0.0;
         Ok(())
     }
@@ -1823,9 +1720,8 @@ impl Gpu {
         self.split_frac.lock().ok().map(|f| *f)
     }
 
-    /// Computes a CPU-layer product with the GPU taking the last `g` rows (copied
-    /// from pinned RAM, computed on the GPU) while `cpu` computes the first
-    /// `rows - g` rows at the same time. The share is retuned after each call.
+    /// Computes a CPU-layer product: the GPU takes the last `g` rows while `cpu` computes the others. The share
+    /// is tuned after each call.
     pub fn split_matmul(&self, name: &str, xs: &[Vec<f32>], cpu: &dyn Fn(usize) -> Result<Vec<Vec<f32>>>) -> Result<Vec<Vec<f32>>> {
         let t = self.splits.get(name).with_context(|| format!("{name} has no pinned rows"))?;
         let n = xs.len();
@@ -1887,9 +1783,8 @@ impl Gpu {
         Ok(out)
     }
 
-    /// Sets up the VRAM expert cache with `slots` experts per layer.
-    /// With `tier_bytes` > 0, also pins a streaming tier of about that size and
-    /// reserves `ring_slots` VRAM slots for experts streamed from it.
+    /// Sets up the expert cache with `slots` experts per layer. With `tier_bytes` > 0, also pins a tier of that
+    /// size, with `ring_slots` in VRAM.
     pub fn enable_experts(&mut self, files: Vec<&'static GgufFile>, slots: usize, tier_bytes: u64, ring_slots: usize, policy: CachePolicy) -> Result<()> {
         ensure!(slots >= 1, "no VRAM left for the expert cache (raise --vram-gb or lower --ctx)");
         let n_layers = files.len();
@@ -1981,9 +1876,8 @@ impl Gpu {
         Ok(())
     }
 
-    /// Takes a slot from the expert cache for other use: from the layer that has
-    /// lent the fewest, a free slot or the one of its least used expert. Returns
-    /// (layer, slot) and the slot's address, zeroed.
+    /// Takes a slot from the layer that has lent the fewest: a free one, or that of its least used expert.
+    /// Returns (layer, slot) and the slot's address, zeroed.
     fn borrow_slot(&self) -> Result<((usize, usize), u64)> {
         let mut guard = self.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))?;
         let ec = guard.as_mut().context("the expert cache was never enabled")?;
@@ -2014,10 +1908,8 @@ impl Gpu {
         Ok(())
     }
 
-    /// Copies expert `e` of `layer` into `slot` and drops its file pages from RAM.
-    /// The host side is a parallel memcpy into a pinned buffer; the PCIe copy
-    /// runs on the copy stream. cudarc's event tracking orders it after the
-    /// kernels that read the arena and before the next ones that do.
+    /// Copies expert `e` of `layer` into `slot` and drops its file pages from RAM. The copy runs on its own
+    /// stream. cudarc orders it between the kernels that read the arena.
     fn load_expert(&self, ec: &mut ExpertCache, layer: usize, e: usize, slot: usize) -> Result<()> {
         let base = (layer * ec.slots + slot) * ec.slot_bytes;
         let sb = ec.slot_bytes;
@@ -2097,8 +1989,8 @@ impl Gpu {
         Ok(out)
     }
 
-    /// Queues one MoE layer's GPU jobs (inputs from `xd` when given, else
-    /// uploaded from `xs`), runs the CPU experts meanwhile, then the cache upkeep.
+    /// Queues one MoE layer's GPU jobs (inputs from `xd`, or uploaded from `xs`), runs the CPU experts meanwhile,
+    /// then the cache upkeep.
     fn moe_core(&self, layer: usize, xs: &[Vec<f32>], xd: Option<&CudaSlice<f32>>, routes: &[crate::model::Routes], shared_scale: &[f32], cpu: &crate::model::CpuExperts) -> Result<MoeDone> {
         let t_n = xs.len();
         ensure!(routes.len() == t_n && shared_scale.len() == t_n, "layer {layer}: {} inputs, {} routes, {} shared scales", t_n, routes.len(), shared_scale.len());
@@ -2132,8 +2024,7 @@ impl Gpu {
             }
         }
 
-        // Missed experts the streaming tier holds: copy them into the VRAM ring
-        // and run them on the GPU, while the CPU runs the rest.
+        // Missed experts that the tier holds run on the GPU, and the CPU runs the rest.
         let mut streamed: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
         if let Some(tier) = ec.tier.as_mut() {
             let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = Default::default();
@@ -2146,8 +2037,7 @@ impl Gpu {
             // Experts the CPU finishes per round: pool threads / row chunks per matrix.
             let per_round = rayon::current_num_threads() / crate::model::expert_split().max(1);
             let want = stream_count(by_e.len(), cands.len().min(tier.ring_slots), per_round);
-            // Stream the busiest experts: on prompt batches one copy then serves
-            // many tokens on the GPU.
+            // The busiest experts first: one copy then serves many tokens.
             cands.sort_by_key(|e| std::cmp::Reverse(by_e[e].len()));
             cands.truncate(want);
             if !cands.is_empty() {
@@ -2168,8 +2058,7 @@ impl Gpu {
             }
         }
 
-        // Fused GPU path: one job per (token, shared or cached expert); two kernel
-        // launches and one download for the whole layer.
+        // One job per (token, shared or cached expert), with two kernel launches for the whole layer.
         let p = format!("blk.{layer}.");
         let sh = [format!("{p}ffn_gate_shexp.weight"), format!("{p}ffn_up_shexp.weight"), format!("{p}ffn_down_shexp.weight")];
         let resident = |name: &str| -> Result<(&CudaSlice<u8>, &DevTensor)> {
@@ -2188,7 +2077,6 @@ impl Gpu {
         let (lg, lu, ld) = (ec.parts[layer][0], ec.parts[layer][1], ec.parts[layer][2]);
         ensure!(lg.3 == ffn && lu.3 == ffn && ld.4 == ffn && ld.3 == hidden, "layer {layer}: routed experts have a different width from the shared expert");
 
-        // Device addresses: shared tensors and the arena base.
         let (g_ptr, _g) = gw.device_ptr(&self.stream);
         let (u_ptr, _u) = uw.device_ptr(&self.stream);
         let (d_ptr, _d) = dw.device_ptr(&self.stream);
@@ -2279,9 +2167,7 @@ impl Gpu {
         }
         drop((_g, _u, _d, _a, ring_guard));
 
-        // CPU experts run while the GPU works. The cache upkeep comes after: run
-        // at the same time it competes with the expert threads for the 4 allowed
-        // CPUs (measured 29.3 -> 24.9 tokens/s).
+        // The cache upkeep comes after, because it would compete with the expert threads for the same CPUs.
         let out = if cpu_routes.iter().any(|r| !r.is_empty()) { cpu(&cpu_routes).with_context(|| format!("layer {layer} CPU experts"))? } else { vec![vec![0.0; hidden]; t_n] };
         let mut cpu_only: Vec<usize> = cpu_routes.iter().flatten().map(|&(e, _)| e as usize).collect();
         cpu_only.sort_unstable();
@@ -2292,7 +2178,6 @@ impl Gpu {
         Ok(MoeDone { out, yd, jd, job_tokens: job_meta.iter().map(|&(t, _, _)| t).collect() })
     }
 
-    /// Runs the deferred cache upkeep, if any.
     fn flush_upkeep(&self) -> Result<()> {
         let mut guard = self.experts.lock().map_err(|_| anyhow!("expert lock poisoned"))?;
         match guard.as_mut() {
@@ -2347,9 +2232,7 @@ impl Gpu {
         Ok(())
     }
 
-    /// Copies up to TIER_FILL_PER_CALL of the experts the CPU just computed into
-    /// the streaming tier, most used first: into a free slot, or over the
-    /// layer's least-used tier entry when the new one is used more.
+    /// Copies up to TIER_FILL_PER_CALL of the experts the CPU just computed into the tier, most used first.
     fn tier_fill(&self, ec: &mut ExpertCache, layer: usize, mut cands: Vec<usize>, used: &[usize]) -> Result<()> {
         let Some(tier) = ec.tier.as_mut() else { return Ok(()) };
         let counts = &ec.counts[layer];
@@ -2448,8 +2331,7 @@ impl Gpu {
         Ok(())
     }
 
-    /// Writes which experts the VRAM cache holds per layer, most used first,
-    /// with their use counts, so the next start can load them right away.
+    /// Writes which experts the cache holds, with their use counts, so that the next start can load them.
     /// `fingerprint` identifies the model file. Returns the number saved.
     pub fn save_hot(&self, path: &std::path::Path, fingerprint: u64) -> Result<usize> {
         use std::fmt::Write as _;
@@ -2497,9 +2379,8 @@ impl Gpu {
         Ok(saved)
     }
 
-    /// Loads the experts listed by `save_hot` into free cache slots (at most
-    /// the cache's slots per layer) and restores their use counts. Returns the
-    /// number loaded. A list for another model file or shape is an error.
+    /// Loads the experts listed by `save_hot` into free slots and restores their use counts. Returns the number
+    /// loaded. A list for another model file is an error.
     pub fn load_hot(&self, path: &std::path::Path, fingerprint: u64) -> Result<usize> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut lines = text.lines();
@@ -2616,8 +2497,7 @@ impl Gpu {
         ))
     }
 
-    /// Applies several resident matrices to the same inputs: the inputs are
-    /// copied once, every product is queued, and the results are read at the end.
+    /// Applies several resident matrices to the same inputs, which are copied once.
     pub fn matmul_many(&self, names: &[&str], xs: &[Vec<f32>]) -> Result<Vec<Vec<Vec<f32>>>> {
         let mut ts = Vec::with_capacity(names.len());
         for name in names {
@@ -2685,8 +2565,7 @@ impl Gpu {
         }
     }
 
-    /// One DeltaNet layer for consecutive tokens at `pos0..`, entirely on the GPU:
-    /// projections, conv, recurrence, gated norm and the output projection.
+    /// One DeltaNet layer for consecutive tokens at `pos0..`, all on the GPU.
     pub fn deltanet_gpu(&self, layer: usize, seq: u64, pos0: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
         let mut guard = self.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
         let dn = guard.as_mut().context("GPU DeltaNet was never enabled")?;
@@ -2707,8 +2586,7 @@ impl Gpu {
         Ok(outs)
     }
 
-    /// Checks that `layer`'s GPU state continues conversation `seq` at `pos0`
-    /// (or starts it at 0, clearing the state).
+    /// Checks that `layer`'s state continues conversation `seq` at `pos0`, or clears it at 0.
     fn dn_begin(&self, dn: &mut DnState, layer: usize, seq: u64, pos0: usize) -> Result<()> {
         match dn.owner.get(&layer) {
             Some(&(id, len)) if id == seq => ensure!(pos0 == len, "layer {layer}: GPU DeltaNet state is at position {len}, asked for {pos0} (rollback isn't supported on the GPU path)"),
@@ -2731,10 +2609,8 @@ impl Gpu {
             .try_fold(K_BATCH, |m, b| b.map(|b| m.min(b)))
     }
 
-    /// Queues one DeltaNet layer for `n` tokens whose inputs are in `xd`;
-    /// returns the output projection (n x hidden) on the device. Doesn't wait.
-    /// `n_snap` (at most `max_snap`, below n): snapshot the state after each of
-    /// the first n_snap tokens.
+    /// Queues one DeltaNet layer for `n` tokens whose inputs are in `xd`, and returns its output on the device.
+    /// Keeps the state after each of the first `n_snap` tokens.
     fn dn_core(&self, dn: &mut DnState, layer: usize, xd: &CudaSlice<f32>, n: usize, hidden: usize, n_snap: usize) -> Result<CudaSlice<f32>> {
         let (nv, ch) = (dn.nv, dn.ch);
         let p = format!("blk.{layer}.");
@@ -2803,13 +2679,10 @@ impl Gpu {
         Ok(o)
     }
 
-    // ---- Resident pass: the hidden state stays in VRAM between layers. Only
-    // the MoE inputs and router logits come down (the CPU experts and the
-    // routing need them) and the CPU experts' sums go up.
+    // Resident pass: the hidden state stays in VRAM between layers. Only the MoE inputs and router logits come
+    // down, and the CPU experts' sums go up.
 
-    /// Starts a resident pass for these hidden states. `None` when this GPU
-    /// can't run one (no GPU DeltaNet or expert cache, or a batch too large),
-    /// or when OMNI_RESIDENT=0 asks for the per-layer path.
+    /// Starts a resident pass. `None` when this GPU can't run one, or with OMNI_RESIDENT=0.
     pub fn res_begin(&self, xs: &[Vec<f32>]) -> Option<Result<()>> {
         let n = xs.len();
         if n == 0 || n > K_BATCH || std::env::var("OMNI_RESIDENT").is_ok_and(|v| v == "0") {
@@ -2858,10 +2731,8 @@ impl Gpu {
         Ok(())
     }
 
-    /// Norm, DeltaNet and residual add for one layer, all on the device. With
-    /// `snapshot`, also keeps the state after each of the first tokens (up to
-    /// the snapshot room) so `rollback_kv` can undo later ones. Returns how
-    /// many positions after pos0 can be restored that way.
+    /// Norm, DeltaNet and residual add for one layer, on the device. With `snapshot`, also keeps the state after
+    /// the first tokens for `rollback`. Returns how many positions after pos0 can be restored.
     pub fn res_deltanet(&self, layer: usize, seq: u64, pos0: usize, snapshot: bool) -> Result<usize> {
         let mut rg = self.res.lock().map_err(|_| anyhow!("resident lock poisoned"))?;
         let r = rg.as_mut().context("no resident pass in flight")?;
@@ -2898,8 +2769,7 @@ impl Gpu {
             }
             None => None,
         };
-        // The GPU now has this layer's work queued: do the last MoE call's cache
-        // upkeep meanwhile instead of before it.
+        // The GPU has work queued now, so this doesn't delay it.
         self.flush_upkeep()?;
         let hs = self.stream.clone_dtoh(&r.hs).map_err(cuda_err(format!("copying the {norm} output back")))?;
         let hs: Vec<Vec<f32>> = hs.chunks_exact(r.hidden).map(<[f32]>::to_vec).collect();
@@ -2920,8 +2790,8 @@ impl Gpu {
         self.res_add_dev(r, &yd, "the attention output")
     }
 
-    /// One MoE layer on the normed input already on the device (`hs` is its
-    /// host copy, for the CPU experts); the sum goes straight into x.
+    /// One MoE layer on the normed input on the device. `hs` is its host copy, for the CPU experts. The sum goes
+    /// into x.
     pub fn res_moe(&self, layer: usize, hs: &[Vec<f32>], routes: &[crate::model::Routes], shared_scale: &[f32], cpu: &crate::model::CpuExperts) -> Result<()> {
         let mut rg = self.res.lock().map_err(|_| anyhow!("resident lock poisoned"))?;
         let r = rg.as_mut().context("no resident pass in flight")?;
@@ -2940,15 +2810,13 @@ impl Gpu {
         Ok(())
     }
 
-    /// Cuts conversation `seq` back to `len` positions on the device: KV caches
-    /// are shortened, and DeltaNet states past `len` are restored from the
-    /// snapshots of the last pass (an error when none covers `len`).
+    /// Cuts conversation `seq` back to `len` positions. DeltaNet states come from the last pass's snapshots, and
+    /// it is an error when none covers `len`.
     pub fn rollback(&self, seq: u64, len: usize) -> Result<()> {
         if let Some(kv) = self.kv.lock().map_err(|_| anyhow!("KV lock poisoned"))?.as_mut() {
             for (id, held) in kv.owner.values_mut() {
                 if *id == seq {
-                    // Positions past `len` are left in place and overwritten later;
-                    // attention never reads past the owner's length.
+                    // Attention never reads past the owner's length, so later positions can stay.
                     *held = (*held).min(len);
                 }
             }
@@ -2972,15 +2840,13 @@ impl Gpu {
             self.stream.memcpy_dtod(&snap_s.slice(k * s_len..(k + 1) * s_len), sd).map_err(cuda_err(format!("restoring layer {l} DeltaNet state to position {len}")))?;
             self.stream.memcpy_dtod(&snap_c.slice(k * 3 * ch..(k + 1) * 3 * ch), cd).map_err(cuda_err(format!("restoring layer {l} conv window to position {len}")))?;
             dn.owner.insert(l, (seq, len));
-            // Later snapshots describe positions that no longer exist.
             dn.snap_at.insert(l, (seq, base, k + 1));
         }
         Ok(())
     }
 
-    /// Copies conversation `seq`'s KV caches (and the MTP draft cache,
-    /// conversation 0) up to their used length, and its DeltaNet states, to
-    /// host memory. The device keeps its copy.
+    /// Copies conversation `seq`'s KV caches, the MTP draft cache and the DeltaNet states to RAM. The device
+    /// keeps its copy.
     pub fn park(&self, seq: u64) -> Result<ParkedGpu> {
         let mut out = ParkedGpu { kv: Vec::new(), dn: Vec::new() };
         if let Some(kv) = self.kv.lock().map_err(|_| anyhow!("KV lock poisoned"))?.as_ref() {
@@ -3060,8 +2926,8 @@ impl Gpu {
         Ok(out)
     }
 
-    /// Writes a parked state back for conversation `seq`. Every layer's owner
-    /// is reset first, so nothing of another conversation can be read after.
+    /// Writes a parked state back for conversation `seq`. Every layer's owner is reset first, so nothing of
+    /// another conversation can be read.
     pub fn unpark(&self, seq: u64, p: &ParkedGpu) -> Result<()> {
         if let Some(kv) = self.kv.lock().map_err(|_| anyhow!("KV lock poisoned"))?.as_mut() {
             kv.owner.clear();
@@ -3104,7 +2970,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// The hidden states of the resident pass in flight (for debugging).
     pub fn res_peek(&self) -> Result<Vec<Vec<f32>>> {
         let rg = self.res.lock().map_err(|_| anyhow!("resident lock poisoned"))?;
         let r = rg.as_ref().context("no resident pass in flight")?;
@@ -3112,7 +2977,6 @@ impl Gpu {
         Ok(x.chunks_exact(r.hidden).map(<[f32]>::to_vec).collect())
     }
 
-    /// Ends the resident pass and returns the hidden states.
     pub fn res_end(&self) -> Result<Vec<Vec<f32>>> {
         let r = self.res.lock().map_err(|_| anyhow!("resident lock poisoned"))?.take().context("no resident pass in flight")?;
         self.flush_upkeep()?;
@@ -3120,9 +2984,8 @@ impl Gpu {
         Ok(x.chunks_exact(r.hidden).map(<[f32]>::to_vec).collect())
     }
 
-    /// Reserves an f16 KV cache in VRAM for these attention layers, for up to
-    /// `max_ctx` positions. Their attention then runs on the GPU.
-    /// With `q8`, the caches hold int8 values with a scale per 32 (half the VRAM).
+    /// Reserves a KV cache in VRAM for these layers and `max_ctx` positions, so that their attention runs on the
+    /// GPU. With `q8` it takes half the VRAM.
     pub fn enable_kv(&mut self, layers: &[usize], max_ctx: usize, nkv: usize, hd: usize, q8: bool) -> Result<()> {
         ensure!(hd == 256, "the GPU attention kernel is written for head size 256, this model has {hd}");
         ensure!(max_ctx >= 1, "--ctx must be at least 1");
@@ -3165,8 +3028,7 @@ impl Gpu {
         let nh = qs[0].len() / hd;
         ensure!(qs.iter().all(|q| q.len() == nh * hd) && ks.iter().chain(vs).all(|k| k.len() == row), "layer {layer}: q/k/v sizes don't match {nh} heads, {nkv} KV heads of {hd}");
 
-        // Track whose positions the cache holds. A new conversation may only
-        // start at position 0; anything else would read someone else's cache.
+        // A new conversation may only start at position 0. Anything else would read another one's cache.
         match kv.owner.get(&layer).copied() {
             Some((id, len)) if id == seq => ensure!(pos0 <= len, "layer {layer}: GPU KV cache holds {len} positions but position {pos0} was asked for"),
             _ => ensure!(pos0 == 0, "the GPU KV cache belongs to another conversation; a new one must start at position 0, not {pos0}"),
@@ -3198,9 +3060,8 @@ impl Gpu {
         let (p0, nh_i, nkv_i) = (pos0 as i32, nh as i32, nkv as i32);
         let scale = 1.0f32 / (hd as f32).sqrt();
         if nh == 8 * nkv && !self.attn_old {
-            // Grouped kernel: one block per (KV head, token, split). Split long
-            // ranges until there are about two blocks per multiprocessor, with
-            // at least 8 tiles (256 positions) per split.
+            // One block per (KV head, token, split). Long ranges are split until there are about two
+            // blocks per multiprocessor, with at least 256 positions each.
             let n_max = pos0 + t;
             let blocks = nkv * t;
             let target = 2 * self.sms;
@@ -3257,7 +3118,6 @@ impl Gpu {
         Ok(out.chunks_exact(nh * hd).map(<[f32]>::to_vec).collect())
     }
 
-    /// (copies, bytes) streamed over PCIe so far.
     pub fn streamed_totals(&self) -> (u64, u64) {
         match self.staging.lock().ok().as_deref() {
             Some(Some(st)) => (st.copies, st.bytes),
@@ -3278,8 +3138,7 @@ impl Gpu {
         Ok(bytes / t0.elapsed().as_secs_f64() / 1e9)
     }
 
-    /// Times `reps` batched products of `n` inputs on a resident tensor; returns
-    /// GB/s of weights read (weights are read once per batch).
+    /// Times `reps` products of `n` inputs on a resident tensor. Returns GB/s of weights read, once per batch.
     pub fn bench_batch(&self, name: &str, n: usize, reps: usize) -> Result<f64> {
         let t = self.tensors.get(name).with_context(|| format!("{name} is not on the GPU"))?;
         let xs = vec![vec![0.01f32; t.cols]; n];
@@ -3456,15 +3315,14 @@ mod tests {
 
     #[test]
     fn stream_split_follows_cpu_rounds() {
-        // Default cost: 0.19 ms per CPU round of 2 experts, 0.085 ms per copy.
+        // A round of the CPU does 2 experts here, and costs as much as about two copies.
         assert_eq!(stream_count(1, 1, 2), 1, "one miss: a copy beats a whole CPU round");
         assert_eq!(stream_count(3, 3, 2), 1, "three misses: CPU takes 2 (one round), GPU 1");
         assert_eq!(stream_count(3, 0, 2), 0, "nothing in the tier: all on the CPU");
         assert_eq!(stream_count(4, 4, 2), 2, "four misses: one CPU round + two copies");
     }
 
-    /// The kernels compile (nvrtc only, no GPU needed), so a mistake shows
-    /// here instead of when the server starts.
+    /// Needs NVRTC but no GPU.
     #[test]
     fn kernels_compile() {
         super::compile_ptx_with_opts(super::kernel_source(), super::CompileOptions { use_fast_math: Some(false), arch: Some("compute_80"), ..Default::default() }).unwrap();

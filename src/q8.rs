@@ -22,7 +22,6 @@ pub const BLOCK_BYTES: usize = 34;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Kernel {
-    /// Pick the fastest one this CPU supports.
     Auto,
     Vnni,
     Avx2,
@@ -71,7 +70,6 @@ pub fn supported(k: Kernel) -> bool {
     }
 }
 
-/// The fastest kernel this CPU supports.
 pub fn detect() -> Kernel {
     [Kernel::Vnni, Kernel::Avx2].into_iter().find(|k| supported(*k)).unwrap_or(Kernel::Int8)
 }
@@ -219,8 +217,8 @@ mod x86 {
     /// As `dot_vnni`, for every input, and `xs.len() == out.len() == N`.
     #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512vl,avx512vnni")]
     pub unsafe fn dot_vnni_n<const N: usize>(row: &[u8], xs: &[QVec], out: &mut [f32]) {
-        // Two accumulators per input, alternating by block, exactly like dot_vnni,
-        // so batched and single results are bit-identical.
+        // Two accumulators per input, alternating by block as in dot_vnni, so that batched and single results
+        // are the same to the bit.
         let mut acc = [[_mm256_setzero_ps(); 2]; N];
         for b in 0..xs[0].d.len() {
             let blk = row.as_ptr().add(b * BLOCK_BYTES);
@@ -259,13 +257,11 @@ mod x86 {
     }
 }
 
-/// out = W x for a Q8_0 matrix, using the active kernel and the thread pool.
 pub fn matvec(w: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
     run(active(), w, rows, cols, x, out)
 }
 
-/// out = W x with a specific kernel (for checks and benchmarks). Doesn't change
-/// the active kernel.
+/// out = W x with the given kernel, for checks and benchmarks.
 pub fn matvec_with(k: Kernel, w: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
     let k = if k == Kernel::Auto { detect() } else { k };
     ensure!(supported(k), "kernel {k:?} isn't supported by this CPU; the best it supports is {:?}", detect());
@@ -298,9 +294,7 @@ fn run(kernel: Kernel, w: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut 
     Ok(())
 }
 
-/// One product per input vector for a Q8_0 matrix. Each weight row is read from
-/// RAM once and used for every vector while it sits in the CPU cache, so a batch
-/// of N costs about one product's worth of memory traffic.
+/// One product per input vector. Each weight row is read from RAM once for all of them.
 pub fn matmul(w: &[u8], rows: usize, cols: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
     let kernel = active();
     ensure!(cols.is_multiple_of(BLOCK), "Q8_0 row length {cols} is not a multiple of 32");

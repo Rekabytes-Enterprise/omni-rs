@@ -42,7 +42,6 @@ pub const CALL_START: &str = "<tool_call>\n<function";
 const TOOLS_INTRO: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
 const TOOLS_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
-/// A tool call the model made.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
     pub name: String,
@@ -50,18 +49,16 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
-/// The prompt for a request.
 #[derive(Debug)]
 pub struct Prompt {
     pub text: String,
     /// Where the generation prompt (`<|im_start|>assistant\n...`) starts in `text`.
     pub answer_start: usize,
-    /// With tools: where the tool block ends in `text` (after the rules, before
-    /// the client's own system text). Every chat with the same tools starts
-    /// with this text, so a server can keep its state and start chats from it.
+    /// With tools: where the tool block ends in `text`, before the client's own system text. Every chat with the
+    /// same tools starts with this text, so a server can start chats from its saved state.
     pub setup_end: Option<usize>,
-    /// The URL of each picture, by what stands for it in `text`. That is made from the
-    /// picture, so two texts are only the same if their pictures are.
+    /// The URL of each picture, by its mark in `text`. The mark is a hash of the URL, so two texts are only the
+    /// same if their pictures are.
     pub pictures: HashMap<String, String>,
 }
 
@@ -116,8 +113,8 @@ fn short(v: &Value) -> String {
     }
 }
 
-/// JSON the way the template's `tojson` writes it (Python `json.dumps`:
-/// `", "` and `": "` separators, keys in their original order, no ASCII escaping).
+/// JSON the way the template's `tojson` writes it: `", "` and `": "` between values, keys in their original order, no
+/// ASCII escaping.
 pub fn py_json(v: &Value) -> String {
     let mut out = String::new();
     write_py_json(v, &mut out);
@@ -196,8 +193,7 @@ pub fn message_tool_calls(msg: &Value, what: &str) -> Result<Vec<ToolCall>> {
 /// (trimmed) and its tool calls.
 pub fn signature(content: &str, calls: &[ToolCall]) -> String {
     let calls: Vec<Value> = calls.iter().map(|c| json!([c.name, c.arguments])).collect();
-    // Objects keep their key order (preserve_order), so sort keys first:
-    // clients may send arguments back in a different order.
+    // Clients may send arguments back in a different key order, so sort the keys.
     sorted(&json!({ "c": content.trim(), "t": calls })).to_string()
 }
 
@@ -562,8 +558,7 @@ fn param_types(tools: Option<&[Value]>, func: &str, param: &str) -> Vec<String> 
     }
 }
 
-/// A parameter's text as a JSON value: kept as a string when the tool declares
-/// a string, otherwise parsed as JSON when it is valid JSON.
+/// A parameter's text as a JSON value: a string when the tool declares one, otherwise JSON when it is valid JSON.
 fn param_value(text: &str, types: &[String]) -> Value {
     let only_string = !types.is_empty() && types.iter().all(|t| t == "string" || t == "null");
     if !only_string {
