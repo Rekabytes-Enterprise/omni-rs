@@ -146,7 +146,7 @@ the last is estimated from Magnitude's format (32-value groups, each with a 16-b
 ## Other ideas from Magnitude
 
 Found by comparing the two codebases on 2026-12-23. Omni takes the ideas and writes its own code: Magnitude's
-kernels depend on its own compiler. Speeds below were measured with the older older 35B, not Qwen4.
+kernels depend on its own compiler. Speeds below were measured with an older 35B model, not Qwen4.
 
 1. **N-gram table on the SSD (phases 2 and 3).** The table is 11.5 GB and doesn't fit in the RAM budget beside the
    experts. Each token needs 16 rows of 72 bytes.

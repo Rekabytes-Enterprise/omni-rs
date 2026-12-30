@@ -1,4 +1,4 @@
-//! The older (qwen35) forward pass on the CPU, one token at a time.
+//! The older models' (qwen35) forward pass on the CPU, one token at a time.
 //!
 //! Tensor shapes per layer, from the Q8_0 file (ggml order [cols, rows]):
 //!

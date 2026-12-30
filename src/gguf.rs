@@ -1,7 +1,7 @@
 //! GGUF reader: header, metadata, tensor table, and memory-mapped tensor data.
 //!
 //! `Header::read` reads only the header, so it also works on a partial download
-//! (the first ~11 MB of the older files hold the whole header and vocabulary).
+//! (the first ~11 MB of the older models' files hold the whole header and vocabulary).
 //! `GgufFile::open` maps the full file and hands out tensor bytes without copying.
 //!
 //! A model can be split into parts named `NAME-00001-of-00003.gguf`. Opening any

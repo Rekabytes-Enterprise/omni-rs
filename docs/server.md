@@ -118,6 +118,6 @@ How it works:
   (`: loading the model`, `: reading prompt 512/4000`) to keep the connection
   alive.
 
-Measured on rkb with older 35B, `--mtp --stream-gb 4`: 37.3 tokens/s warm on a 500-token
+Measured on rkb with an older 35B model, `--mtp --stream-gb 4`: 37.3 tokens/s warm on a 500-token
 answer, the same as `generate`. A tool-call round trip where the client sent
 the answer back without its reasoning reused 397 of 447 prompt tokens.

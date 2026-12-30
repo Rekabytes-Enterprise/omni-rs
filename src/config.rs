@@ -1,7 +1,7 @@
 //! Model hyperparameters, read from GGUF metadata (`qwen35.*`, `qwen35moe.*` and
 //! `qwen4exp.*` keys).
 //!
-//! Values for Older-9B, read from its Q8_0 file header:
+//! Values for an older 9B model, read from its Q8_0 file header:
 //! 33 blocks (32 layers + 1 MTP/nextn block), hidden 4096, FFN 12288,
 //! attention 16 query heads / 4 KV heads of size 256, partial RoPE on 64 dims
 //! (base 1e7), every 4th layer full attention, DeltaNet with 16 key heads and

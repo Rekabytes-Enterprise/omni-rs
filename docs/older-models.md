@@ -1,6 +1,6 @@
-# Older models: older
+# Older models
 
-Omni began as a copy of `earlier-engine` on 2026-12-23. The measurements here come from that engine, with the older models. For Qwen4, see the [README](../README.md).
+Omni began on 2026-12-23 as a copy of an earlier engine. The measurements here come from that engine, with two older models, a 9B and a 35B. For Qwen4, see the [README](../README.md).
 
 This project is separate from Omni System One, which is a decision model.
 
@@ -42,7 +42,7 @@ Measured after a 2,124-token prompt:
 
 ### MTP speculative decoding (`--mtp`)
 
-older has a multi-token-prediction block (`blk.32.nextn`). With `--mtp`, each step goes like this:
+The 9B has a multi-token-prediction block (`blk.32.nextn`). With `--mtp`, each step goes like this:
 1. The main model picks the next token `t0`.
 2. The MTP block reads the embedding of `t0` and the main model's last hidden state, and guesses the token after it, `d`.
 3. The main model runs `[t0, d]` in one batched pass.
@@ -431,7 +431,7 @@ cargo build --release
 ./target/release/omni ffn-check Older-9B-Q8_0.gguf --layer 0
 ```
 
-Weights: (link removed). The repo has Q4_K_M, Q5_K_M, Q6_K, Q8_0 and BF16 files. The engine reads Q8_0, F32, F16 and BF16 today. K-quants come later.
+The engine reads Q8_0, F32, F16 and BF16 today. K-quants come later.
 
 ## What the model file contains (Q8_0, 9.79 GB)
 
