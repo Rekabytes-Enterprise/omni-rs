@@ -771,6 +771,7 @@ fn run_model(
     let stop = stop_tokens(&m, &tok)?;
     let close = tok.encode("<|im_end|>\n")?;
     let newline = tok.encode("\n")?;
+    let call_start = tok.encode(chat::CALL_START)?;
     let (dcfg, batch) = (exp.drafts(moe), exp.batch());
     let new_session = || Session::new(&m, dcfg, batch);
     let fingerprint = file.fingerprint();
@@ -810,7 +811,7 @@ fn run_model(
             return Ok(After::Switch(job));
         }
         let t0 = Instant::now();
-        let r = run_job(&job, &mut slots, &mut exact, &tok, &stop, &close, &newline, &new_session, g.ctx, m.cfg.qwen4.is_some());
+        let r = run_job(&job, &mut slots, &mut exact, &tok, &stop, &close, &newline, &call_start, &new_session, g.ctx, m.cfg.qwen4.is_some());
         match r {
             Ok(Some(f)) => {
                 let secs = t0.elapsed().as_secs_f64();
@@ -870,6 +871,7 @@ fn run_job<'m, 'a>(
     stop: &[u32],
     close: &[u32],
     newline: &[u32],
+    call_start: &[u32],
     new_session: &dyn Fn() -> Result<Session<'m, 'a>>,
     ctx: usize,
     qwen4: bool,
@@ -1007,6 +1009,8 @@ fn run_job<'m, 'a>(
 
     // Answer.
     slot.sess.set_temperature(job.temperature);
+    // After a list of tools, rounding can tip the model into another format here.
+    slot.sess.set_phrase(if qwen4 && prompt.setup_end.is_some() { call_start } else { &[] });
     let t_gen = Instant::now();
     let mut parser = OutputParser::new(think);
     let mut generated = String::new();

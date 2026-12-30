@@ -107,6 +107,18 @@ fn accepted(drafts: &[u32], best: &[u32], stop: &[u32]) -> (usize, bool) {
     (drafts.len(), false)
 }
 
+/// Puts `phrase` through once its first token is written: `best[i]`, the choice after
+/// `toks[..=i]`, becomes the phrase's next token. `before` is the text up to `toks`.
+fn keep_to(phrase: &[u32], before: &[u32], toks: &[u32], best: &mut [u32]) {
+    let text = [&before[before.len().saturating_sub(phrase.len())..], toks].concat();
+    for (i, b) in best.iter_mut().enumerate() {
+        let read = &text[..text.len() - toks.len() + i + 1];
+        if let Some(k) = (1..phrase.len()).rev().find(|&k| read.ends_with(&phrase[..k])) {
+            *b = phrase[k];
+        }
+    }
+}
+
 /// Shortest repeated run (in tokens) that lookup drafting acts on.
 const LOOKUP_MATCH: usize = 4;
 /// With MTP on, lookup drafts only while its running rate is above this
@@ -251,6 +263,8 @@ pub struct Session<'m, 'a> {
     /// Current lookup guess length (adapts between 1 and cfg.lookup).
     lookup_len: usize,
     picker: Picker,
+    /// Tokens that always follow each other in an answer, once the first is written.
+    phrase: Vec<u32>,
 }
 
 impl<'m, 'a> Session<'m, 'a> {
@@ -275,12 +289,19 @@ impl<'m, 'a> Session<'m, 'a> {
             pace: Pace::default(),
             lookup_len: cfg.lookup.min(2),
             picker: Picker::default(),
+            phrase: Vec::new(),
         })
     }
 
     /// How freely the next answer is written: 0 always takes the most likely token.
     pub fn set_temperature(&mut self, temperature: f32) {
         self.picker = Picker::new(temperature);
+    }
+
+    /// Once the next answer has the first of these tokens, the others follow it.
+    /// Empty for none. Only for a model that runs on the device as a whole.
+    pub fn set_phrase(&mut self, phrase: &[u32]) {
+        self.phrase = phrase.to_vec();
     }
 
     pub fn pos(&self) -> usize {
@@ -392,6 +413,7 @@ impl<'m, 'a> Session<'m, 'a> {
             pace: self.pace.clone(),
             lookup_len: self.lookup_len,
             picker: self.picker,
+            phrase: self.phrase.clone(),
         }
     }
 
@@ -570,8 +592,9 @@ impl<'m, 'a> Session<'m, 'a> {
         } else {
             device.run_drafts(id, p, &toks)
         };
-        let best = best.with_context(|| format!("verifying {} draft token(s) at position {p}", drafts.len()))?;
+        let mut best = best.with_context(|| format!("verifying {} draft token(s) at position {p}", drafts.len()))?;
         ensure!(best.len() == toks.len(), "verification returned {} choices for {} tokens", best.len(), toks.len());
+        keep_to(&self.phrase, &self.history, &toks, &mut best);
         let (j, stopped) = accepted(drafts, &best, stop);
         if j < drafts.len() {
             device.rollback_kv(id, p + j + 1).context("taking back rejected drafts")?;
@@ -729,5 +752,26 @@ mod tests {
         }
         assert!(a.active());
         assert_eq!(a.accepted, 100);
+    }
+
+    #[test]
+    fn a_phrase_goes_on_once_it_starts() {
+        let run = |before: &[u32], toks: &[u32], best: &[u32]| {
+            let mut best = best.to_vec();
+            keep_to(&[7, 1, 2, 3], before, toks, &mut best);
+            best
+        };
+        // Its first token brings the second, whatever the model chose.
+        assert_eq!(run(&[5], &[7], &[9]), [1]);
+        // Guesses along the phrase are checked against it, and the token after it is free.
+        assert_eq!(run(&[5], &[7, 1, 2, 3], &[9, 9, 9, 9]), [1, 2, 3, 9]);
+        // It goes on in the next pass.
+        assert_eq!(run(&[5, 7, 1], &[2], &[9]), [3]);
+        // Its later tokens alone don't start it, and a wrong guess doesn't carry it on.
+        assert_eq!(run(&[5], &[1, 2], &[9, 9]), [9, 9]);
+        assert_eq!(run(&[], &[7, 4, 2], &[9, 9, 9]), [1, 9, 9]);
+        let mut best = [9];
+        keep_to(&[], &[7], &[7], &mut best);
+        assert_eq!(best, [9]);
     }
 }
