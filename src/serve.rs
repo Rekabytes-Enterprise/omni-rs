@@ -769,9 +769,9 @@ fn run_model(
 ) -> Result<After> {
     let t_load = Instant::now();
     let tok = Tokenizer::from_header(&file.header)?;
-    let moe = ModelConfig::from_header(&file.header)?.is_moe();
+    let cfg = ModelConfig::from_header(&file.header)?;
     let hot = HotList::for_model(path, file, &g);
-    let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
+    let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(&cfg), hot.as_ref())?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
     let m = m;
@@ -780,7 +780,7 @@ fn run_model(
     let newline = tok.encode("\n")?;
     let call_start = tok.encode(chat::CALL_START)?;
     let think_cut = tok.encode(chat::THINK_CUT)?;
-    let (dcfg, batch) = (exp.drafts(moe), exp.batch());
+    let (dcfg, batch) = (exp.drafts(&cfg), exp.batch());
     let new_session = || Session::new(&m, dcfg, batch);
     let fingerprint = file.fingerprint();
     let mut slots = Slots { list: Vec::new(), active: None, setup: None, keep, accel: m.accel, dir: path.with_extension("chats"), fingerprint, dirty: false };

@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use omni::config::ModelConfig;
 use omni::gguf::{GgufFile, Header};
 use omni::q8::Kernel;
-use omni::model::{Accel, HeadMap, Model, MtpHidden, MtpOrder, Options, QLayout, State};
+use omni::model::{Accel, HeadMap, Model, MtpHidden, MtpOrder, Options, QLayout, State, MAX_COPY};
 #[cfg(feature = "cuda")]
 use omni::cuda::qwen4::Qwen4Gpu;
 use omni::reference::{Reference, Rows};
@@ -375,8 +375,9 @@ struct ExpArgs {
     /// conversation, guess up to this many tokens that followed them (0 = off).
     /// Helps when answers copy earlier text verbatim (e.g. returning a whole
     /// file with a small edit); otherwise --mtp alone is faster. Try 8.
-    #[arg(long, default_value_t = 0)]
-    lookup: usize,
+    /// Qwen4 with --mtp guesses up to 63 by default, once 12 tokens are the same.
+    #[arg(long)]
+    lookup: Option<usize>,
     /// Pause lookup drafting while its running acceptance rate is below this.
     #[arg(long, default_value_t = 0.5)]
     lookup_min: f64,
@@ -397,9 +398,14 @@ impl ExpArgs {
         self.batch.unwrap_or(32)
     }
 
-    fn drafts(self, moe: bool) -> DraftConfig {
-        let (depth, min) = self.mtp_defaults(moe);
-        DraftConfig { mtp: self.mtp, mtp_min: min, mtp_depth: depth, mtp_min_p: self.mtp_min_p, lookup: self.lookup, lookup_min: self.lookup_min }
+    fn drafts(self, cfg: &ModelConfig) -> DraftConfig {
+        let (depth, min) = self.mtp_defaults(cfg.is_moe());
+        DraftConfig { mtp: self.mtp, mtp_min: min, mtp_depth: depth, mtp_min_p: self.mtp_min_p, lookup: self.lookup(cfg), lookup_min: self.lookup_min }
+    }
+
+    /// --lookup, with the default for this kind of model.
+    fn lookup(&self, cfg: &ModelConfig) -> usize {
+        self.lookup.unwrap_or(if cfg.qwen4.is_some() && self.mtp { MAX_COPY } else { 0 })
     }
 
     /// --mtp-depth and --mtp-min, with the defaults for this kind of model.
@@ -409,10 +415,10 @@ impl ExpArgs {
         (depth, min)
     }
 
-    /// Most draft tokens one verify pass can carry with these settings.
-    fn max_drafts(&self, moe: bool) -> usize {
-        let mtp = if self.mtp { self.mtp_defaults(moe).0 } else { 0 };
-        mtp.max(self.lookup)
+    /// Most draft tokens to keep snapshots for. Qwen4 undoes longer copies without them.
+    fn max_drafts(&self, cfg: &ModelConfig) -> usize {
+        let mtp = if self.mtp { self.mtp_defaults(cfg.is_moe()).0 } else { 0 };
+        if cfg.qwen4.is_some() { mtp } else { mtp.max(self.lookup(cfg)) }
     }
 
     fn options(self) -> Options {
@@ -810,7 +816,7 @@ fn predict(file: &GgufFile, cfg: &ModelConfig, mut run: impl FnMut(&[u32], bool)
 #[cfg(feature = "cuda")]
 fn qwen4_gpu(path: &std::path::Path, text: &str, mut o: Predict, exp: ExpArgs, g: GpuArgs) -> Result<()> {
     anyhow::ensure!(g.gpu, "Qwen4 needs --gpu here; `omni reference` runs it on the CPU");
-    anyhow::ensure!(!exp.mtp && exp.lookup == 0 && g.stream_gb == 0.0, "--mtp, --lookup and --stream-gb don't work with Qwen4 yet");
+    anyhow::ensure!(!exp.mtp && exp.lookup.unwrap_or(0) == 0 && g.stream_gb == 0.0, "--mtp, --lookup and --stream-gb don't work with Qwen4 yet");
     let file: &'static GgufFile = Box::leak(Box::new(GgufFile::open(path)?));
     let context = g.ctx.min(omni::cuda::qwen4::max_context(file)?);
     o.limit = context;
@@ -988,16 +994,16 @@ fn top(path: &std::path::Path, text: &str, n: usize, exp: ExpArgs, g: GpuArgs) -
 fn generate(path: &std::path::Path, prompt: &str, max_tokens: usize, think: bool, raw: bool, exp: ExpArgs, g: GpuArgs) -> Result<()> {
     let file = open_static(path)?;
     let tok = Tokenizer::from_header(&file.header)?;
-    let moe = ModelConfig::from_header(&file.header)?.is_moe();
+    let cfg = ModelConfig::from_header(&file.header)?;
     let hot = HotList::for_model(path, file, &g);
-    let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
+    let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(&cfg), hot.as_ref())?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
 
     let text = if raw { prompt.to_string() } else { chat_turn_text(prompt, think, false, true) };
     let stop = if raw { m.cfg.eos_token.into_iter().collect() } else { stop_tokens(&m, &tok)? };
     let ids = tok.encode(&text)?;
-    let mut sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch())?;
+    let mut sess = Session::new(&m, exp.drafts(&m.cfg), exp.batch())?;
     feed_prompt(&mut sess, &ids, exp.batch())?;
     if exp.profile {
         eprintln!("[profile, prompt] {}", m.profile.summary());
@@ -1025,9 +1031,9 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
     use std::io::{BufRead, IsTerminal, Write};
     let file = open_static(path)?;
     let tok = Tokenizer::from_header(&file.header)?;
-    let moe = ModelConfig::from_header(&file.header)?.is_moe();
+    let cfg = ModelConfig::from_header(&file.header)?;
     let hot = HotList::for_model(path, file, &g);
-    let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(moe), hot.as_ref())?;
+    let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(&cfg), hot.as_ref())?;
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
     let stop = stop_tokens(&m, &tok)?;
@@ -1039,9 +1045,9 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
     eprintln!(
         "[chat: one message per line. /reset clears the conversation, /exit quits; drafting: MTP {}, lookup {}]",
         if exp.mtp { "on" } else { "off" },
-        if exp.lookup > 0 { format!("up to {} tokens", exp.lookup) } else { "off".to_string() }
+        if exp.lookup(&m.cfg) > 0 { format!("up to {} tokens", exp.lookup(&m.cfg)) } else { "off".to_string() }
     );
-    let mut sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch())?;
+    let mut sess = Session::new(&m, exp.drafts(&m.cfg), exp.batch())?;
     let mut turn = 0;
     let mut lines = stdin.lock().lines();
     loop {
@@ -1056,7 +1062,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
             "" => continue,
             "/exit" | "/quit" => break,
             "/reset" => {
-                sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch())?;
+                sess = Session::new(&m, exp.drafts(&m.cfg), exp.batch())?;
                 turn = 0;
                 eprintln!("[conversation cleared]");
                 continue;
@@ -1088,7 +1094,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
                 // rather than continue from something inconsistent.
                 eprintln!("[turn {turn} failed: {e:#}]");
                 eprintln!("[the conversation was cleared so the next message starts fresh]");
-                sess = Session::new(&m, exp.drafts(m.cfg.is_moe()), exp.batch())?;
+                sess = Session::new(&m, exp.drafts(&m.cfg), exp.batch())?;
                 turn = 0;
             }
         }
@@ -1168,7 +1174,6 @@ fn setup_gpu(path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, mtp: b
     let cfg = ModelConfig::from_header(&file.header)?;
     if cfg.qwen4.is_some() {
         anyhow::ensure!(g.gpu, "Qwen4 needs --gpu here; `omni reference` runs it on the CPU");
-        anyhow::ensure!(mtp || max_drafts == 0, "--lookup doesn't work with Qwen4 yet");
         let mtp = if mtp { Some((open_static(&find_mtp(path)?)?, max_drafts)) } else { None };
         let t0 = Instant::now();
         let context = g.ctx.min(cfg.context_length);

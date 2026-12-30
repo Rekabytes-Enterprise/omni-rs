@@ -16,6 +16,8 @@
 //!   Those chained steps leave temporary entries in the MTP cache, which are
 //!   cut off again before verification.
 //!
+//! For Qwen4, lookup works differently: see `copy_ahead`.
+//!
 //! The longest run of guesses the main model agrees with is kept; the rest is
 //! undone (DeltaNet states restored, KV caches cut back). The main model chooses
 //! every token, so the text is the same as without drafting.
@@ -31,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Context, Result};
 
-use crate::model::{LayerState, Model, MtpOut, State};
+use crate::model::{LayerState, Model, MtpOut, State, MAX_COPY};
 use crate::pace::Pace;
 use crate::persist::{R, W};
 use crate::ops::{argmax, top_prob};
@@ -118,6 +120,35 @@ fn keep_to(phrase: &[u32], before: &[u32], toks: &[u32], best: &mut [u32]) {
         }
     }
 }
+
+/// The tokens that followed the last time the text was as it is now, up to `max`.
+/// `text` ends with the token written last. Of all earlier places, this takes the one
+/// where most tokens before it are the same, the latest if several are, and guesses as
+/// many tokens as were the same. So a copy starts small and grows, and stops at an edit.
+fn copy_ahead(text: &[u32], max: usize) -> Vec<u32> {
+    let end = text.len();
+    let Some(last) = text.last() else { return vec![] };
+    let (mut same, mut from) = (COPY_AFTER - 1, 0);
+    for at in (1..end).rev().filter(|&i| text[i - 1] == *last) {
+        // A longer match must also agree this far back.
+        if at <= same || text[at - 1 - same] != text[end - 1 - same] {
+            continue;
+        }
+        let n = text[..at].iter().rev().zip(text.iter().rev()).take(MAX_COPY).take_while(|(a, b)| a == b).count();
+        if n > same {
+            (same, from) = (n, at);
+            if n == MAX_COPY {
+                break;
+            }
+        }
+    }
+    // Past the end of the text, what lies between the two places repeats.
+    if from == 0 { vec![] } else { (0..same.min(max)).map(|i| text[from + i % (end - from)]).collect() }
+}
+
+/// Tokens that must be the same before `copy_ahead` guesses that a copy goes on. With
+/// fewer, new code is written slower, because its short phrases repeat by chance.
+const COPY_AFTER: usize = 12;
 
 /// Shortest repeated run (in tokens) that lookup drafting acts on.
 const LOOKUP_MATCH: usize = 4;
@@ -272,7 +303,7 @@ impl<'m, 'a> Session<'m, 'a> {
         ensure!(batch >= 1, "--batch must be at least 1");
         // A device that runs whole models has the MTP block and its cache.
         let own = m.cfg.qwen4.is_none();
-        ensure!(own || cfg.lookup == 0, "--lookup doesn't work with Qwen4 yet");
+        ensure!(own || cfg.lookup == 0 || cfg.mtp, "--lookup needs --mtp with Qwen4");
         ensure!(!cfg.mtp || !own || m.has_mtp(), "--mtp: this model file has no MTP block (blk.{}.nextn)", m.cfg.n_layers);
         let mtp = (cfg.mtp && own).then(|| MtpCache { st: LayerState::Attention { k: Vec::new(), v: Vec::new() }, len: 0, pending: Vec::new() });
         Ok(Self {
@@ -575,7 +606,15 @@ impl<'m, 'a> Session<'m, 'a> {
         let (id, p) = (self.st.id, self.st.pos);
         let mut toks = vec![t0];
         let (max, start, mut made) = (self.cfg.mtp_depth.min(room), Instant::now(), 0);
-        let guess = self.cfg.mtp && max > 0;
+        let copy = self.cfg.lookup.min(room);
+        if copy > 0 && self.lookup_stats.active() {
+            self.history.push(t0);
+            toks.extend(copy_ahead(&self.history, copy));
+            self.history.pop();
+        }
+        let copied = toks.len() > 1;
+        // A copy says nothing about what the MTP block's guesses cost, so they are kept apart.
+        let guess = self.cfg.mtp && max > 0 && !copied;
         if guess && self.pace.start() {
             let mut judge = |p| {
                 made += 1;
@@ -603,8 +642,13 @@ impl<'m, 'a> Session<'m, 'a> {
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             self.pace.done(j, made, ms(guessing), ms(start.elapsed() - guessing));
         }
-        if !drafts.is_empty() {
-            self.mtp_stats.record(drafts.len(), j, if j > 0 { 1.0 } else { 0.0 });
+        if copied {
+            self.lookup_stats.record(drafts.len(), j, j as f64 / drafts.len() as f64);
+        } else {
+            self.lookup_stats.tick();
+            if !drafts.is_empty() {
+                self.mtp_stats.record(drafts.len(), j, if j > 0 { 1.0 } else { 0.0 });
+            }
         }
         toks.truncate(j + 1);
         self.st.pos += toks.len();
@@ -752,6 +796,34 @@ mod tests {
         }
         assert!(a.active());
         assert_eq!(a.accepted, 100);
+    }
+
+    #[test]
+    fn a_copy_goes_on_as_long_as_it_matched() {
+        let file: Vec<u32> = (100..300).collect();
+        let after = |n: usize| [&file[..], &[7, 8], &file[..n]].concat();
+        // Too little is the same yet, then as many tokens as are the same, up to a limit.
+        assert!(copy_ahead(&after(COPY_AFTER - 1), 63).is_empty());
+        assert_eq!(copy_ahead(&after(12), 63), &file[12..24]);
+        assert_eq!(copy_ahead(&after(30), 63), &file[30..60]);
+        assert_eq!(copy_ahead(&after(100), 63), &file[100..163]);
+        assert_eq!(copy_ahead(&after(100), 5), &file[100..105]);
+        // An edit starts it over.
+        let edited = [&after(50)[..], &[9], &file[51..60]].concat();
+        assert!(copy_ahead(&edited, 63).is_empty());
+        let edited = [&after(50)[..], &[9], &file[51..70]].concat();
+        assert_eq!(copy_ahead(&edited, 63), &file[70..89]);
+        // The place with the longest match wins over a later one.
+        let two = [&file[..60], &[5], &file[20..40], &[6, 6], &file[..40]].concat();
+        assert_eq!(copy_ahead(&two, 3), &file[40..43]);
+        // Of equal ones, the latest.
+        let two = [&file[..20], &[5], &file[..20], &[6], &file[..20]].concat();
+        assert_eq!(copy_ahead(&two, 1), [6]);
+        // A text that repeats goes on repeating, and short texts are fine.
+        assert_eq!(copy_ahead(&[4; 40], 3), [4; 3]);
+        assert_eq!(copy_ahead(&[1, 2, 3].repeat(6), 4), [1, 2, 3, 1]);
+        assert!(copy_ahead(&[], 63).is_empty());
+        assert!(copy_ahead(&[1], 63).is_empty());
     }
 
     #[test]

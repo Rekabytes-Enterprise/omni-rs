@@ -428,6 +428,10 @@ pub fn top_experts(logits: Vec<Vec<f32>>, k: usize, renormalize: bool) -> Result
         .collect())
 }
 
+/// Most tokens to guess at once when text is copied. With the token before them they fill
+/// a group, whose missed experts the GPU computes: 5.6 ms a token, against 7 for 17 tokens.
+pub const MAX_COPY: usize = 63;
+
 /// Time spent in each part of the forward pass, for `--profile`.
 #[derive(Default)]
 pub struct Profile {
@@ -1239,17 +1243,19 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// Whether the file has a multi-token-prediction block.
     /// Most draft tokens one verification pass may carry (the GPU path checks
     /// at most 8 tokens per pass, the draft's first token included).
     pub fn max_drafts(&self) -> usize {
-        if self.cfg.is_moe() && self.accel.is_some() {
+        if self.cfg.qwen4.is_some() {
+            MAX_COPY
+        } else if self.cfg.is_moe() && self.accel.is_some() {
             7
         } else {
             usize::MAX
         }
     }
 
+    /// Whether the file has a multi-token-prediction block.
     pub fn has_mtp(&self) -> bool {
         self.cfg.n_nextn > 0 && self.file.header.tensor(&format!("blk.{}.nextn.eh_proj.weight", self.cfg.n_layers)).is_some()
     }

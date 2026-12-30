@@ -28,6 +28,9 @@ pub(super) struct Undo {
     pub(super) conv: Option<CudaSlice<f32>>,
     /// The residual streams after each token.
     streams: Option<CudaSlice<f32>>,
+    /// The DeltaNet layers' inputs, when there are more tokens than snapshots.
+    /// The first snapshot is then the state before the pass.
+    inputs: Vec<(usize, CudaSlice<f32>)>,
 }
 
 impl Qwen4Gpu {
@@ -164,9 +167,9 @@ impl Qwen4Gpu {
     }
 
     pub(super) fn run_undoable(&mut self, tokens: &[u32], take: &mut dyn FnMut(&Self, &CudaSlice<f32>, usize) -> Result<()>) -> Result<()> {
-        ensure!(tokens.len() <= self.max_drafts + 1, "{} tokens to check, room for {}", tokens.len(), self.max_drafts + 1);
+        ensure!(tokens.len() <= if self.max_drafts > 0 { crate::model::MAX_COPY + 1 } else { 1 }, "{} tokens are too many to check at once", tokens.len());
         let past = self.ngram.as_ref().map(|g| g.past.try_clone()).transpose().map_err(cuda_err("keeping the n-gram history"))?;
-        self.undo = Some(Undo { from: self.pos, tokens: tokens.to_vec(), recent: self.recent.clone(), past, conv: None, streams: None });
+        self.undo = Some(Undo { from: self.pos, tokens: tokens.to_vec(), recent: self.recent.clone(), past, conv: None, streams: None, inputs: vec![] });
         let out = self.run(tokens, true, take);
         if out.is_err() {
             self.undo = None;
@@ -179,6 +182,22 @@ impl Qwen4Gpu {
         if let Some(u) = &mut self.undo {
             u.streams = Some(x);
         }
+    }
+
+    /// Keeps what `undo` needs to run a DeltaNet layer again from before this pass,
+    /// when the pass has more tokens than there is room for snapshots.
+    pub(super) fn keep_deltanet(&mut self, layer: usize, h: &CudaSlice<f32>, n: usize) -> Result<()> {
+        let Some(u) = self.undo.as_mut().filter(|_| n > self.max_drafts + 1) else { return Ok(()) };
+        let s = &self.gpu.stream;
+        let mut dn = self.gpu.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
+        let dn = dn.as_mut().context("GPU DeltaNet was never enabled")?;
+        let (state, conv) = dn.layers.get(&layer).context("a DeltaNet layer has no state")?;
+        let (states, convs) = dn.snaps.get_mut(&layer).context("a DeltaNet layer has no snapshots")?;
+        for (from, to) in [(state, states), (conv, convs)] {
+            s.memcpy_dtod(from, &mut to.slice_mut(..from.len())).map_err(cuda_err("keeping the DeltaNet state"))?;
+        }
+        u.inputs.push((layer, h.try_clone().map_err(cuda_err("keeping a DeltaNet layer's input"))?));
+        Ok(())
     }
 
     /// Goes back to `len` tokens, within the last `check`.
@@ -195,11 +214,18 @@ impl Qwen4Gpu {
             let dn = dn.as_mut().context("GPU DeltaNet was never enabled")?;
             for (l, (state, conv)) in &mut dn.layers {
                 let (states, convs) = dn.snaps.get(l).with_context(|| format!("layer {l} has no DeltaNet snapshots"))?;
+                // With inputs to run again, the first snapshot is from before the pass.
+                let i = if u.inputs.is_empty() { kept - 1 } else { 0 };
                 for (from, to) in [(states, state), (convs, conv)] {
                     let size = to.len();
-                    copy(&from.slice((kept - 1) * size..kept * size), &mut to.slice_mut(..))?;
+                    copy(&from.slice(i * size..(i + 1) * size), &mut to.slice_mut(..))?;
                 }
             }
+        }
+        for (layer, h) in &u.inputs {
+            let mut part = self.gpu.scratch(kept * self.cfg.hidden, "a DeltaNet layer's input")?;
+            copy(&h.slice(..kept * self.cfg.hidden), &mut part.slice_mut(..))?;
+            self.deltanet(*layer, &part, kept).with_context(|| format!("running layer {layer} again"))?;
         }
         let dim = self.q.indexer_head_dim;
         for layer in self.kv.keys().copied().collect::<Vec<_>>() {

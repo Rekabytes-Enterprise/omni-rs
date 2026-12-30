@@ -1274,6 +1274,7 @@ pub struct Options {
     /// Experts kept in VRAM per layer; `None` takes what fits.
     pub experts: Option<usize>,
     /// The file with the MTP block, and the most tokens to guess ahead with it.
+    /// A check of more tokens than that takes longer to undo.
     pub mtp: Option<(&'static GgufFile, usize)>,
     /// RAM to pin, in bytes, for missed experts the GPU may take from the CPU
     /// (0: the CPU computes them all).
@@ -1610,7 +1611,10 @@ impl Qwen4Gpu {
             let (h, share) = self.mix_block(i, "attn", &x.slice(part.clone()), m)?;
             self.lap("hyper-connections")?;
             let y = match self.cfg.layer_kind(i) {
-                LayerKind::DeltaNet => self.deltanet(i, &h, m)?,
+                LayerKind::DeltaNet => {
+                    self.keep_deltanet(i, &h, m)?;
+                    self.deltanet(i, &h, m)?
+                }
                 LayerKind::Attention => self.attention(i, &h, self.pos + from, m)?,
                 LayerKind::NextN => bail!("the MTP block is not part of the main pass"),
             };
@@ -1885,7 +1889,7 @@ impl Qwen4Gpu {
         let mut dn = self.gpu.dn.lock().map_err(|_| anyhow!("DeltaNet lock poisoned"))?;
         let dn = dn.as_mut().context("GPU DeltaNet was never enabled")?;
         let i = DnInputs { qkv: proj.slice(..), qkv_stride: proj.len() / n, z: proj.slice(dn.ch..), z_stride: proj.len() / n, beta: ba.slice(..), alpha: ba.slice(dn.nv..), ba_stride: ba.len() / n };
-        let snapshots = if self.undo.is_some() { n - 1 } else { 0 };
+        let snapshots = if self.undo.is_some() && n <= self.max_drafts + 1 { n - 1 } else { 0 };
         let o = self.gpu.dn_launch(dn, layer, &i, n, snapshots)?;
         self.mul(&format!("{p}ssm_out.weight"), &o, n)
     }

@@ -876,15 +876,18 @@ fn undone_guesses_leave_no_trace() {
     let (Some(mut g), Some(mut plain)) = (gpu_mtp(16), gpu_mtp(16)) else { return };
     let mut rng = Rng(43);
     for start in [1, 3, 250, 1534] {
-        let text: Vec<u32> = (0..start + 60).map(|_| rng.next() % 512).collect();
+        let text: Vec<u32> = (0..start + 300).map(|_| rng.next() % 512).collect();
         g.reset().unwrap();
         plain.reset().unwrap();
         g.forward(&text[..start], false).unwrap();
         plain.forward(&text[..start], false).unwrap();
         let mut pos = start;
-        while pos + 4 < text.len() {
-            // Between 1 and 4 right tokens, then wrong ones.
-            let (n, kept) = (2 + rng.next() as usize % 3, 1 + rng.next() as usize % 4);
+        while pos + 64 < text.len() {
+            // Some right tokens, then wrong ones: up to 4, or up to 63 as when text is copied.
+            // Large batches round differently, so they are compared with a batch of the right
+            // tokens. A whole group rounds differently again.
+            let long = rng.next() % 3 == 0;
+            let (n, kept) = if long { (GEMM_FROM + 1 + rng.next() as usize % (GROUP_FROM - 1 - GEMM_FROM), GEMM_FROM + rng.next() as usize % 55) } else { (2 + rng.next() as usize % 3, 1 + rng.next() as usize % 4) };
             let kept = kept.min(n);
             let mut tokens = text[pos..pos + n].to_vec();
             tokens[kept..].iter_mut().for_each(|t| *t = (*t + 1) % 512);
@@ -896,9 +899,10 @@ fn undone_guesses_leave_no_trace() {
                 g.undo(pos + kept).unwrap();
                 assert!(g.undo(pos + 1).is_err());
             }
-            for i in 0..kept {
-                let want = plain.forward(&text[pos + i..pos + i + 1], false).unwrap();
-                let e = error(got.row(i), &want.data);
+            let step = if long { kept } else { 1 };
+            let want: Vec<f32> = text[pos..pos + kept].chunks(step).flat_map(|t| plain.forward(t, true).unwrap().data).collect();
+            for (i, want) in want.chunks_exact(512).enumerate() {
+                let e = error(got.row(i), want);
                 assert!(e < 5e-3, "token {} read in a batch of {n}: off by {e:.1e}", pos + i);
             }
             pos += kept;

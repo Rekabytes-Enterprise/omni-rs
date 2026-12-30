@@ -16,8 +16,9 @@ use the model:
 ```
 
 For a model split into parts, give the first part. With a single model, the path alone is enough (plus `--name` to set
-its name). With Qwen4, `--mtp` needs the file `mtp-*.gguf` in the model's folder, and `--lookup` doesn't work: the
-server says so and stops. Chats saved without `--mtp` can't be loaded with it; the server deletes them.
+its name). With Qwen4, `--mtp` needs the file `mtp-*.gguf` in the model's folder. It then
+also copies ahead: when an answer repeats 12 tokens of the chat, it guesses that the copy goes on (`--lookup 0` turns
+that off). Chats saved without `--mtp` can't be loaded with it; the server deletes them.
 
 To keep it running across reboots and crashes, install it as a systemd user
 service (`deploy/omni-serve.service`, with the 19 GB RAM cap and a restart
