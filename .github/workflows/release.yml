@@ -13,6 +13,9 @@ jobs:
       - name: The tag must be the version in Cargo.toml
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - run: tools/build-release.sh release-files
-      - run: gh release create "$GITHUB_REF_NAME" release-files/* --verify-tag --generate-notes
+      # A tag that was moved already has a release, which gets the new files.
+      - run: |
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          gh release upload "$GITHUB_REF_NAME" release-files/* --clobber
         env:
           GH_TOKEN: ${{ github.token }}
