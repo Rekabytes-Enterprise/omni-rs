@@ -62,11 +62,21 @@ Without thinking the page scored 2 to 7. Medium and max scored 8 or 9 whenever t
 
 If a request doesn't set a limit, an answer can now have 32,768 tokens. The old 4,096 would have cut off all but two of these answers. A full 32K answer took 10 minutes at 54 tokens/s.
 
-## 9. Fewer experts explain a quarter of the slowdown
+## 9. Long chats write 12% slower
 
-A long chat takes room on the card, so fewer experts fit there. We gave a short chat as few experts as a 128K chat has. That explains only about a quarter of the lost speed. We haven't measured the rest yet.
+We first compared 58 tokens/s in a short chat with 43 in a long one, but those were different texts. On the same coding tasks, Omni writes 63 tokens/s in a short chat and 55 after 115K tokens.
 
-![Writing speed: 57.7, 53.8, then 43 tokens per second](images/long-chats.png)
+![Writing speed for the same coding tasks: 63 tokens per second in a short chat, 55 after 115K tokens](images/long-chats.png)
+
+We also timed each part while the same text was written after 32K and after 120K tokens. A pass of three tokens took 4.2 ms longer, 43.3 ms in all. Experts took 2.8 ms of that, because fewer of them fit on the card. Finding the right parts of the long text took most of the rest.
+
+## 10. Copying is twice as fast
+
+When a model rewrites a file, most of the text is already in the chat. Once 12 tokens in a row match an earlier place, Omni guesses that the copy goes on, up to 63 tokens at a time. The model still checks every token.
+
+![Rewriting a whole file: 72 tokens per second before, 135 with copying ahead, 125 after a 115K-token chat](images/copy-ahead.png)
+
+Four rewritten files came out word for word the same with and without it. New code and small edits don't get faster. The coding benchmark stayed at 152 of 164.
 
 ## What we'd try next on 8 GB
 
@@ -74,8 +84,6 @@ None of this is built. The gains are estimates.
 
 | Idea | Why it could help | Risk |
 |---|---|---|
-| Find what else slows long chats | Fewer experts explain about a quarter of the drop from 58 to 43 tokens/s | It may be work that can't be avoided |
-| Copy ahead when a file is rewritten | Most of the text is already in the chat. Calculated: 110 to 130 tokens/s, up from 69 to 75 | No gain for small edits or new code |
 | Keep the chat's memory in RAM | About 4 tokens/s at 128K, at most | More to copy for each token |
 | Store half of the chat's memory in 4 bits | About 4 more experts per layer at 128K | Quality on long texts isn't known |
 

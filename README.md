@@ -9,12 +9,15 @@ The model file is 32.9 GB, four times the card's memory. Omni keeps the busiest 
 | On an RTX 3060 Ti, 32 GB RAM | Result |
 |---|---:|
 | Writing, five short prompts | about 55 tokens/s |
+| Writing code, short chat | 63 tokens/s |
+| Writing code after 115,000 tokens | 55 tokens/s |
+| Rewriting a whole file | about 135 tokens/s |
 | Reading a 30,400-token text | 1,190 tokens/s |
 | Reading a 130,381-token text | 1,124 tokens/s |
-| Writing after those 130,381 tokens | 43 tokens/s |
 | Hidden facts found in that text | 5 of 5 |
 | Coding tasks solved, with thinking | 8 of 8 |
 | Coding tasks solved, without thinking | 7 of 8 |
+| HumanEval coding tasks solved, without thinking | 152 of 164 |
 
 ## How it fits
 
@@ -29,6 +32,7 @@ When a token needs an expert that isn't on the card, there are two ways to go on
 - Texts up to 131,072 tokens
 - Streaming, tool calls and three thinking levels
 - Several chats, kept in RAM and saved to disk, so they're still there the next time the server starts
+- Copying ahead: rewriting a file from the chat is about twice as fast as writing new text
 - Save points in long texts, so a new question doesn't read the whole text again
 
 ## Start it
