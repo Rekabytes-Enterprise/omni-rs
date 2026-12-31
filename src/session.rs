@@ -16,7 +16,7 @@
 //!   Those chained steps leave temporary entries in the MTP cache, which are
 //!   cut off again before verification.
 //!
-//! For Qwen4, lookup works differently: see `copy_ahead`.
+//! For Qwen4 and Inkling 2, lookup works differently: see `copy_ahead`.
 //!
 //! The longest run of guesses the main model agrees with is kept; the rest is
 //! undone (DeltaNet states restored, KV caches cut back). The main model chooses
@@ -292,7 +292,7 @@ impl<'m, 'a> Session<'m, 'a> {
         ensure!(batch >= 1, "--batch must be at least 1");
         // A device that runs whole models has the MTP block and its cache.
         let own = !m.cfg.on_device();
-        ensure!(own || cfg.lookup == 0 || cfg.mtp, "--lookup needs --mtp with this model");
+        ensure!(m.cfg.qwen4.is_none() || cfg.lookup == 0 || cfg.mtp, "--lookup needs --mtp with Qwen4");
         ensure!(!cfg.mtp || !own || m.has_mtp(), "--mtp: this model file has no MTP block (blk.{}.nextn)", m.cfg.n_layers);
         let mtp = (cfg.mtp && own).then(|| MtpCache { st: LayerState::Attention { k: Vec::new(), v: Vec::new() }, len: 0, pending: Vec::new() });
         Ok(Self {

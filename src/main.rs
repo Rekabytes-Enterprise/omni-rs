@@ -364,7 +364,7 @@ struct ExpArgs {
     #[arg(long, default_value_t = 0.5)]
     mtp_min_p: f32,
     /// When the last tokens appeared earlier in the conversation, guess up to this many tokens that followed them
-    /// (0 turns it off). Helps when an answer copies earlier text. On by default for Qwen4 with --mtp.
+    /// (0 turns it off). Helps when an answer copies earlier text. On by default for Qwen4 with --mtp, and for Inkling 2.
     #[arg(long)]
     lookup: Option<usize>,
     /// Pause lookup guesses while fewer than this share are right.
@@ -394,11 +394,7 @@ impl ExpArgs {
 
     /// --lookup, with the default for this kind of model.
     fn lookup(&self, cfg: &ModelConfig) -> usize {
-        // Inkling can't take tokens back.
-        if cfg.inkling.is_some() {
-            return 0;
-        }
-        self.lookup.unwrap_or(if cfg.qwen4.is_some() && self.mtp { settings::MOST_COPY } else { 0 })
+        self.lookup.unwrap_or(if cfg.inkling.is_some() || cfg.qwen4.is_some() && self.mtp { settings::MOST_COPY } else { 0 })
     }
 
     /// --mtp-depth and --mtp-min, with the defaults for this kind of model.

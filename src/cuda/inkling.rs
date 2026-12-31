@@ -265,6 +265,15 @@ impl Copied {
     }
 }
 
+/// What it takes to go back into the last pass: its inputs to the convolutions, and the ones before them. The keys and
+/// values need nothing, because later tokens overwrite them.
+struct Undo {
+    /// Where the pass started.
+    pos: usize,
+    /// For each visit the keys, the values, and the outputs of attention and experts, each after its earlier inputs.
+    inputs: Vec<[CudaSlice<f32>; 2]>,
+}
+
 /// A hidden state of a group of tokens.
 type Hidden = Arc<CudaSlice<f32>>;
 
@@ -283,6 +292,7 @@ pub struct InklingGpu {
     eyes: Option<Eyes>,
     /// During a pass: the position of each of its pictures, and what the model reads there.
     seen: Vec<(usize, Rows)>,
+    undo: Option<Undo>,
 }
 
 impl InklingGpu {
@@ -345,7 +355,7 @@ impl InklingGpu {
         let used = (total - free) as u64;
         let room = o.vram.min(total as u64).saturating_sub(used + SCRATCH);
         let experts = Experts::new(&card, file, &cfg, &c, room, o.pin).with_context(|| format!("{:.2} GB of VRAM are left for experts; lower --ctx or raise --vram-gb", room as f64 / 1e9))?;
-        let m = Self { card, file, cfg, c, visits, tensors, memory, experts, pos: 0, context: o.context, eyes: None, seen: vec![] };
+        let m = Self { card, file, cfg, c, visits, tensors, memory, experts, pos: 0, context: o.context, eyes: None, seen: vec![], undo: None };
         let grown = (m.blocks_for(o.context) - 1) * m.memory.iter().filter(|m| matches!(m.kv, Rows16::Grows(_))).count() * 2;
         ensure!(m.experts.can_give() >= grown, "a text of {} tokens leaves too little VRAM for experts; lower --ctx or raise --vram-gb", o.context);
         Ok(m)
@@ -633,7 +643,10 @@ impl InklingGpu {
         card.lap("attention")?;
         let y = self.mul(&name("attn_output"), card.at(&out), n)?;
         let m = &mut self.memory[visit];
-        (m.k_conv, m.v_conv) = (k_conv, v_conv);
+        let before = [std::mem::replace(&mut m.k_conv, k_conv), std::mem::replace(&mut m.v_conv, v_conv)];
+        if let Some(u) = &mut self.undo {
+            u.inputs.extend(before.into_iter().zip([k, v]).map(|(before, x)| [before, x]));
+        }
         Ok(y)
     }
 
@@ -669,7 +682,10 @@ impl InklingGpu {
             // The first layer of a block puts its input aside and starts a new sum.
             let add = if first_of_block { None } else { Some(x_at + skip) };
             let next = self.convolve(&name("attn_post_conv"), self.card.at(&y), &self.memory[visit].attn_conv, None, add, after_at + skip, hidden, m)?;
-            self.memory[visit].attn_conv = next;
+            let before = std::mem::replace(&mut self.memory[visit].attn_conv, next);
+            if let Some(u) = &mut self.undo {
+                u.inputs.push([before, y]);
+            }
             self.card.lap("attention output")?;
         }
         if first_of_block {
@@ -687,14 +703,55 @@ impl InklingGpu {
         let y = self.experts.run(&self.card, layer, &h, &scores, n)?;
         let out = self.card.room(n * hidden)?;
         let next = self.convolve(&name("ffn_post_conv"), self.card.at(&y), &self.memory[visit].ffn_conv, None, Some(after_at), self.card.at(&out), hidden, n)?;
-        self.memory[visit].ffn_conv = next;
+        let before = std::mem::replace(&mut self.memory[visit].ffn_conv, next);
+        if let Some(u) = &mut self.undo {
+            u.inputs.push([before, y]);
+        }
         self.card.lap("expert output")?;
         Ok(Arc::new(out))
     }
 
     /// Runs tokens through the model. Returns next-token scores for each of them, or for the last one alone.
     pub fn forward(&mut self, tokens: &[u32], all: bool) -> Result<Rows> {
+        self.undo = None;
         self.forward_seen(tokens, all, None)
+    }
+
+    /// `forward` with scores for each token, after which `take_back` can take the last ones back.
+    fn forward_guesses(&mut self, tokens: &[u32]) -> Result<Rows> {
+        // More would go through the convolutions in parts, and could push positions out of the local layers' caches.
+        ensure!(tokens.len() <= CHUNK, "{} tokens are too many to take back", tokens.len());
+        self.undo = Some(Undo { pos: self.pos, inputs: Vec::with_capacity(4 * self.visits.len()) });
+        self.forward_seen(tokens, true, None)
+    }
+
+    /// Shortens the text to `len` tokens, at least one of them from the last pass.
+    fn take_back(&mut self, len: usize) -> Result<()> {
+        if len == self.pos {
+            return Ok(());
+        }
+        let u = self.undo.take().filter(|u| len > u.pos && len < self.pos).with_context(|| format!("can't go from {} tokens back to {len}", self.pos))?;
+        ensure!(u.inputs.len() == 4 * self.visits.len(), "the last pass left too few inputs");
+        let (keep, rows) = (self.c.conv - 1, len - u.pos);
+        let last = |[before, x]: [CudaSlice<f32>; 2]| -> Result<CudaSlice<f32>> {
+            let dim = before.len() / keep;
+            let mut out = self.card.room(keep * dim)?;
+            let s = &self.card.stream;
+            let old = keep.saturating_sub(rows);
+            if old > 0 {
+                s.memcpy_dtod(&before.slice(rows * dim..keep * dim), &mut out.slice_mut(..old * dim)).map_err(cuda_err("taking tokens back"))?;
+            }
+            s.memcpy_dtod(&x.slice((rows + old - keep) * dim..rows * dim), &mut out.slice_mut(old * dim..)).map_err(cuda_err("taking tokens back"))?;
+            Ok(out)
+        };
+        let mut convs = u.inputs.into_iter().map(last).collect::<Result<Vec<_>>>()?.into_iter();
+        for m in &mut self.memory {
+            for c in [&mut m.k_conv, &mut m.v_conv, &mut m.attn_conv, &mut m.ffn_conv] {
+                *c = convs.next().context("too few inputs")?;
+            }
+        }
+        self.pos = len;
+        Ok(())
     }
 
     /// `forward` for a text with pictures. Each starts at one of the tokens, and takes the place of as many as it has.
@@ -866,15 +923,14 @@ impl Accel for Hosted {
 
     fn run_drafts_with(&self, seq: u64, pos0: usize, tokens: &[u32], pick: &mut dyn FnMut(&[f32]) -> Result<u32>) -> Result<Vec<u32>> {
         self.with(seq, pos0, |m| {
-            let scores = m.forward(tokens, true)?;
+            let scores = m.forward_guesses(tokens)?;
             scores.data.chunks_exact(scores.dim).map(pick).collect()
         })
     }
 
-    fn rollback_kv(&self, _: u64, len: usize) -> Result<()> {
+    fn rollback_kv(&self, seq: u64, len: usize) -> Result<()> {
         let pos = self.lock()?.1.pos;
-        ensure!(len == pos, "Inkling can't take tokens back");
-        Ok(())
+        self.with(seq, pos, |m| m.take_back(len))
     }
 
     fn save_hot(&self, path: &std::path::Path, fingerprint: u64) -> Result<Option<usize>> {

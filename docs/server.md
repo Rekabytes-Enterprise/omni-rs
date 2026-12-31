@@ -34,7 +34,7 @@ These are the options for an 8 GB card and 32 GB of RAM. `omni setup` downloads 
 
 `omni serve --help` lists all of them.
 
-With `--mtp`, Omni also copies ahead: when an answer repeats 12 tokens of the chat, it guesses that the copy goes on, up to 63 tokens at a time. `--lookup 0` turns that off. Chats saved without `--mtp` can't be loaded with it; the server deletes them.
+Omni also copies ahead, with Qwen4 only when `--mtp` is given: when an answer repeats 12 tokens of the chat, it guesses that the copy goes on, up to 63 tokens at a time. `--lookup 0` turns that off. Chats saved without `--mtp` can't be loaded with it; the server deletes them.
 
 ## Several models
 
