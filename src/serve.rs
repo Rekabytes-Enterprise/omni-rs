@@ -767,7 +767,7 @@ fn run_model(
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
     let m = m;
-    let stop = if format == Format::Inkling { vec![tok.token_id(inkling_chat::STOP).context("the vocabulary has no token that ends an answer")?] } else { stop_tokens(&m, &tok)? };
+    let stop = stop_tokens(&m, &tok)?;
     let call_start = tok.encode(chat::CALL_START)?;
     let think_cut = tok.encode(format.think_cut())?;
     let (dcfg, batch) = (exp.drafts(&cfg), exp.batch());
@@ -849,14 +849,14 @@ fn run_model(
 
 /// How a model's chats are written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Format {
+pub(super) enum Format {
     Older,
     Qwen4,
     Inkling,
 }
 
 impl Format {
-    fn of(cfg: &ModelConfig) -> Self {
+    pub(super) fn of(cfg: &ModelConfig) -> Self {
         match (&cfg.qwen4, &cfg.inkling) {
             (Some(_), _) => Self::Qwen4,
             (_, Some(_)) => Self::Inkling,
@@ -889,7 +889,7 @@ impl Format {
     }
 
     /// What follows an answer, before the next message.
-    fn close(self, generated: &str) -> &'static str {
+    pub(super) fn close(self, generated: &str) -> &'static str {
         if self == Self::Inkling { inkling_chat::close(generated) } else { "<|im_end|>\n" }
     }
 }

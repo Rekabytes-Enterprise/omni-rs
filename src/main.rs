@@ -15,8 +15,10 @@ use omni::reference::{Reference, Rows};
 use omni::session::{DraftConfig, Session};
 use omni::settings;
 use omni::tokenizer::Tokenizer;
+use serve::Format;
 use omni::plan::{gb, make_plan, Device, PlanOptions};
-use omni::chat::Effort;
+use omni::chat::{Delta, Effort};
+use omni::inkling_chat;
 use omni::qwen4::{check_tensors, plan_memory, MemoryOptions, Qwen4Config, RAM_RESERVE, VRAM_RESERVE};
 
 mod serve;
@@ -120,7 +122,7 @@ enum Cmd {
         prompt_file: Option<PathBuf>,
         #[arg(long, default_value_t = 64)]
         max_tokens: usize,
-        /// Let the model think before answering (off adds an empty think block).
+        /// Let the model think before answering. Inkling 2 thinks a little without it too.
         #[arg(long)]
         think: bool,
         /// Send the prompt as-is, without the chat template.
@@ -139,7 +141,7 @@ enum Cmd {
         model: PathBuf,
         #[arg(long, default_value_t = 512)]
         max_tokens: usize,
-        /// Let the model think before answering (off adds an empty think block).
+        /// Let the model think before answering. Inkling 2 thinks a little without it too.
         #[arg(long)]
         think: bool,
         #[command(flatten)]
@@ -449,8 +451,11 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Tokenize { model, text } => tokenize(&model, &text),
         Cmd::Top { model, text, n, exp, gpu, cpu } => {
             setup_cpu(&cpu)?;
-            if is_qwen4(&model)? {
-                return qwen4_gpu(&model, &text, Predict { top: n, max_tokens: 0, batch: exp.batch(), score: false, limit: 0 }, exp, gpu);
+            let o = Predict { top: n, max_tokens: 0, batch: exp.batch(), score: false, limit: 0 };
+            match format_of(&model)? {
+                Format::Qwen4 => return qwen4_gpu(&model, &text, o, exp, gpu),
+                Format::Inkling => return inkling_top(&model, &text, o, exp, gpu),
+                Format::Older => {}
             }
             top(&model, &text, n, exp, gpu)
         }
@@ -461,15 +466,14 @@ fn run(cmd: Cmd) -> Result<()> {
                 (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("reading the prompt from {}", f.display()))?,
                 (None, None) => anyhow::bail!("give --prompt or --prompt-file"),
             };
-            if is_qwen4(&model)? {
-                let text = if raw { prompt } else { chat_turn_text(&prompt, think, true, true) };
+            if format_of(&model)? == Format::Qwen4 {
+                let text = if raw { prompt } else { chat_turn_text(&prompt, think, Format::Qwen4, true) };
                 return qwen4_gpu(&model, &text, Predict { top: 0, max_tokens, batch: exp.batch(), score: false, limit: 0 }, exp, gpu);
             }
             generate(&model, &prompt, max_tokens, think, raw, exp, gpu)
         }
         Cmd::Chat { model, max_tokens, think, exp, gpu, cpu } => {
             setup_cpu(&cpu)?;
-            is_qwen4(&model)?;
             chat(&model, max_tokens, think, exp, gpu)
         }
         Cmd::Serve { models, host, port, name, max_tokens, think, api_key, chats, park_gb, images, exp, gpu, cpu } => {
@@ -483,7 +487,7 @@ fn run(cmd: Cmd) -> Result<()> {
                 (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("reading the text from {}", f.display()))?,
                 (None, None) => anyhow::bail!("give a text or --file"),
             };
-            let text = if chat { chat_turn_text(&text, false, true, true) } else { text };
+            let text = if chat { chat_turn_text(&text, false, format_of(&model)?, true) } else { text };
             if compare_gpu {
                 return compare_qwen4(&model, &text, batch);
             }
@@ -687,15 +691,67 @@ fn prefill(m: &Model, st: &mut State, ids: &[u32], batch: usize) -> Result<Vec<f
     Ok(logits)
 }
 
-/// Writes the most likely tokens until a stop token or `max_tokens`, printing as it goes. Returns (tokens, seconds,
-/// whether a stop token is already in the state).
-fn respond(sess: &mut Session, tok: &Tokenizer, max_tokens: usize, stop: &[u32]) -> Result<(usize, f64, bool)> {
+struct Answer {
+    tokens: usize,
+    secs: f64,
+    /// Whether a stop token is already in the state.
+    stop_fed: bool,
+    text: String,
+}
+
+/// Prints an answer while it is written. Inkling's messages are printed the way Qwen4 writes them: the thinking,
+/// `</think>` and the text.
+struct Printer {
+    inkling: Option<inkling_chat::Parser>,
+    thought: bool,
+}
+
+impl Printer {
+    fn new(format: Format, raw: bool) -> Self {
+        Self { inkling: (format == Format::Inkling && !raw).then(Default::default), thought: false }
+    }
+
+    fn shown(&mut self, text: &str) -> String {
+        let Some(p) = &mut self.inkling else { return text.to_string() };
+        let deltas = p.push(text);
+        self.join(deltas)
+    }
+
+    /// What was held back at the end of the answer.
+    fn rest(&mut self) -> String {
+        let deltas = self.inkling.as_mut().map(|p| p.finish().0).unwrap_or_default();
+        self.join(deltas)
+    }
+
+    fn join(&mut self, deltas: Vec<Delta>) -> String {
+        let mut out = String::new();
+        for d in deltas {
+            match d {
+                Delta::Reasoning(s) => {
+                    self.thought = true;
+                    out.push_str(&s);
+                }
+                Delta::Content(s) => {
+                    if std::mem::take(&mut self.thought) {
+                        out.push_str("\n</think>\n\n");
+                    }
+                    out.push_str(&s);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Writes the most likely tokens until a stop token or `max_tokens`, printing as it goes.
+fn respond(sess: &mut Session, tok: &Tokenizer, max_tokens: usize, stop: &[u32], mut printer: Printer) -> Result<Answer> {
     use std::io::Write;
     let t0 = Instant::now();
     let mut pending = Vec::new();
     let mut out = std::io::stdout().lock();
     let mut n = 0;
     let mut stop_fed = false;
+    let mut text = String::new();
     while n < max_tokens {
         let step = sess.next(stop, max_tokens - n).with_context(|| format!("generating token {}", n + 1))?;
         for &id in &step.tokens {
@@ -703,11 +759,14 @@ fn respond(sess: &mut Session, tok: &Tokenizer, max_tokens: usize, stop: &[u32])
             pending.extend(tok.token_bytes(id)?);
             match std::str::from_utf8(&pending) {
                 Ok(s) => {
-                    write!(out, "{s}")?;
+                    write!(out, "{}", printer.shown(s))?;
+                    text.push_str(s);
                     pending.clear();
                 }
                 Err(e) if e.error_len().is_some() => {
-                    write!(out, "{}", String::from_utf8_lossy(&pending))?;
+                    let s = String::from_utf8_lossy(&pending);
+                    write!(out, "{}", printer.shown(&s))?;
+                    text.push_str(&s);
                     pending.clear();
                 }
                 Err(_) => {}
@@ -720,8 +779,8 @@ fn respond(sess: &mut Session, tok: &Tokenizer, max_tokens: usize, stop: &[u32])
             break;
         }
     }
-    writeln!(out)?;
-    Ok((n, t0.elapsed().as_secs_f64(), stop_fed))
+    writeln!(out, "{}", printer.rest())?;
+    Ok(Answer { tokens: n, secs: t0.elapsed().as_secs_f64(), stop_fed, text })
 }
 
 fn feed_prompt(sess: &mut Session, ids: &[u32], batch: usize) -> Result<()> {
@@ -733,9 +792,13 @@ fn feed_prompt(sess: &mut Session, ids: &[u32], batch: usize) -> Result<()> {
 }
 
 /// One user message as prompt text. `first`: it starts the conversation.
-fn chat_turn_text(msg: &str, think: bool, qwen4: bool, first: bool) -> String {
-    if qwen4 {
-        let setup = if first { omni::chat::qwen4_setup(if think { Effort::High } else { Effort::Off }, None) } else { String::new() };
+fn chat_turn_text(msg: &str, think: bool, format: Format, first: bool) -> String {
+    let effort = if think { Effort::High } else { Effort::Off };
+    if format == Format::Inkling {
+        return inkling_chat::user_turn(msg, first.then_some(effort));
+    }
+    if format == Format::Qwen4 {
+        let setup = if first { omni::chat::qwen4_setup(effort, None) } else { String::new() };
         return format!("{setup}<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n<think>{}", if think { "" } else { "</think>" });
     }
     let mut t = format!("<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n");
@@ -746,6 +809,9 @@ fn chat_turn_text(msg: &str, think: bool, qwen4: bool, first: bool) -> String {
 }
 
 fn stop_tokens(m: &Model, tok: &Tokenizer) -> Result<Vec<u32>> {
+    if m.cfg.inkling.is_some() {
+        return Ok(vec![tok.token_id(inkling_chat::STOP).context("the vocabulary has no token that ends an answer")?]);
+    }
     let im_end = tok.token_id("<|im_end|>").context("the vocabulary has no <|im_end|> token, so the chat template can't be used; try --raw")?;
     Ok([m.cfg.eos_token, Some(im_end)].into_iter().flatten().collect())
 }
@@ -760,7 +826,7 @@ struct Predict {
     limit: usize,
 }
 
-/// Reads a text with a Qwen4 model, then continues it with the most likely
+/// Reads a text with a Qwen4 or Inkling 2 model, then continues it with the most likely
 /// tokens. `run` takes tokens and returns next-token scores for all of them, or
 /// for the last one.
 fn predict(file: &GgufFile, cfg: &ModelConfig, mut run: impl FnMut(&[u32], bool) -> Result<Rows>, text: &str, o: Predict) -> Result<()> {
@@ -868,6 +934,31 @@ fn qwen4_gpu(path: &std::path::Path, text: &str, mut o: Predict, exp: ExpArgs, g
         eprintln!("[{r}]");
     }
     Ok(())
+}
+
+/// `top` for Inkling 2, on the GPU.
+#[cfg(feature = "cuda")]
+fn inkling_top(path: &std::path::Path, text: &str, mut o: Predict, exp: ExpArgs, g: GpuArgs) -> Result<()> {
+    anyhow::ensure!(g.gpu, "this model needs --gpu here; `omni reference` runs it on the CPU");
+    let file = open_static(path)?;
+    let mut m = open_inkling(file, &g)?;
+    o.limit = g.ctx.min(m.cfg.context_length);
+    o.batch = exp.batch.unwrap_or(omni::cuda::inkling::GROUP);
+    let cfg = m.cfg.clone();
+    predict(file, &cfg, |ids, all| m.forward(ids, all), text, o)?;
+    eprintln!("[{}]", m.report());
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn inkling_top(_: &std::path::Path, _: &str, _: Predict, _: ExpArgs, _: GpuArgs) -> Result<()> {
+    anyhow::bail!("this build has no CUDA support; rebuild with `cargo build --release --features cuda`")
+}
+
+#[cfg(feature = "cuda")]
+fn open_inkling(file: &'static GgufFile, g: &GpuArgs) -> Result<InklingGpu> {
+    let context = g.ctx.min(ModelConfig::from_header(&file.header)?.context_length);
+    InklingGpu::new(file, omni::cuda::inkling::Options { vram: (g.vram_gb * 1e9) as u64, context, pin: (g.stream_gb.max(0.0) * 1e9) as u64, profile: false })
 }
 
 /// Qwen4's MTP block is in a file of its own: `mtp-*.gguf` in the model's folder.
@@ -978,11 +1069,8 @@ fn compare_qwen4(_: &std::path::Path, _: &str, _: usize) -> Result<()> {
     anyhow::bail!("this build has no CUDA support; rebuild with `cargo build --release --features cuda`")
 }
 
-/// Refuses Inkling, whose chats only the server can write so far.
-fn is_qwen4(path: &std::path::Path) -> Result<bool> {
-    let cfg = ModelConfig::from_header(&Header::read_path(path)?)?;
-    anyhow::ensure!(cfg.inkling.is_none(), "this command doesn't run Inkling yet; use `omni serve`");
-    Ok(cfg.qwen4.is_some())
+fn format_of(path: &std::path::Path) -> Result<Format> {
+    Ok(Format::of(&ModelConfig::from_header(&Header::read_path(path)?)?))
 }
 
 fn top(path: &std::path::Path, text: &str, n: usize, exp: ExpArgs, g: GpuArgs) -> Result<()> {
@@ -1017,7 +1105,7 @@ fn generate(path: &std::path::Path, prompt: &str, max_tokens: usize, think: bool
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
 
-    let text = if raw { prompt.to_string() } else { chat_turn_text(prompt, think, false, true) };
+    let text = if raw { prompt.to_string() } else { chat_turn_text(prompt, think, Format::of(&cfg), true) };
     let stop = if raw { m.cfg.eos_token.into_iter().collect() } else { stop_tokens(&m, &tok)? };
     let ids = tok.encode(&text)?;
     let mut sess = Session::new(&m, exp.drafts(&m.cfg), exp.batch())?;
@@ -1026,7 +1114,7 @@ fn generate(path: &std::path::Path, prompt: &str, max_tokens: usize, think: bool
         eprintln!("[profile, prompt] {}", m.profile.summary());
         m.profile.reset();
     }
-    let (n, secs, _) = respond(&mut sess, &tok, max_tokens, &stop)?;
+    let Answer { tokens: n, secs, .. } = respond(&mut sess, &tok, max_tokens, &stop, Printer::new(Format::of(&cfg), raw))?;
     if exp.profile {
         eprintln!("[profile, generation] {}", m.profile.summary());
     }
@@ -1054,9 +1142,8 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
     let stop = stop_tokens(&m, &tok)?;
-    let close = tok.encode("<|im_end|>\n")?;
+    let format = Format::of(&cfg);
 
-    let newline = tok.encode("\n")?;
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
     eprintln!(
@@ -1091,14 +1178,17 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
             println!("\n> {msg}");
         }
         let result = (|| -> Result<(usize, f64)> {
-            let ids = tok.encode(&chat_turn_text(msg, think, m.cfg.qwen4.is_some(), sess.pos() == 0))?;
+            let ids = tok.encode(&chat_turn_text(msg, think, format, sess.pos() == 0))?;
             eprintln!("[turn {turn}: {} tokens already in the cache, {} new]", sess.pos(), ids.len());
             feed_prompt(&mut sess, &ids, exp.batch())?;
-            let (n, secs, stop_fed) = respond(&mut sess, &tok, max_tokens, &stop)?;
+            let a = respond(&mut sess, &tok, max_tokens, &stop, Printer::new(format, false))?;
             // Close the turn so that the next message continues the conversation. An accepted guess may
-            // have added <|im_end|> already.
-            sess.feed(if stop_fed { &newline } else { &close }).context("closing the turn")?;
-            Ok((n, secs))
+            // have added the token that ends an answer already.
+            let rest = tok.encode(format.close(&a.text))?.split_off(usize::from(a.stop_fed));
+            if !rest.is_empty() {
+                sess.feed(&rest).context("closing the turn")?;
+            }
+            Ok((a.tokens, a.secs))
         })();
         match result {
             Ok((n, secs)) => {
@@ -1207,8 +1297,7 @@ fn setup_gpu(path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, mtp: b
         anyhow::ensure!(g.gpu, "this model needs --gpu here; `omni reference` runs it on the CPU");
         let t0 = Instant::now();
         let context = g.ctx.min(cfg.context_length);
-        let m = InklingGpu::new(file, omni::cuda::inkling::Options { vram: (g.vram_gb * 1e9) as u64, context, pin: (g.stream_gb.max(0.0) * 1e9) as u64, profile: false })?;
-        let m = omni::cuda::inkling::Hosted::new(m);
+        let m = omni::cuda::inkling::Hosted::new(open_inkling(file, &g)?);
         if let Some(h) = hot.filter(|h| h.path.exists()) {
             match m.load_hot(&h.path, h.fingerprint) {
                 Ok(n) => eprintln!("[expert cache: preloaded {n} experts that were hot last time]"),

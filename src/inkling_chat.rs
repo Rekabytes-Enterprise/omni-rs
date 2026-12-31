@@ -42,6 +42,16 @@ fn level(e: Effort) -> &'static str {
     }
 }
 
+/// Says how much to think. It comes before the first message that isn't a system message.
+fn effort_message(e: Effort) -> String {
+    format!("<|message_system|>{TEXT}Thinking effort level: {}{END}", level(e))
+}
+
+/// One user message, up to where its answer starts. `first`: how much to think, if it starts the chat.
+pub fn user_turn(message: &str, first: Option<Effort>) -> String {
+    format!("{}<|message_user|>{TEXT}{message}{END}{MODEL}", first.map(effort_message).unwrap_or_default())
+}
+
 /// What still has to follow an answer that ended after `generated`, by itself or at its length limit.
 pub fn close(generated: &str) -> &'static str {
     let whole = |s: &str| s.is_empty() || s.ends_with(END);
@@ -67,8 +77,7 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, effort: Effort, exact
         out.push_str(&format!("<|message_system|>tool_declare<|content_xml|>{}{END}", sorted(&Value::Array(specs))));
         setup_end = Some(out.len());
     }
-    let effort = format!("<|message_system|>{TEXT}Thinking effort level: {}{END}", level(effort));
-    let mut effort = Some(effort);
+    let mut effort = Some(effort_message(effort));
     let names: HashMap<&str, &str> = messages
         .iter()
         .filter_map(|m| m.get("tool_calls")?.as_array())
@@ -282,6 +291,17 @@ mod tests {
         assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("so long", "The answer."));
         assert_eq!(close("a<|end_message|>"), STOP);
         assert_eq!(close("a"), format!("{END}{STOP}"));
+    }
+
+    #[test]
+    fn turns_of_a_chat_are_the_same_text_as_the_whole_chat() {
+        let user = |s: &str| json!({"role": "user", "content": s});
+        let text = |m: &[Value]| render(m, None, Effort::Off, &HashMap::new()).unwrap().text;
+        let first = user_turn("Hi", Some(Effort::Off));
+        assert_eq!(first, text(&[user("Hi")]));
+        let answer = format!("{TEXT}Hello!{END}");
+        let whole = text(&[user("Hi"), json!({"role": "assistant", "content": "Hello!"}), user("Bye")]);
+        assert_eq!(format!("{first}{answer}{}{}", close(&answer), user_turn("Bye", None)), whole);
     }
 
     #[test]
