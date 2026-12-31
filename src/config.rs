@@ -8,6 +8,7 @@
 //! 32 value heads of size 128, conv kernel 4, vocabulary 248,320.
 
 use crate::gguf::{Header, Value};
+use crate::inkling::InklingConfig;
 use crate::qwen4::Qwen4Config;
 use anyhow::{bail, ensure, Context, Result};
 
@@ -60,13 +61,18 @@ pub struct ModelConfig {
     pub eos_token: Option<u32>,
     /// Set for Qwen4 only.
     pub qwen4: Option<Qwen4Config>,
+    /// Set for Inkling 2 only.
+    pub inkling: Option<InklingConfig>,
 }
 
 impl ModelConfig {
     pub fn from_header(h: &Header) -> Result<Self> {
         let arch = h.get("general.architecture").and_then(Value::as_str).context("general.architecture missing")?.to_string();
+        if arch == crate::inkling::ARCH {
+            return crate::inkling::model_config(h);
+        }
         if !matches!(arch.as_str(), "qwen35" | "qwen35moe" | "qwen4exp") {
-            bail!("architecture {arch:?} is not supported (expected qwen35, qwen35moe or qwen4exp)");
+            bail!("architecture {arch:?} is not supported (expected qwen35, qwen35moe, qwen4exp or inkling2_loop)");
         }
         let u = |k: &str| -> Result<usize> {
             h.get(&format!("{arch}.{k}")).and_then(Value::as_u64).map(|v| v as usize).with_context(|| format!("{arch}.{k} missing"))
@@ -111,6 +117,7 @@ impl ModelConfig {
             eos_token: h.get("tokenizer.ggml.eos_token_id").and_then(Value::as_u64).map(|v| v as u32),
             arch,
             qwen4: None,
+            inkling: None,
         };
         if cfg.arch == "qwen4exp" {
             cfg.qwen4 = Some(Qwen4Config::from_header(h, &cfg)?);
@@ -118,8 +125,14 @@ impl ModelConfig {
         Ok(cfg)
     }
 
-    /// An error for models that can be inspected and planned but not run yet.
+    /// Whether the whole model runs on the device, which then also holds its state.
+    pub fn on_device(&self) -> bool {
+        self.qwen4.is_some() || self.inkling.is_some()
+    }
+
+    /// An error for models that the older commands and the CPU don't run.
     pub fn ensure_runnable(&self) -> Result<()> {
+        ensure!(self.inkling.is_none(), "this command doesn't run {:?} models; `omni serve` does with --gpu, and `omni reference` does on the CPU", self.arch);
         ensure!(self.qwen4.is_none(), "this command doesn't run {:?} models; `omni serve`, `chat`, `generate` and `top` do with --gpu, and `omni reference` does on the CPU", self.arch);
         Ok(())
     }
@@ -185,6 +198,7 @@ mod tests {
             vocab: 248320,
             eos_token: Some(248046),
             qwen4: None,
+            inkling: None,
         }
     }
 

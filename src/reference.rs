@@ -63,7 +63,7 @@ impl Rows {
     }
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     const LANES: usize = 16;
     let mut acc = [0.0f32; LANES];
     let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
@@ -106,44 +106,18 @@ pub struct State {
     ngram_conv: Vec<f32>,
 }
 
-pub struct Reference<'a> {
-    file: &'a GgufFile,
-    pub cfg: ModelConfig,
-    q: Qwen4Config,
+/// A model file's tensors, expanded to f32 when they are used.
+pub struct Weights<'a> {
+    pub file: &'a GgufFile,
     /// Norm weights and other vectors, read once.
     vectors: Mutex<HashMap<String, Vec<f32>>>,
     /// BF16 matrices rounded to Q8_0, when asked to round as the GPU does.
     rounded: HashMap<String, Vec<u8>>,
-    /// Round cached keys and values to 8 bits.
-    kv8: bool,
-    /// Pictures in the text, and what the model reads for each of their tokens.
-    pub(crate) pictures: Vec<(crate::image::Spot, Rows)>,
 }
 
-impl<'a> Reference<'a> {
-    pub fn new(file: &'a GgufFile) -> Result<Self> {
-        let cfg = ModelConfig::from_header(&file.header)?;
-        let q = cfg.qwen4.clone().with_context(|| format!("the CPU reference runs Qwen4 only, not {:?}", cfg.arch))?;
-        check_tensors(&file.header, &cfg, &q)?;
-        ensure!(cfg.ssm_inner == cfg.ssm_dt_rank * cfg.ssm_state, "DeltaNet value size {} is not {} heads of {}", cfg.ssm_inner, cfg.ssm_dt_rank, cfg.ssm_state);
-        ensure!(cfg.ssm_dt_rank.is_multiple_of(cfg.ssm_groups), "{} value heads can't share {} key heads", cfg.ssm_dt_rank, cfg.ssm_groups);
-        ensure!(cfg.n_head.is_multiple_of(cfg.n_head_kv), "{} query heads can't share {} KV heads", cfg.n_head, cfg.n_head_kv);
-        ensure!(cfg.value_dim == cfg.head_dim, "value heads of {} and key heads of {} are not supported", cfg.value_dim, cfg.head_dim);
-        ensure!(cfg.rope_dims.is_multiple_of(2) && cfg.rope_dims <= cfg.head_dim.min(q.indexer_head_dim), "RoPE over {} dims doesn't fit the heads", cfg.rope_dims);
-        ensure!(cfg.ssm_conv_kernel >= 2, "a convolution over {} token is not supported", cfg.ssm_conv_kernel);
-        Ok(Self { file, cfg, q, vectors: Mutex::default(), rounded: HashMap::new(), kv8: false, pictures: vec![] })
-    }
-
-    /// Rounds what the GPU rounds: BF16 matrices to Q8_0, and cached keys and
-    /// values to 8 bits.
-    pub fn round_like_gpu(mut self) -> Result<Self> {
-        self.kv8 = true;
-        for t in &self.file.header.tensors {
-            if let Some(b) = bf16_to_q8_0(self.file, &t.name)? {
-                self.rounded.insert(t.name.clone(), b);
-            }
-        }
-        Ok(self)
+impl<'a> Weights<'a> {
+    pub fn new(file: &'a GgufFile) -> Self {
+        Self { file, vectors: Mutex::default(), rounded: HashMap::new() }
     }
 
     /// A tensor's shape, format and data, after any rounding.
@@ -152,34 +126,7 @@ impl<'a> Reference<'a> {
         Ok(self.rounded.get(name).map_or((t, t.ty, d), |b| (t, GgmlType::Q8_0, b)))
     }
 
-    pub fn state(&self) -> State {
-        let c = &self.cfg;
-        let layers = (0..c.n_layers)
-            .map(|i| match c.layer_kind(i) {
-                LayerKind::Attention => LayerState::Attention { k: vec![], v: vec![], index: vec![], open: vec![] },
-                _ => LayerState::DeltaNet {
-                    s: vec![0.0; c.ssm_dt_rank * c.ssm_state * c.ssm_state],
-                    conv: vec![0.0; (c.ssm_conv_kernel - 1) * self.conv_width()],
-                },
-            })
-            .collect();
-        let (recent, ngram_conv) = match &self.q.ngram {
-            Some(g) => (vec![g.eos_token; g.size - 1], vec![0.0; (g.conv_kernel - 1) * g.size * self.wide()]),
-            None => (vec![], vec![]),
-        };
-        State { pos: 0, layers, recent, ngram_conv }
-    }
-
-    /// Values in all residual streams of one token.
-    fn wide(&self) -> usize {
-        self.cfg.hidden * self.q.hc_count
-    }
-
-    fn conv_width(&self) -> usize {
-        2 * self.cfg.ssm_groups * self.cfg.ssm_state + self.cfg.ssm_inner
-    }
-
-    fn vector(&self, name: &str) -> Result<Vec<f32>> {
+    pub(crate) fn vector(&self, name: &str) -> Result<Vec<f32>> {
         let mut cache = self.vectors.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = cache.get(name) {
             return Ok(v.clone());
@@ -207,7 +154,7 @@ impl<'a> Reference<'a> {
     }
 
     /// W x for every token. `slice` picks one expert of a stacked tensor.
-    fn mul_slice(&self, name: &str, slice: usize, x: &Rows) -> Result<Rows> {
+    pub(crate) fn mul_slice(&self, name: &str, slice: usize, x: &Rows) -> Result<Rows> {
         let (t, ty, d) = self.data(name)?;
         let cols = t.dims[0] as usize;
         let rows = t.dims.get(1).map_or(1, |&r| r as usize);
@@ -230,6 +177,78 @@ impl<'a> Reference<'a> {
             vals.iter().enumerate().for_each(|(i, v)| out.data[i * rows + r] = *v);
         }
         Ok(out)
+    }
+}
+
+pub struct Reference<'a> {
+    weights: Weights<'a>,
+    pub cfg: ModelConfig,
+    q: Qwen4Config,
+    /// Round cached keys and values to 8 bits.
+    kv8: bool,
+    /// Pictures in the text, and what the model reads for each of their tokens.
+    pub(crate) pictures: Vec<(crate::image::Spot, Rows)>,
+}
+
+impl<'a> std::ops::Deref for Reference<'a> {
+    type Target = Weights<'a>;
+
+    fn deref(&self) -> &Weights<'a> {
+        &self.weights
+    }
+}
+
+impl<'a> Reference<'a> {
+    pub fn new(file: &'a GgufFile) -> Result<Self> {
+        let cfg = ModelConfig::from_header(&file.header)?;
+        let q = cfg.qwen4.clone().with_context(|| format!("the CPU reference runs Qwen4 only, not {:?}", cfg.arch))?;
+        check_tensors(&file.header, &cfg, &q)?;
+        ensure!(cfg.ssm_inner == cfg.ssm_dt_rank * cfg.ssm_state, "DeltaNet value size {} is not {} heads of {}", cfg.ssm_inner, cfg.ssm_dt_rank, cfg.ssm_state);
+        ensure!(cfg.ssm_dt_rank.is_multiple_of(cfg.ssm_groups), "{} value heads can't share {} key heads", cfg.ssm_dt_rank, cfg.ssm_groups);
+        ensure!(cfg.n_head.is_multiple_of(cfg.n_head_kv), "{} query heads can't share {} KV heads", cfg.n_head, cfg.n_head_kv);
+        ensure!(cfg.value_dim == cfg.head_dim, "value heads of {} and key heads of {} are not supported", cfg.value_dim, cfg.head_dim);
+        ensure!(cfg.rope_dims.is_multiple_of(2) && cfg.rope_dims <= cfg.head_dim.min(q.indexer_head_dim), "RoPE over {} dims doesn't fit the heads", cfg.rope_dims);
+        ensure!(cfg.ssm_conv_kernel >= 2, "a convolution over {} token is not supported", cfg.ssm_conv_kernel);
+        Ok(Self { weights: Weights::new(file), cfg, q, kv8: false, pictures: vec![] })
+    }
+
+    /// Rounds what the GPU rounds: BF16 matrices to Q8_0, and cached keys and
+    /// values to 8 bits.
+    pub fn round_like_gpu(mut self) -> Result<Self> {
+        self.kv8 = true;
+        for t in &self.file.header.tensors {
+            if let Some(b) = bf16_to_q8_0(self.file, &t.name)? {
+                self.weights.rounded.insert(t.name.clone(), b);
+            }
+        }
+        Ok(self)
+    }
+
+    pub fn state(&self) -> State {
+        let c = &self.cfg;
+        let layers = (0..c.n_layers)
+            .map(|i| match c.layer_kind(i) {
+                LayerKind::Attention => LayerState::Attention { k: vec![], v: vec![], index: vec![], open: vec![] },
+                _ => LayerState::DeltaNet {
+                    s: vec![0.0; c.ssm_dt_rank * c.ssm_state * c.ssm_state],
+                    conv: vec![0.0; (c.ssm_conv_kernel - 1) * self.conv_width()],
+                },
+            })
+            .collect();
+        let (recent, ngram_conv) = match &self.q.ngram {
+            Some(g) => (vec![g.eos_token; g.size - 1], vec![0.0; (g.conv_kernel - 1) * g.size * self.wide()]),
+            None => (vec![], vec![]),
+        };
+        State { pos: 0, layers, recent, ngram_conv }
+    }
+
+    /// Values in all residual streams of one token.
+    fn wide(&self) -> usize {
+        self.cfg.hidden * self.q.hc_count
+    }
+
+    fn conv_width(&self) -> usize {
+        2 * self.cfg.ssm_groups * self.cfg.ssm_state + self.cfg.ssm_inner
     }
 
     /// Two matrices on the same input. Files hold them merged or apart.

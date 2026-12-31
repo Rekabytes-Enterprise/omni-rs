@@ -15,7 +15,7 @@ omni start
 ```
 
 1. The first line installs Omni for your user, without `sudo`. It also downloads one library from NVIDIA.
-2. `omni setup` checks the PC, downloads the model (35 GB) and tests it. It asks before it downloads or changes anything. If the download stops, run it again and it goes on from the same place.
+2. `omni setup` checks the PC, asks which model you want, downloads it and tests it. It asks before it downloads or changes anything. If the download stops, run it again and it goes on from the same place.
 3. `omni start` starts the server. It's ready when it prints its address. Stop it with Ctrl+C.
 
 If the terminal can't find `omni`, open a new one.
@@ -28,7 +28,7 @@ Omni keeps everything in one folder, `~/.omni`, in your own home folder:
 |---|---|
 | `~/.omni/bin` | The program |
 | `~/.omni/lib` | NVIDIA's library |
-| `~/.omni/models` | The model, 35 GB |
+| `~/.omni/models` | The models |
 | `~/.omni/config.json` | Your settings |
 
 The only thing outside it is a small link, `~/.local/bin/omni`, so that you can type `omni`.
@@ -37,9 +37,10 @@ The only thing outside it is a small link, `~/.local/bin/omni`, so that you can 
 
 | Command | What it does |
 |---|---|
-| `omni setup` | Checks the PC, downloads the model and tests it |
+| `omni setup` | Checks the PC, downloads a model and tests it. Run it again to add the other one |
+| `omni setup --model inkling` | Installs Inkling 2 Mini without asking. The others are `qwen4` and `both` |
 | `omni setup --dir FOLDER` | The same, with the model in another folder |
-| `omni setup --yes` | Says yes to every question. It leaves the card's power as it is |
+| `omni setup --yes` | Says yes to every question, and installs Qwen4 unless `--model` says otherwise. It leaves the card's power as it is |
 | `omni start` | Starts the server with options that fit the PC |
 | `omni start --port 9000` | Uses another port. The default is 8090 |
 | `omni protect` | Limits the card's power |
@@ -55,7 +56,7 @@ The only thing outside it is a small link, `~/.local/bin/omni`, so that you can 
 | Setting | Value |
 |---|---|
 | Address | `http://localhost:8090/v1` |
-| Model | `qwen4-35b` |
+| Model | `qwen4-35b` or `inkling-2-mini` |
 | API key | anything, unless you set one |
 
 To test it from a terminal:
@@ -64,6 +65,15 @@ To test it from a terminal:
 curl http://localhost:8090/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"model": "qwen4-35b", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
+
+### Choose a model
+
+| Model | Download | Pictures |
+|---|---|---|
+| Qwen4-35B-A3B | 35 GB | yes |
+| Inkling 2 Mini | 17 GB | not yet |
+
+With both installed, pick one in your app by its name. `omni start` serves both on the same address and loads Qwen4 first. When a request names the other one, Omni changes to it, which takes up to half a minute. Each model keeps its own chats.
 
 ### From other devices
 

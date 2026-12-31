@@ -291,8 +291,8 @@ impl<'m, 'a> Session<'m, 'a> {
     pub fn new(m: &'m Model<'a>, cfg: DraftConfig, batch: usize) -> Result<Self> {
         ensure!(batch >= 1, "--batch must be at least 1");
         // A device that runs whole models has the MTP block and its cache.
-        let own = m.cfg.qwen4.is_none();
-        ensure!(own || cfg.lookup == 0 || cfg.mtp, "--lookup needs --mtp with Qwen4");
+        let own = !m.cfg.on_device();
+        ensure!(own || cfg.lookup == 0 || cfg.mtp, "--lookup needs --mtp with this model");
         ensure!(!cfg.mtp || !own || m.has_mtp(), "--mtp: this model file has no MTP block (blk.{}.nextn)", m.cfg.n_layers);
         let mtp = (cfg.mtp && own).then(|| MtpCache { st: LayerState::Attention { k: Vec::new(), v: Vec::new() }, len: 0, pending: Vec::new() });
         Ok(Self {
@@ -486,8 +486,8 @@ impl<'m, 'a> Session<'m, 'a> {
     /// `feed` for tokens with pictures (see `Accel::run_pictures`).
     pub fn feed_pictures(&mut self, tokens: &[u32], pictures: &[(usize, Patches)]) -> Result<()> {
         ensure!(!tokens.is_empty(), "nothing to feed");
-        if self.m.cfg.qwen4.is_some() {
-            let device = self.m.accel.context("Qwen4 needs --gpu")?;
+        if self.m.cfg.on_device() {
+            let device = self.m.accel.context("this model needs --gpu")?;
             let at = self.st.pos;
             let run = if pictures.is_empty() { device.run_model(self.st.id, at, tokens) } else { device.run_pictures(self.st.id, at, tokens, pictures) };
             let logits = run.with_context(|| format!("tokens at positions {at}..{}", at + tokens.len()))?;
@@ -542,7 +542,7 @@ impl<'m, 'a> Session<'m, 'a> {
             return Ok(Step { tokens: vec![], stopped: true, stop_fed: false });
         }
         let room = max_new.saturating_sub(1).min(self.m.max_drafts());
-        if self.m.cfg.qwen4.is_some() {
+        if self.m.cfg.on_device() {
             return self.next_on_device(t0, stop, room);
         }
 
@@ -589,7 +589,7 @@ impl<'m, 'a> Session<'m, 'a> {
 
     /// `next` for a model that runs on the device as a whole, drafting included.
     fn next_on_device(&mut self, t0: u32, stop: &[u32], room: usize) -> Result<Step> {
-        let device = self.m.accel.context("Qwen4 needs --gpu")?;
+        let device = self.m.accel.context("this model needs --gpu")?;
         let (id, p) = (self.st.id, self.st.pos);
         let mut toks = vec![t0];
         let (max, start, mut made) = (self.cfg.mtp_depth.min(room), Instant::now(), 0);
@@ -740,7 +740,7 @@ impl<'m, 'a> Session<'m, 'a> {
         let mut parts = Vec::new();
         if self.cfg.mtp {
             parts.push(self.mtp_stats.summary("MTP"));
-            if self.m.cfg.qwen4.is_some() {
+            if self.m.cfg.on_device() {
                 parts.push(self.pace.summary());
             }
         }

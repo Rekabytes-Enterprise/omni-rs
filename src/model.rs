@@ -496,9 +496,8 @@ impl State {
     }
 
     pub fn new(cfg: &ModelConfig) -> Self {
-        // Qwen4's state is all on the device.
-        let on_device = cfg.qwen4.is_some();
-        let dv = cfg.ssm_inner / cfg.ssm_dt_rank;
+        let on_device = cfg.on_device();
+        let dv = cfg.ssm_inner / cfg.ssm_dt_rank.max(1);
         let layers = (0..cfg.n_layers)
             .map(|i| match cfg.layer_kind(i) {
                 LayerKind::Attention => LayerState::Attention { k: Vec::new(), v: Vec::new() },
@@ -530,6 +529,10 @@ impl State {
 impl<'a> Model<'a> {
     pub fn new(file: &'a GgufFile, opt: Options) -> Result<Self> {
         let cfg = ModelConfig::from_header(&file.header)?;
+        if cfg.inkling.is_some() {
+            // It has none of the layers checked below.
+            return Ok(Self { cfg, file, opt, accel: None, profile: Profile::default(), vectors: Default::default() });
+        }
         ensure!(cfg.ssm_inner % cfg.ssm_dt_rank == 0, "ssm.inner_size {} is not divisible by {} value heads", cfg.ssm_inner, cfg.ssm_dt_rank);
         ensure!(cfg.ssm_dt_rank % cfg.ssm_groups == 0, "{} value heads cannot share {} key heads evenly", cfg.ssm_dt_rank, cfg.ssm_groups);
         ensure!(cfg.n_head % cfg.n_head_kv == 0, "{} query heads cannot share {} KV heads evenly", cfg.n_head, cfg.n_head_kv);
@@ -1201,7 +1204,7 @@ impl<'a> Model<'a> {
 
     /// Most guesses one pass may check. The GPU path takes 8 tokens, with the one before the guesses.
     pub fn max_drafts(&self) -> usize {
-        if self.cfg.qwen4.is_some() {
+        if self.cfg.on_device() {
             crate::settings::MOST_COPY
         } else if self.cfg.is_moe() && self.accel.is_some() {
             7

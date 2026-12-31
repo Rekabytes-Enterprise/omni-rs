@@ -63,7 +63,7 @@ pub struct Prompt {
 }
 
 /// Text of a message's `content`: a string, null, or a list of text parts.
-fn content_text(content: Option<&Value>, what: &str) -> Result<String> {
+pub(crate) fn content_text(content: Option<&Value>, what: &str) -> Result<String> {
     match content {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
@@ -197,7 +197,7 @@ pub fn signature(content: &str, calls: &[ToolCall]) -> String {
     sorted(&json!({ "c": content.trim(), "t": calls })).to_string()
 }
 
-fn sorted(v: &Value) -> Value {
+pub(crate) fn sorted(v: &Value) -> Value {
     match v {
         Value::Object(m) => {
             let mut keys: Vec<&String> = m.keys().collect();
@@ -316,21 +316,25 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, think: bool, exact: &
     Ok(Prompt { text: out, answer_start, setup_end, pictures: HashMap::new() })
 }
 
-/// How long Qwen4 thinks before it answers. Older models only know on and off.
+/// How long a model thinks before it answers. Qwen4 has no Minimal and Medium, and older models only know on and off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
     Off,
+    Minimal,
     Low,
+    Medium,
     High,
     XHigh,
 }
 
 impl Effort {
-    /// From the `reasoning_effort` of a request. Clients use more names than Qwen4 has.
+    /// From the `reasoning_effort` of a request.
     pub fn from_name(s: &str) -> Self {
         match s {
             "none" | "off" => Self::Off,
-            "minimal" | "low" => Self::Low,
+            "minimal" => Self::Minimal,
+            "low" => Self::Low,
+            "medium" => Self::Medium,
             "xhigh" | "max" => Self::XHigh,
             _ => Self::High,
         }
@@ -339,8 +343,8 @@ impl Effort {
     fn name(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Low => "low",
-            Self::High => "high",
+            Self::Minimal | Self::Low => "low",
+            Self::Medium | Self::High => "high",
             Self::XHigh => "xhigh",
         }
     }
@@ -365,7 +369,7 @@ pub fn qwen4_setup(effort: Effort, tools: Option<&[Value]>) -> String {
 
 /// Puts each run of tool results in the order of the calls they answer. A run
 /// with a result that names no known call keeps its order.
-fn tool_results_in_order(messages: &[Value]) -> Vec<&Value> {
+pub(crate) fn tool_results_in_order(messages: &[Value]) -> Vec<&Value> {
     let is_tool = |m: &Value| m.get("role").and_then(Value::as_str) == Some("tool");
     let mut out: Vec<&Value> = Vec::with_capacity(messages.len());
     let mut ids: Vec<&str> = Vec::new();
@@ -457,7 +461,7 @@ pub struct OutputParser {
 }
 
 /// Length of the longest end of `s` that could be the start of `marker`.
-fn partial_marker(s: &str, marker: &str) -> usize {
+pub(crate) fn partial_marker(s: &str, marker: &str) -> usize {
     (1..marker.len().min(s.len() + 1)).rev().find(|&k| s.ends_with(&marker[..k])).unwrap_or(0)
 }
 

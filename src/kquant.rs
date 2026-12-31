@@ -23,6 +23,7 @@ use crate::q8::{active, quantize, Kernel, QVec};
 
 pub const QK_K: usize = 256;
 pub const Q4K_BYTES: usize = 144;
+pub const Q5K_BYTES: usize = 176;
 pub const Q6K_BYTES: usize = 210;
 
 fn h(b: &[u8]) -> f32 {
@@ -51,6 +52,23 @@ pub fn dequant_q4k(blocks: &[u8], out: &mut [f32]) {
                 let q = qs[32 * c + l];
                 y[64 * c + l] = d0 * (q & 0x0F) as f32 - mm0;
                 y[64 * c + 32 + l] = d1 * (q >> 4) as f32 - mm1;
+            }
+        }
+    }
+}
+
+/// Q5_K (176 bytes): scales and mins as in Q4_K, then 32 bytes with the fifth bit of every value, then the low 4 bits
+/// laid out as in Q4_K. Bit 2c of high byte l belongs to value l of sub-block 2c, bit 2c+1 to sub-block 2c+1.
+pub fn dequant_q5k(blocks: &[u8], out: &mut [f32]) {
+    for (blk, y) in blocks.chunks_exact(Q5K_BYTES).zip(out.chunks_exact_mut(QK_K)) {
+        let (d, dmin) = (h(&blk[0..2]), h(&blk[2..4]));
+        let (sc, high, low) = (&blk[4..16], &blk[16..48], &blk[48..176]);
+        for (j, y) in y.chunks_exact_mut(32).enumerate() {
+            let (s, m) = q4k_scale_min(sc, j);
+            let (s, m) = (d * f32::from(s), dmin * f32::from(m));
+            for (l, y) in y.iter_mut().enumerate() {
+                let q = (low[32 * (j / 2) + l] >> (4 * (j % 2))) & 15 | ((high[l] >> j) & 1) << 4;
+                *y = s * f32::from(q) - m;
             }
         }
     }

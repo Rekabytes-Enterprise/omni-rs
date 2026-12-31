@@ -25,7 +25,7 @@ These are the options for an 8 GB card and 32 GB of RAM. `omni setup` downloads 
 | `--gpu`, `--vram-gb` | Use the card, and this much of its memory |
 | `--ctx 131072` | The longest chat, in tokens. A shorter one leaves room for more experts on the card |
 | `--kv8` | Keep the chat's memory in 8 bits, which takes half the space |
-| `--mtp`, `--mtp-depth 2` | Guess up to two tokens ahead. Needs the file `mtp-*.gguf` in the model's folder |
+| `--mtp`, `--mtp-depth 2` | Guess up to two tokens ahead. Needs the file `mtp-*.gguf` in the model's folder. Inkling ignores it |
 | `--stream-gb` | RAM from which the card can copy experts by itself |
 | `--chats`, `--park-gb` | How many chats to keep, and the RAM for the ones that wait |
 | `--threads`, `--cpus` | CPU threads, and the CPUs they may use |
@@ -52,7 +52,7 @@ Apps send pictures the way the OpenAI API does it, as an `image_url` with a `dat
 
 A token covers 32 x 32 pixels, and a picture gets 64 to 2,048 tokens. Larger ones are shrunk. A full HD screenshot takes 2,040 tokens and about 8 seconds to read. Questions after that don't read it again.
 
-One `mmproj-*.gguf` file serves all models given. Its weights stay out of the card's memory: each layer is copied to the card just before its use. The chat's text holds a hash of each picture, so a chat only goes on from a kept one that has the same pictures. A broken picture gets a 400.
+Inkling doesn't read pictures yet. One `mmproj-*.gguf` file serves all Qwen4 models given. Its weights stay out of the card's memory: each layer is copied to the card just before its use. The chat's text holds a hash of each picture, so a chat only goes on from a kept one that has the same pictures. A broken picture gets a 400.
 
 ## Run it as a service
 
@@ -126,8 +126,8 @@ After an update, `systemctl --user restart omni-serve` loads the new program.
   strings; others are parsed as JSON.
 - **Thinking** is off unless `--think` is given or the request sets
   `chat_template_kwargs.enable_thinking`, `enable_thinking`, or a
-  `reasoning_effort` other than `none`. Qwen4 has three levels, `low`, `high` and `xhigh`, and uses `high` when the
-  request names none.
+  `reasoning_effort` other than `none`. Qwen4 has three levels, `low`, `high` and `xhigh`. Inkling also has `minimal` and
+  `medium`, and thinks a little even with `none`. Both use `high` when the request names none.
 - **Limits.** When the request doesn't say, an answer can have 32,768 tokens. Thinking gets half of an answer's limit, and
   16,384 tokens at most. Then the answer starts.
 - **Sampling.** At `temperature` 0, or without one, the most likely token is

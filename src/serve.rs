@@ -19,9 +19,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use omni::inkling_chat;
 use omni::chat::{self, Effort, Delta, OutputParser, ToolCall};
 use omni::config::ModelConfig;
-use omni::gguf::GgufFile;
+use omni::gguf::{GgufFile, Header};
 use omni::image::{from_data_url, Patches, Picture};
 use omni::model::{Model, Parked};
 use omni::session::Session;
@@ -137,7 +138,8 @@ pub fn serve(o: ServeOptions) -> Result<()> {
     // Claim the port first, so a busy port fails before the model loads.
     let addr = format!("{}:{}", o.host, o.port);
     let listener = TcpListener::bind(&addr).with_context(|| format!("listening on {addr} (is another program using port {}? try --port)", o.port))?;
-    let can_see = o.images.is_some();
+    // Only Qwen4 reads pictures so far.
+    let can_see = models.iter().map(|(_, p)| Ok(o.images.is_some() && Format::of(&ModelConfig::from_header(&Header::read_path(p)?)?) == Format::Qwen4)).collect::<Result<Vec<_>>>()?;
     let (jobs_tx, jobs_rx) = channel::<Job>();
     let (ready_tx, ready_rx) = channel::<Result<()>>();
     let (exp, gpu, ctx, keep, images) = (o.exp, o.gpu, o.gpu.ctx, o.keep, o.images);
@@ -188,7 +190,8 @@ struct Shared {
     max_tokens: usize,
     think: bool,
     api_key: Option<String>,
-    images: bool,
+    /// Which models read pictures.
+    images: Vec<bool>,
     jobs: std::sync::Mutex<Sender<Job>>,
 }
 
@@ -747,17 +750,16 @@ fn run_model(
     let cfg = ModelConfig::from_header(&file.header)?;
     let hot = HotList::for_model(path, file, &g);
     let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(&cfg), hot.as_ref())?;
-    if let (Some(p), Some(gpu), true) = (images, &gpu, cfg.qwen4.is_some()) {
+    let format = Format::of(&cfg);
+    if let (Some(p), Some(gpu), Format::Qwen4) = (images, &gpu, format) {
         gpu.open_eyes(p).context("opening the file for pictures (--images)")?;
     }
     let mut m = Model::new(file, exp.options())?;
     m.accel = gpu.as_deref();
     let m = m;
-    let stop = stop_tokens(&m, &tok)?;
-    let close = tok.encode("<|im_end|>\n")?;
-    let newline = tok.encode("\n")?;
+    let stop = if format == Format::Inkling { vec![tok.token_id(inkling_chat::STOP).context("the vocabulary has no token that ends an answer")?] } else { stop_tokens(&m, &tok)? };
     let call_start = tok.encode(chat::CALL_START)?;
-    let think_cut = tok.encode(chat::THINK_CUT)?;
+    let think_cut = tok.encode(format.think_cut())?;
     let (dcfg, batch) = (exp.drafts(&cfg), exp.batch());
     let new_session = || Session::new(&m, dcfg, batch);
     let fingerprint = file.fingerprint();
@@ -797,7 +799,7 @@ fn run_model(
             return Ok(After::Switch(job));
         }
         let t0 = Instant::now();
-        let r = run_job(&job, &mut slots, &mut exact, &tok, &stop, &close, &newline, &call_start, &think_cut, &new_session, g.ctx, m.cfg.qwen4.is_some());
+        let r = run_job(&job, &mut slots, &mut exact, &tok, format, &stop, &call_start, &think_cut, &new_session, g.ctx);
         match r {
             Ok(Some(f)) => {
                 let secs = t0.elapsed().as_secs_f64();
@@ -831,6 +833,81 @@ fn run_model(
                 // The client may be gone already.
                 let _ = job.events.send(Event::Error { status, kind, message: format!("{e:#}") });
             }
+        }
+    }
+}
+
+/// How a model's chats are written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Format {
+    Older,
+    Qwen4,
+    Inkling,
+}
+
+impl Format {
+    fn of(cfg: &ModelConfig) -> Self {
+        match (&cfg.qwen4, &cfg.inkling) {
+            (Some(_), _) => Self::Qwen4,
+            (_, Some(_)) => Self::Inkling,
+            _ => Self::Older,
+        }
+    }
+
+    /// Ends thinking that ran too long.
+    fn think_cut(self) -> &'static str {
+        if self == Self::Inkling { inkling_chat::THINK_CUT } else { chat::THINK_CUT }
+    }
+
+    /// What follows an answer, before the next message.
+    fn close(self, generated: &str) -> &'static str {
+        if self == Self::Inkling { inkling_chat::close(generated) } else { "<|im_end|>\n" }
+    }
+}
+
+/// Splits an answer into thinking, text and tool calls.
+enum Parser {
+    Qwen(OutputParser),
+    Inkling(inkling_chat::Parser),
+}
+
+impl Parser {
+    fn new(format: Format, think: bool) -> Self {
+        if format == Format::Inkling { Self::Inkling(Default::default()) } else { Self::Qwen(OutputParser::new(think)) }
+    }
+
+    fn push(&mut self, text: &str) -> Vec<Delta> {
+        match self {
+            Self::Qwen(p) => p.push(text),
+            Self::Inkling(p) => p.push(text),
+        }
+    }
+
+    fn is_thinking(&self) -> bool {
+        match self {
+            Self::Qwen(p) => p.is_thinking(),
+            Self::Inkling(p) => p.is_thinking(),
+        }
+    }
+
+    fn finish(&mut self, tools: Option<&[Value]>) -> (Vec<Delta>, Vec<ToolCall>) {
+        match self {
+            Self::Qwen(p) => p.finish(tools),
+            Self::Inkling(p) => p.finish(),
+        }
+    }
+
+    fn content(&self) -> &str {
+        match self {
+            Self::Qwen(p) => &p.content,
+            Self::Inkling(p) => &p.content,
+        }
+    }
+
+    fn reasoning(&self) -> &str {
+        match self {
+            Self::Qwen(p) => &p.reasoning,
+            Self::Inkling(p) => &p.reasoning,
         }
     }
 }
@@ -895,17 +972,21 @@ fn run_job<'m, 'a>(
     slots: &mut Slots<'m, 'a>,
     exact: &mut HashMap<String, String>,
     tok: &Tokenizer,
+    format: Format,
     stop: &[u32],
-    close: &[u32],
-    newline: &[u32],
     call_start: &[u32],
     think_cut: &[u32],
     new_session: &dyn Fn() -> Result<Session<'m, 'a>>,
     ctx: usize,
-    qwen4: bool,
 ) -> Result<Option<Finished>> {
     let think = job.effort != Effort::Off;
-    let prompt = if qwen4 { chat::render_qwen4(&job.messages, job.tools.as_deref(), job.effort, exact) } else { chat::render(&job.messages, job.tools.as_deref(), think, exact) }.map_err(|e| BadRequest(format!("{e:#}")))?;
+    let (messages, tools) = (&job.messages, job.tools.as_deref());
+    let prompt = match format {
+        Format::Qwen4 => chat::render_qwen4(messages, tools, job.effort, exact),
+        Format::Inkling => inkling_chat::render(messages, tools, job.effort, exact),
+        Format::Older => chat::render(messages, tools, think, exact),
+    }
+    .map_err(|e| BadRequest(format!("{e:#}")))?;
 
     if !prompt.pictures.is_empty() && !slots.accel.is_some_and(|a| a.can_see()) {
         return Err(BadRequest("this server can't read pictures; start it with --images FILE".into()).into());
@@ -939,7 +1020,7 @@ fn run_job<'m, 'a>(
         Start::Fresh => (0, 0),
     };
     // A tool block that isn't read yet is read on its own, then its state is saved.
-    let feed_step = if qwen4 { READ_STEP } else { FEED_STEP };
+    let feed_step = if format == Format::Older { FEED_STEP } else { READ_STEP };
     let encode = |text: &str| steps(tok, text, &prompt.pictures, feed_step).map_err(|e| BadRequest(format!("{e:#}")));
     let parts: Vec<Vec<Step>> = match (&start, prompt.setup_end) {
         (Start::Fresh | Start::Branch(..), Some(b)) if b > base_text => {
@@ -1038,9 +1119,9 @@ fn run_job<'m, 'a>(
 
     slot.sess.set_temperature(job.temperature);
     // After a list of tools, rounding can tip the model into another format here.
-    slot.sess.set_phrase(if qwen4 && prompt.setup_end.is_some() { call_start } else { &[] });
+    slot.sess.set_phrase(if format == Format::Qwen4 && prompt.setup_end.is_some() { call_start } else { &[] });
     let t_gen = Instant::now();
-    let mut parser = OutputParser::new(think);
+    let mut parser = Parser::new(format, think);
     let mut generated = String::new();
     let mut pending: Vec<u8> = Vec::new();
     let mut n = 0;
@@ -1073,12 +1154,12 @@ fn run_job<'m, 'a>(
             stop_fed = step.stop_fed;
             break;
         }
-        if qwen4 && parser.is_thinking() && pending.is_empty() && n >= thinking_room(max_new) && n + think_cut.len() < max_new {
+        if format != Format::Older && parser.is_thinking() && pending.is_empty() && n >= thinking_room(max_new) && n + think_cut.len() < max_new {
             slot.sess.feed(think_cut).context("ending the thinking")?;
             n += think_cut.len();
-            generated.push_str(chat::THINK_CUT);
+            generated.push_str(format.think_cut());
             eprintln!("[request: thinking ended at its limit, after {n} tokens]");
-            for d in parser.push(chat::THINK_CUT) {
+            for d in parser.push(format.think_cut()) {
                 if job.events.send(Event::Delta(d)).is_err() {
                     slots.go_back(i)?;
                     return Ok(None);
@@ -1105,13 +1186,17 @@ fn run_job<'m, 'a>(
     }
     let gen_secs = t_gen.elapsed().as_secs_f64();
 
-    // Close the turn so that the next request can continue from here. An accepted guess may have added <|im_end|>
-    // already.
-    slot.sess.feed(if stop_fed { newline } else { close }).context("closing the answer's turn")?;
-    let answer_text = format!("{}{generated}<|im_end|>\n", &prompt.text[prompt.answer_start..]);
+    // Close the turn so that the next request can continue from here. An accepted guess may have added the token that
+    // stops the answer already.
+    let close = format.close(&generated);
+    let rest = tok.encode(close)?.split_off(usize::from(stop_fed));
+    if !rest.is_empty() {
+        slot.sess.feed(&rest).context("closing the answer's turn")?;
+    }
+    let answer_text = format!("{}{generated}{close}", &prompt.text[prompt.answer_start..]);
     slot.text.push_str(&generated);
-    slot.text.push_str("<|im_end|>\n");
-    let content = parser.content.trim().to_string();
+    slot.text.push_str(close);
+    let content = parser.content().trim().to_string();
     if exact.len() >= MAX_EXACT {
         exact.clear();
     }
@@ -1133,7 +1218,7 @@ fn run_job<'m, 'a>(
     } else {
         "length"
     };
-    Ok(Some(Finished { finish_reason, content, reasoning: parser.reasoning.trim().to_string(), tool_calls, prompt_tokens, cached, completion_tokens: n }))
+    Ok(Some(Finished { finish_reason, content, reasoning: parser.reasoning().trim().to_string(), tool_calls, prompt_tokens, cached, completion_tokens: n }))
 }
 
 
@@ -1246,11 +1331,12 @@ fn handle(stream: TcpStream, sh: &Shared) -> Result<()> {
             let data: Vec<Value> = sh
                 .names
                 .iter()
-                .map(|n| {
+                .zip(&sh.images)
+                .map(|(n, images)| {
                     json!({
                         "id": n, "object": "model", "created": 0, "owned_by": "omni", "context_length": sh.ctx,
                         "supported_parameters": ["tools", "tool_choice", "reasoning", "reasoning_effort", "max_tokens", "temperature", "stream"],
-                        "architecture": { "input_modalities": if sh.images { &["text", "image"][..] } else { &["text"] }, "output_modalities": ["text"] }
+                        "architecture": { "input_modalities": if *images { &["text", "image"][..] } else { &["text"] }, "output_modalities": ["text"] }
                     })
                 })
                 .collect();

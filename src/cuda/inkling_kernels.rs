@@ -1,0 +1,463 @@
+//! The CUDA kernels of Inkling 2. They are compiled only when such a model is
+//! opened, with its sizes as constants (see `inkling::source`):
+//!
+//! H hidden size, HD values per head, NH query heads, NKV key heads, REL curves of
+//! the position bias, TAPS tokens that a convolution reads, FF width inside an
+//! expert, RANK width of the message gates.
+
+pub(super) const KERNELS: &str = r#"
+#define GROUP_OF (NH / NKV)
+// Values of a head that one lane of a warp takes.
+#define PER (HD > 32 ? HD / 32 : 1)
+#define ADDR unsigned long long
+
+__device__ __forceinline__ float half_to_float(unsigned short h) {
+    float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f;
+}
+__device__ __forceinline__ unsigned short float_to_half(float f) {
+    unsigned short h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h;
+}
+#define GT 128
+__device__ __forceinline__ float warp_max(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+    return __shfl_sync(0xffffffffu, v, 0);
+}
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    return v;
+}
+// Sum over a block of 8 warps, for all of its threads.
+__device__ __forceinline__ float block_sum(float v, float* red) {
+    v = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    v = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v += red[i];
+    __syncthreads();
+    return v;
+}
+__device__ __forceinline__ float cap(float x, float most) { return tanhf(x / most) * most; }
+__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// Weight formats: 0 = f32, 1 = NVFP4, 2 = Q5_K, 3 = Q8_0.
+// An NVFP4 code is a float with 2 exponent bits and 1 mantissa bit, and its scale one
+// with 4 and 3. Moved to the same places in an f32, only the exponent's offset is wrong.
+#define CODE_FIX 0x1p126f
+#define SCALE_FIX 0x1p120f
+__device__ __forceinline__ float e4m3(unsigned int b) {
+    return __uint_as_float(((b & 127) << 20) | ((b & 128) << 24)) * SCALE_FIX;
+}
+__device__ __forceinline__ float code4(unsigned int q) {
+    return __uint_as_float(((q & 7) << 22) | ((q & 8) << 28)) * CODE_FIX;
+}
+// Adds this lane's share of row `row` times each of n inputs to s. The caller sums over the warp.
+#define EACH(...) _Pragma("unroll") for (int t = 0; t < 4; ++t) if (t < n) { __VA_ARGS__ }
+#define FOUR(v, f) (v[0] * f.x + v[1] * f.y + v[2] * f.z + v[3] * f.w)
+template <int TY> __device__ __forceinline__ void row_dots(const unsigned char* w, int row, int cols, const float* const* x, int n, float* s) {
+    const int lane = threadIdx.x & 31;
+    if (TY == 0) {
+        const float* f = (const float*)w + (size_t)row * cols;
+        for (int c = lane; c < cols; c += 32) { const float v = f[c]; EACH(s[t] += v * x[t][c];) }
+    } else if (TY == 1) {
+        // A lane takes a word: 4 codes of the first 8 in a group of 16, and 4 of the others.
+        const int blocks = cols >> 6, word = lane & 7, at = (word >> 1) * 16 + (word & 1) * 4;
+        const unsigned char* r = w + (size_t)row * blocks * 36;
+        for (int b = lane >> 3; b < blocks; b += 4) {
+            const unsigned int* k = (const unsigned int*)(r + b * 36);
+            const unsigned int q = k[1 + word];
+            const float d = e4m3((k[0] >> (8 * (word >> 1))) & 255);
+            float lo[4], hi[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) { lo[i] = code4(q >> (8 * i)); hi[i] = code4(q >> (8 * i + 4)); }
+            EACH(const float4* f = (const float4*)(x[t] + b * 64 + at); const float4 g = f[0], h = f[2];
+                 s[t] += d * (FOUR(lo, g) + FOUR(hi, h));)
+        }
+    } else if (TY == 2) {
+        // A lane takes a word of low bits: 4 values of one sub-block, and 4 of the next.
+        const int pair = lane >> 3, word = lane & 7;
+        const unsigned char* b = w + (size_t)row * (cols >> 8) * 176;
+        for (int c = 0; c < cols; c += 256, b += 176) {
+            const float d = half_to_float(*(const unsigned short*)b), dm = half_to_float(*(const unsigned short*)(b + 2));
+            const unsigned int* k = (const unsigned int*)b;
+            const unsigned int high = k[4 + word], q = k[12 + lane];
+            float sc[2], mn[2];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int j = 2 * pair + i, sh = 8 * (j & 3);
+                const unsigned int a = (k[1] >> sh) & 255, m = (k[2] >> sh) & 255, e = (k[3] >> sh) & 255;
+                sc[i] = d * (float)(j < 4 ? a & 63 : (e & 15) | ((a >> 6) << 4));
+                mn[i] = dm * (float)(j < 4 ? m & 63 : (e >> 4) | ((m >> 6) << 4));
+            }
+            float lo[4], hi[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const unsigned int bits = (high >> (8 * i + 2 * pair)) & 3, v = q >> (8 * i);
+                lo[i] = sc[0] * (float)((v & 15) | ((bits & 1) << 4)) - mn[0];
+                hi[i] = sc[1] * (float)(((v >> 4) & 15) | ((bits & 2) << 3)) - mn[1];
+            }
+            EACH(const float4* f = (const float4*)(x[t] + c + pair * 64 + word * 4); const float4 g = f[0], h = f[8];
+                 s[t] += FOUR(lo, g) + FOUR(hi, h);)
+        }
+    } else {
+        // A lane takes 8 values: a quarter of a block of 32.
+        const int blocks = cols >> 5;
+        const unsigned char* r = w + (size_t)row * blocks * 34;
+        for (int b = lane >> 2; b < blocks; b += 8) {
+            const unsigned char* k = r + b * 34;
+            const unsigned short* q = (const unsigned short*)(k + 2 + (lane & 3) * 8);
+            const float d = half_to_float(*(const unsigned short*)k);
+            float lo[4], hi[4];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const unsigned int u = q[i], v = q[i + 2];
+                lo[2 * i] = (float)(signed char)(u & 255); lo[2 * i + 1] = (float)(signed char)(u >> 8);
+                hi[2 * i] = (float)(signed char)(v & 255); hi[2 * i + 1] = (float)(signed char)(v >> 8);
+            }
+            EACH(const float4* f = (const float4*)(x[t] + b * 32 + (lane & 3) * 8); const float4 g = f[0], h = f[1];
+                 s[t] += d * (FOUR(lo, g) + FOUR(hi, h));)
+        }
+    }
+}
+
+// dense: y = W x for n rows of x. A block takes 8 rows of W and 4 of x.
+template <int TY> __device__ __forceinline__ void dense(const unsigned char* w, const float* x, float* y, int rows, int cols, int n) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), t0 = blockIdx.y * 4, m = min(4, n - t0);
+    if (row >= rows) return;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* xs[4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) xs[t] = x + (size_t)(t0 + t) * cols;
+    row_dots<TY>(w, row, cols, xs, m, s);
+    for (int t = 0; t < m; ++t) {
+        const float v = warp_sum(s[t]);
+        if ((threadIdx.x & 31) == 0) y[(size_t)(t0 + t) * rows + row] = v;
+    }
+}
+extern "C" __global__ void dense_f32(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int n) { dense<0>(w, x, y, rows, cols, n); }
+extern "C" __global__ void dense_q8(const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int n) { dense<3>(w, x, y, rows, cols, n); }
+
+// norm_rows: RMSNorm of each row. One block per row.
+extern "C" __global__ void norm_rows(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, float eps) {
+    __shared__ float red[8];
+    const float* r = x + (size_t)blockIdx.x * H;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < H; i += 256) ss += r[i] * r[i];
+    const float inv = 1.0f / sqrtf(block_sum(ss, red) / H + eps);
+    for (int i = threadIdx.x; i < H; i += 256) y[(size_t)blockIdx.x * H + i] = r[i] * inv * w[i];
+}
+
+// mix: reads `ns` states, for each query. y holds all tokens of the first query, then of the next.
+#define MOST_STATES 8
+extern "C" __global__ void mix(const ADDR* __restrict__ states, const float* __restrict__ queries, float* __restrict__ y, int ns, int n, float eps) {
+    __shared__ float red[8];
+    const int q = blockIdx.x, t = blockIdx.y;
+    float inv[MOST_STATES], score[MOST_STATES], top = -3.4e38f, all = 0.0f;
+    for (int s = 0; s < ns; ++s) {
+        const float* x = (const float*)states[s] + (size_t)t * H;
+        float ss = 0.0f, dot = 0.0f;
+        for (int i = threadIdx.x; i < H; i += 256) { const float v = x[i]; ss += v * v; dot += v * queries[(size_t)q * H + i]; }
+        inv[s] = 1.0f / sqrtf(block_sum(ss, red) / H + eps);
+        score[s] = block_sum(dot, red) * inv[s] / sqrtf((float)H);
+        top = fmaxf(top, score[s]);
+    }
+    for (int s = 0; s < ns; ++s) { score[s] = expf(score[s] - top); all += score[s]; }
+    for (int s = 0; s < ns; ++s) inv[s] *= score[s] / all;
+    float* o = y + ((size_t)q * n + t) * H;
+    for (int i = threadIdx.x; i < H; i += 256) {
+        float v = 0.0f;
+        for (int s = 0; s < ns; ++s) v += inv[s] * ((const float*)states[s])[(size_t)t * H + i];
+        o[i] = v;
+    }
+}
+
+// message_low and message_out: mix message m into x, for each token and input (z) of the layer.
+// The first makes the RANK values that steer the mix. `forget` and `gain` are stored with a
+// row for each of these.
+struct Message { const float *x, *m, *down, *forget, *gain; float *low, *y; };
+extern "C" __global__ void message_low(const Message* __restrict__ all, float eps) {
+    __shared__ float red[8];
+    const Message& g = all[blockIdx.z];
+    const int id = threadIdx.x, lane = id & 31, r = blockIdx.x * 8 + (id >> 5), t = blockIdx.y;
+    const float *a = g.x + (size_t)t * H, *b = g.m + (size_t)t * H;
+    float sa = 0.0f, sb = 0.0f;
+    for (int i = id; i < H; i += 256) { sa += a[i] * a[i]; sb += b[i] * b[i]; }
+    const float ia = 1.0f / sqrtf(block_sum(sa, red) / H + eps), ib = 1.0f / sqrtf(block_sum(sb, red) / H + eps);
+    if (r >= RANK) return;
+    const float* d = g.down + (size_t)r * 2 * H;
+    float p = 0.0f, q = 0.0f;
+    #pragma unroll 8
+    for (int i = lane; i < H; i += 32) { p += d[i] * a[i]; q += d[H + i] * b[i]; }
+    p = warp_sum(p * ia + q * ib);
+    if (lane == 0) g.low[(size_t)t * RANK + r] = p;
+}
+extern "C" __global__ void message_out(const Message* __restrict__ all) {
+    __shared__ float low[RANK];
+    const Message& g = all[blockIdx.z];
+    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    for (int r = threadIdx.x; r < RANK; r += 256) low[r] = g.low[(size_t)t * RANK + r];
+    __syncthreads();
+    if (i >= H) return;
+    float f = 0.0f, v = 0.0f;
+    #pragma unroll 8
+    for (int r = 0; r < RANK; ++r) { f += g.forget[(size_t)r * H + i] * low[r]; v += g.gain[(size_t)r * H + i] * low[r]; }
+    g.y[(size_t)t * H + i] = (1.0f - tanhf(f)) * g.x[(size_t)t * H + i] + tanhf(v) * g.m[(size_t)t * H + i];
+}
+
+// conv: each value's convolution over the last TAPS tokens plus itself, times scale,
+// plus `add`. `own` holds weights per token for each key head, newest token first.
+// `past` holds the TAPS - 1 rows before x, and `next` gets the last ones.
+extern "C" __global__ void conv(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ past, float* __restrict__ next,
+                                const float* __restrict__ own, const float* __restrict__ add, float* __restrict__ y, int dim, int n, float scale) {
+    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    if (i >= dim) return;
+    const int keep = TAPS - 1;
+    #define ROW(p) ((p) < keep ? past[(size_t)(p) * dim + i] : x[(size_t)((p) - keep) * dim + i])
+    float s = x[(size_t)t * dim + i];
+    #pragma unroll
+    for (int tap = 0; tap < TAPS; ++tap) {
+        float v = w[i * TAPS + tap];
+        if (own) v += own[(size_t)t * NKV * TAPS + i / HD * TAPS + TAPS - 1 - tap];
+        s += v * ROW(t + tap);
+    }
+    s *= scale;
+    y[(size_t)t * dim + i] = add ? s + add[(size_t)t * dim + i] : s;
+    if (t == 0) for (int p = 0; p < keep; ++p) next[(size_t)p * dim + i] = ROW(n + p);
+}
+
+// kv_put: shortens each key (z = 0) or gives each value (z = 1) length 1 per
+// value, and stores them as 16-bit numbers. One block per head and token.
+extern "C" __global__ void kv_put(const float* __restrict__ k, const float* __restrict__ v, unsigned short* __restrict__ ks, unsigned short* __restrict__ vs,
+                                  int pos0, int room, float most, float eps) {
+    __shared__ float red[8];
+    const int h = blockIdx.x, t = blockIdx.y;
+    const float* x = (blockIdx.z ? v : k) + ((size_t)t * NKV + h) * HD;
+    unsigned short* o = (blockIdx.z ? vs : ks) + ((size_t)((pos0 + t) % room) * NKV + h) * HD;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < HD; i += 256) ss += x[i] * x[i];
+    ss = block_sum(ss, red);
+    const float f = blockIdx.z ? 1.0f / sqrtf(ss / HD + eps) : fminf(most / (sqrtf(ss) + 1e-6f), 1.0f);
+    for (int i = threadIdx.x; i < HD; i += 256) o[i] = float_to_half(x[i] * f);
+}
+
+// heads: scales, shortens and lengthens queries (z = 0) and position vectors (z = 1) in place.
+extern "C" __global__ void heads(float* __restrict__ q, const float* __restrict__ qs, float* __restrict__ rel, const float* __restrict__ rs,
+                                 int pos0, float q_most, float rel_most, float alpha, float floor) {
+    __shared__ float red[8];
+    const int h = blockIdx.x, t = blockIdx.y, size = blockIdx.z ? REL : HD;
+    float* x = (blockIdx.z ? rel : q) + ((size_t)t * NH + h) * size;
+    const float* s = (blockIdx.z ? rs : qs) + (size_t)h * size;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < size; i += 256) { const float v = x[i] * s[i]; ss += v * v; }
+    float f = fminf((blockIdx.z ? rel_most : q_most) / (sqrtf(block_sum(ss, red)) + 1e-6f), 1.0f);
+    f *= 1.0f + alpha * logf(fmaxf((float)(pos0 + t + 1) / floor, 1.0f));
+    for (int i = threadIdx.x; i < size; i += 256) x[i] *= s[i] * f;
+}
+
+// attend: one range of positions for the query heads that share a key head. Leaves
+// each head's sum of values weighted by exp(score - top), then top and the sum of the weights.
+extern "C" __global__ void attend(const float* __restrict__ q, const float* __restrict__ rel, const float* __restrict__ curves,
+                                  const unsigned short* __restrict__ ks, const unsigned short* __restrict__ vs,
+                                  float* __restrict__ parts, float* __restrict__ tops,
+                                  int pos0, int n, int room, int window, int extent, int splits) {
+    __shared__ float so[8][GROUP_OF][HD], sm[8][GROUP_OF][2];
+    const int kh = blockIdx.x, t = blockIdx.y, z = blockIdx.z, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int pos = pos0 + t, first = window ? max(0, pos + 1 - window) : 0, per = (pos + 1 - first + splits - 1) / splits;
+    const int from = first + z * per, to = min(pos + 1, from + per);
+    const bool in = lane * PER < HD;
+    float qv[GROUP_OF][PER], rv[GROUP_OF], acc[GROUP_OF][PER], top[GROUP_OF], sum[GROUP_OF];
+    #pragma unroll
+    for (int g = 0; g < GROUP_OF; ++g) {
+        const size_t h = (size_t)t * NH + kh * GROUP_OF + g;
+        #pragma unroll
+        for (int j = 0; j < PER; ++j) { qv[g][j] = in ? q[h * HD + lane * PER + j] : 0.0f; acc[g][j] = 0.0f; }
+        rv[g] = lane < REL ? rel[h * REL + lane] : 0.0f;
+        top[g] = -3.4e38f; sum[g] = 0.0f;
+    }
+    const float scale = 1.0f / sqrtf((float)HD);
+    for (int p = from + warp; p < to; p += 8) {
+        const size_t at = ((size_t)(p % room) * NKV + kh) * HD + lane * PER;
+        float k[PER], v[PER];
+        #pragma unroll
+        for (int j = 0; j < PER; ++j) { k[j] = in ? half_to_float(ks[at + j]) : 0.0f; v[j] = in ? half_to_float(vs[at + j]) : 0.0f; }
+        const float c = lane < REL && pos - p < extent ? curves[(size_t)(pos - p) * REL + lane] : 0.0f;
+        #pragma unroll
+        for (int g = 0; g < GROUP_OF; ++g) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < PER; ++j) s += k[j] * qv[g][j];
+            s = warp_sum(s * scale + rv[g] * c);
+            s = __shfl_sync(0xffffffffu, s, 0);
+            if (s > top[g]) {
+                const float f = expf(top[g] - s);
+                sum[g] *= f; top[g] = s;
+                #pragma unroll
+                for (int j = 0; j < PER; ++j) acc[g][j] *= f;
+            }
+            const float e = expf(s - top[g]);
+            sum[g] += e;
+            #pragma unroll
+            for (int j = 0; j < PER; ++j) acc[g][j] += e * v[j];
+        }
+    }
+    #pragma unroll
+    for (int g = 0; g < GROUP_OF; ++g) {
+        if (in)
+            #pragma unroll
+            for (int j = 0; j < PER; ++j) so[warp][g][lane * PER + j] = acc[g][j];
+        if (lane == 0) { sm[warp][g][0] = top[g]; sm[warp][g][1] = sum[g]; }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int g = 0; g < GROUP_OF; ++g) {
+        const size_t h = ((size_t)z * n + t) * NH + kh * GROUP_OF + g;
+        float m = -3.4e38f, all = 0.0f, f[8];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w][g][0]);
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) { f[w] = expf(sm[w][g][0] - m); all += f[w] * sm[w][g][1]; }
+        for (int i = threadIdx.x; i < HD; i += 256) {
+            float o = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) o += f[w] * so[w][g][i];
+            parts[h * HD + i] = o;
+        }
+        if (threadIdx.x == 0) { tops[h * 2] = m; tops[h * 2 + 1] = all; }
+    }
+}
+// attn_join: adds up the ranges. The sink takes a share of the attention and adds nothing.
+extern "C" __global__ void attn_join(const float* __restrict__ parts, const float* __restrict__ tops, const float* __restrict__ sink,
+                                     const float* __restrict__ gate, float* __restrict__ out, int n, int splits) {
+    const size_t h = (size_t)blockIdx.y * NH + blockIdx.x, step = (size_t)n * NH;
+    float m = sink[h];
+    for (int z = 0; z < splits; ++z) m = fmaxf(m, tops[(z * step + h) * 2]);
+    float all = expf(sink[h] - m);
+    for (int z = 0; z < splits; ++z) all += expf(tops[(z * step + h) * 2] - m) * tops[(z * step + h) * 2 + 1];
+    for (int i = threadIdx.x; i < HD; i += 256) {
+        float o = 0.0f;
+        for (int z = 0; z < splits; ++z) o += expf(tops[(z * step + h) * 2] - m) * parts[(z * step + h) * HD + i];
+        out[h * HD + i] = o / all * sigmoid(gate[h * HD + i]);
+    }
+}
+
+// An expert's work for up to 4 tokens.
+struct Job {
+    ADDR gate_up, down;
+    float gate_up_scale, down_scale;
+    int token[4];
+    float weight[4];
+    int n, pad;
+};
+// expert_up: both halves of the first matrix, joined. A warp takes the same row of both.
+template <int TY> __device__ __forceinline__ void expert_up(const Job& j, const float* h, float* mid, float gate_cap, float up_cap) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= FF) return;
+    float g[4] = {0.0f, 0.0f, 0.0f, 0.0f}, u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* xs[4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) xs[t] = h + (size_t)j.token[t] * H;
+    row_dots<TY>((const unsigned char*)j.gate_up, row, H, xs, j.n, g);
+    row_dots<TY>((const unsigned char*)j.gate_up, FF + row, H, xs, j.n, u);
+    for (int t = 0; t < j.n; ++t) {
+        const float a = warp_sum(g[t]) * j.gate_up_scale, b = warp_sum(u[t]) * j.gate_up_scale;
+        if ((threadIdx.x & 31) == 0) mid[((size_t)blockIdx.y * 4 + t) * FF + row] = cap(a, gate_cap) * sigmoid(a) * cap(b, up_cap);
+    }
+}
+template <int TY> __device__ __forceinline__ void expert_down(const Job& j, const float* mid, float* y) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= H) return;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* xs[4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) xs[t] = mid + ((size_t)blockIdx.y * 4 + t) * FF;
+    row_dots<TY>((const unsigned char*)j.down, row, FF, xs, j.n, s);
+    for (int t = 0; t < j.n; ++t) {
+        const float v = warp_sum(s[t]) * j.down_scale * j.weight[t];
+        if ((threadIdx.x & 31) == 0) y[((size_t)blockIdx.y * 4 + t) * H + row] = v;
+    }
+}
+#define EXPERT(name, TY) \
+    extern "C" __global__ void up_##name(const Job* __restrict__ jobs, const float* __restrict__ h, float* __restrict__ mid, float gate_cap, float up_cap) { expert_up<TY>(jobs[blockIdx.y], h, mid, gate_cap, up_cap); } \
+    extern "C" __global__ void down_##name(const Job* __restrict__ jobs, const float* __restrict__ mid, float* __restrict__ y) { expert_down<TY>(jobs[blockIdx.y], mid, y); }
+EXPERT(f32, 0)
+EXPERT(nvfp4, 1)
+EXPERT(q5k, 2)
+EXPERT(q8, 3)
+// expert_act: joins both halves of an expert's first matrix, for rows that gemm16 made.
+extern "C" __global__ void expert_act(const float* __restrict__ both, const float* __restrict__ scale, float* __restrict__ mid, float gate_cap, float up_cap) {
+    const int i = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
+    if (i >= FF) return;
+    const float* b = both + (size_t)r * 2 * FF;
+    const float g = b[i] * scale[r], u = b[FF + i] * scale[r];
+    mid[(size_t)r * FF + i] = cap(g, gate_cap) * sigmoid(g) * cap(u, up_cap);
+}
+// gather: adds rows order[start[t]..start[t + 1]] of y to row t of out, times their weights if there are any.
+extern "C" __global__ void gather(const float* __restrict__ y, const int* __restrict__ order, const int* __restrict__ start, float* __restrict__ out, const float* __restrict__ weight) {
+    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    if (i >= H) return;
+    float s = 0.0f;
+    for (int k = start[t]; k < start[t + 1]; ++k) s += y[(size_t)order[k] * H + i] * (weight ? weight[order[k]] : 1.0f);
+    out[(size_t)t * H + i] += s;
+}
+extern "C" __global__ void add_to(const float* __restrict__ x, float* __restrict__ y, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}
+extern "C" __global__ void soft_cap(float* __restrict__ y, int n, float most) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) y[i] = cap(y[i], most);
+}
+"#;
+
+/// Decoders for `gemm16`, which come after it.
+pub(super) const DECODERS: &str = r#"
+// NVFP4: a code has the bits of a 16-bit float, but for the exponent's offset. Its product
+// with the scale has 6 bits at most, so nothing is rounded. Stored weights go up to
+// 6 * 448, too much for UP: they are multiplied by 16, and the caller makes up for it.
+template <> struct Raw<5> { unsigned int v[2], scale; };
+__device__ __forceinline__ void load16(const unsigned char* w, int row, int cols, int c, Raw<5>& r) {
+    const unsigned int* b = (const unsigned int*)(w + ((size_t)row * (cols >> 6) + (c >> 6)) * 36);
+    const int g = (c & 63) >> 4;
+    r.scale = (b[0] >> (8 * g)) & 255;
+    r.v[0] = b[1 + 2 * g]; r.v[1] = b[2 + 2 * g];
+}
+__device__ __forceinline__ void weights16(const Raw<5>& r, const unsigned char* w, int row, int cols, int c, unsigned int* out) {
+    const unsigned int d = twice(e4m3(r.scale) * 16.0f), fix = 0x74007400u;  // 2^14
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const unsigned int u = r.v[(i & 3) >> 1] >> (16 * (i & 1) + (i & 4));
+        unsigned int v = ((u & 7u) << 9) | ((u & 8u) << 12) | ((u & 0x700u) << 17) | ((u & 0x800u) << 20);
+        asm("mul.f16x2 %0, %0, %1;" : "+r"(v) : "r"(fix));
+        asm("mul.f16x2 %0, %0, %1;" : "+r"(v) : "r"(d));
+        out[i] = v;
+    }
+}
+template <> struct Raw<6> { uint4 head, low, high; };
+__device__ __forceinline__ void load16(const unsigned char* w, int row, int cols, int c, Raw<6>& r) {
+    const unsigned char* b = w + ((size_t)row * (cols >> 8) + (c >> 8)) * 176;
+    r.head = *(const uint4*)b;
+    r.high = *(const uint4*)(b + 16 + (c & 31));
+    r.low = *(const uint4*)(b + 48 + 32 * ((c & 255) >> 6) + (c & 31));
+}
+__device__ __forceinline__ void weights16(const Raw<6>& r, const unsigned char* w, int row, int cols, int c, unsigned int* out) {
+    const int j = (c & 255) >> 5, sh = 8 * (j & 3);
+    const unsigned int a = r.head.y >> sh, b = r.head.z >> sh, e = r.head.w >> sh;
+    const int s = j < 4 ? a & 63u : (e & 15u) | (((a >> 6) & 3u) << 4);
+    const int m = j < 4 ? b & 63u : ((e >> 4) & 15u) | (((b >> 6) & 3u) << 4);
+    const float d = half_to_float((unsigned short)(r.head.x & 0xffff)) * s * UP;
+    const float low = half_to_float((unsigned short)(r.head.x >> 16)) * m * UP;
+    const unsigned int q[4] = {r.low.x, r.low.y, r.low.z, r.low.w}, h[4] = {r.high.x, r.high.y, r.high.z, r.high.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned int u = q[i] >> (4 * (j & 1)), v = h[i] >> j;
+        #define W5(at) (d * (float)(((u >> (at)) & 15u) | (((v >> (at)) & 1u) << 4)) - low)
+        out[2 * i] = half2(W5(0), W5(8));
+        out[2 * i + 1] = half2(W5(16), W5(24));
+        #undef W5
+    }
+}
+extern "C" __global__ void gemm16_nvfp4(const Tile16* __restrict__ tiles) { gemm16<5>(tiles[blockIdx.x]); }
+extern "C" __global__ void gemm16_q5k(const Tile16* __restrict__ tiles) { gemm16<6>(tiles[blockIdx.x]); }
+"#;

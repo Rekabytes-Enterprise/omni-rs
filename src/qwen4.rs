@@ -281,8 +281,21 @@ pub struct Tensors<'a> {
 /// Checks that every tensor the model needs is there, with the right shape and
 /// a format whose size is known. Reports all problems at once.
 pub fn check_tensors<'a>(h: &'a Header, cfg: &ModelConfig, q: &Qwen4Config) -> Result<Tensors<'a>> {
+    let (mut needs, mut problems) = (needs(cfg, q), vec![]);
+    if let Some(g) = &q.ngram {
+        let name = "per_layer_token_embd.weight";
+        match h.tensor(name).map(|t| t.rows()) {
+            Some(rows) if rows < g.min_rows() => problems.push(format!("{name} has {rows} rows, but the hashes reach row {}", g.min_rows())),
+            rows => needs.push(Need { names: vec![name.into()], dims: vec![vec![g.row_dim as u64, rows.unwrap_or(0)]], place: Place::Disk }),
+        }
+    }
+    check_needs(h, needs, problems)
+}
+
+/// Finds the tensors in `needs`. `problems` are ones the caller already knows.
+pub(crate) fn check_needs<'a>(h: &'a Header, needs: Vec<Need>, mut problems: Vec<String>) -> Result<Tensors<'a>> {
     let by_name: std::collections::HashMap<&str, &TensorInfo> = h.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
-    let (mut placed, mut used, mut problems) = (Vec::new(), HashSet::new(), Vec::new());
+    let (mut placed, mut used) = (Vec::new(), HashSet::new());
     let mut take = |name: &str, dims: &[u64], place: Place, problems: &mut Vec<String>| {
         let Some(&t) = by_name.get(name) else { return problems.push(format!("{name} is missing")) };
         used.insert(t.name.as_str());
@@ -294,19 +307,12 @@ pub fn check_tensors<'a>(h: &'a Header, cfg: &ModelConfig, q: &Qwen4Config) -> R
             placed.push((place, t));
         }
     };
-    for n in needs(cfg, q) {
+    for n in needs {
         // The merged tensor alone, or its separate halves.
         let halves = n.names.len() > 1 && !by_name.contains_key(n.names[0].as_str()) && by_name.contains_key(n.names[1].as_str());
         let range = if halves { 1..n.names.len() } else { 0..1 };
         for i in range {
             take(&n.names[i], &n.dims[i], n.place, &mut problems);
-        }
-    }
-    if let Some(g) = &q.ngram {
-        let name = "per_layer_token_embd.weight";
-        match by_name.get(name).map(|t| t.rows()) {
-            Some(rows) if rows < g.min_rows() => problems.push(format!("{name} has {rows} rows, but the hashes reach row {}", g.min_rows())),
-            rows => take(name, &[g.row_dim as u64, rows.unwrap_or(0)], Place::Disk, &mut problems),
         }
     }
     if !problems.is_empty() {

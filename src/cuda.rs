@@ -16,6 +16,9 @@ use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::Accel;
 
+mod blocks;
+mod gemm16;
+pub mod inkling;
 pub mod qwen4;
 mod split;
 
@@ -1282,7 +1285,7 @@ pub struct Gpu {
 }
 
 fn kernel_source() -> String {
-    format!("{KERNELS}{}{}", qwen4::KERNELS, qwen4::EYE_KERNELS)
+    format!("{KERNELS}{}{}{}{}", qwen4::KERNELS[0], gemm16::KERNELS, qwen4::KERNELS[1], qwen4::EYE_KERNELS)
 }
 
 fn cuda_err<E: std::fmt::Debug>(what: impl std::fmt::Display) -> impl FnOnce(E) -> anyhow::Error {
