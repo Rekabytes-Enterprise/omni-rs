@@ -9,7 +9,8 @@ use omni::gguf::{GgufFile, Header};
 use omni::q8::Kernel;
 use omni::model::{Accel, HeadMap, Model, MtpHidden, MtpOrder, Options, QLayout, State};
 #[cfg(feature = "cuda")]
-use omni::cuda::qwen4::Qwen4Gpu;
+use omni::cuda::{inkling::InklingGpu, qwen4::Qwen4Gpu};
+use omni::inkling_reference::InklingReference;
 use omni::reference::{Reference, Rows};
 use omni::session::{DraftConfig, Session};
 use omni::settings;
@@ -387,11 +388,15 @@ impl ExpArgs {
 
     fn drafts(self, cfg: &ModelConfig) -> DraftConfig {
         let (depth, min) = self.mtp_defaults(cfg.is_moe());
-        DraftConfig { mtp: self.mtp, mtp_min: min, mtp_depth: depth, mtp_min_p: self.mtp_min_p, lookup: self.lookup(cfg), lookup_min: self.lookup_min }
+        DraftConfig { mtp: self.mtp && cfg.inkling.is_none(), mtp_min: min, mtp_depth: depth, mtp_min_p: self.mtp_min_p, lookup: self.lookup(cfg), lookup_min: self.lookup_min }
     }
 
     /// --lookup, with the default for this kind of model.
     fn lookup(&self, cfg: &ModelConfig) -> usize {
+        // Inkling can't take tokens back.
+        if cfg.inkling.is_some() {
+            return 0;
+        }
         self.lookup.unwrap_or(if cfg.qwen4.is_some() && self.mtp { settings::MOST_COPY } else { 0 })
     }
 
@@ -467,6 +472,7 @@ fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Chat { model, max_tokens, think, exp, gpu, cpu } => {
             setup_cpu(&cpu)?;
+            is_qwen4(&model)?;
             chat(&model, max_tokens, think, exp, gpu)
         }
         Cmd::Serve { models, host, port, name, max_tokens, think, api_key, chats, park_gb, images, exp, gpu, cpu } => {
@@ -485,6 +491,15 @@ fn run(cmd: Cmd) -> Result<()> {
                 return compare_qwen4(&model, &text, batch);
             }
             let file = GgufFile::open(&model)?;
+            if ModelConfig::from_header(&file.header)?.inkling.is_some() {
+                let m = InklingReference::new(&file)?;
+                let mut st = m.state();
+                let run = |ids: &[u32], all: bool| {
+                    let h = m.forward(&mut st, ids, |_, _| {})?;
+                    m.logits(&if all { h } else { h.last() })
+                };
+                return predict(&file, &m.cfg, run, &text, Predict { top: n, max_tokens, batch, score, limit: usize::MAX });
+            }
             let m = Reference::new(&file)?;
             let mut st = m.state();
             let run = |ids: &[u32], all: bool| {
@@ -518,6 +533,13 @@ fn inspect(h: &Header, tensors: bool) -> Result<()> {
     if let Some(q) = &cfg.qwen4 {
         let t = check_tensors(h, &cfg, q)?;
         println!("tensor check: all {} tensors Qwen4 needs are there with the right shapes", t.placed.len());
+        if !t.unknown.is_empty() {
+            println!("  {} tensors are not known to Omni and would be ignored: {}", t.unknown.len(), t.unknown.join(", "));
+        }
+    }
+    if let Some(c) = &cfg.inkling {
+        let t = omni::inkling::check_tensors(h, &cfg, c)?;
+        println!("tensor check: all {} tensors Inkling 2 needs are there with the right shapes", t.placed.len());
         if !t.unknown.is_empty() {
             println!("  {} tensors are not known to Omni and would be ignored: {}", t.unknown.len(), t.unknown.join(", "));
         }
@@ -959,8 +981,11 @@ fn compare_qwen4(_: &std::path::Path, _: &str, _: usize) -> Result<()> {
     anyhow::bail!("this build has no CUDA support; rebuild with `cargo build --release --features cuda`")
 }
 
+/// Refuses Inkling, whose chats only the server can write so far.
 fn is_qwen4(path: &std::path::Path) -> Result<bool> {
-    Ok(ModelConfig::from_header(&Header::read_path(path)?)?.qwen4.is_some())
+    let cfg = ModelConfig::from_header(&Header::read_path(path)?)?;
+    anyhow::ensure!(cfg.inkling.is_none(), "this command doesn't run Inkling yet; use `omni serve`");
+    Ok(cfg.qwen4.is_some())
 }
 
 fn top(path: &std::path::Path, text: &str, n: usize, exp: ExpArgs, g: GpuArgs) -> Result<()> {
@@ -1181,6 +1206,21 @@ fn setup_gpu(path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, mtp: b
         }
         return Ok(Some(Box::new(m)));
     }
+    if cfg.inkling.is_some() {
+        anyhow::ensure!(g.gpu, "this model needs --gpu here; `omni reference` runs it on the CPU");
+        let t0 = Instant::now();
+        let context = g.ctx.min(cfg.context_length);
+        let m = InklingGpu::new(file, omni::cuda::inkling::Options { vram: (g.vram_gb * 1e9) as u64, context, pin: (g.stream_gb.max(0.0) * 1e9) as u64, profile: false })?;
+        let m = omni::cuda::inkling::Hosted::new(m);
+        if let Some(h) = hot.filter(|h| h.path.exists()) {
+            match m.load_hot(&h.path, h.fingerprint) {
+                Ok(n) => eprintln!("[expert cache: preloaded {n} experts that were hot last time]"),
+                Err(e) => eprintln!("[expert cache: not preloading ({e:#}); starting empty]"),
+            }
+        }
+        eprintln!("[Inkling 2 on the GPU, up to {context} tokens; ready in {:.1} s; {}]", t0.elapsed().as_secs_f64(), m.report().unwrap_or_default());
+        return Ok(Some(Box::new(m)));
+    }
     if !g.gpu {
         return Ok(None);
     }
@@ -1258,7 +1298,7 @@ fn setup_gpu(path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, mtp: b
 
 #[cfg(not(feature = "cuda"))]
 fn setup_gpu(_path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, _mtp: bool, _max_drafts: usize, _hot: Option<&HotList>) -> Result<Option<Box<dyn Accel>>> {
-    anyhow::ensure!(g.gpu || ModelConfig::from_header(&file.header)?.qwen4.is_none(), "Qwen4 needs --gpu here; `omni reference` runs it on the CPU");
+    anyhow::ensure!(g.gpu || !ModelConfig::from_header(&file.header)?.on_device(), "this model needs --gpu here; `omni reference` runs it on the CPU");
     if g.gpu {
         anyhow::bail!("this build has no CUDA support; rebuild with `cargo build --release --features cuda`");
     }

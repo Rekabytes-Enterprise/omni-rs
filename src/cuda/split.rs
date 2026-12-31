@@ -58,7 +58,7 @@ pub(super) struct Split {
 
 /// How many experts to copy to the GPU, given the tokens that use each expert
 /// that can be copied (most first) and those of all missed experts together.
-fn how_many(users: &[usize], all: usize, cpu_ms: f32, copy_ms: f32) -> usize {
+pub(super) fn how_many(users: &[usize], all: usize, cpu_ms: f32, copy_ms: f32) -> usize {
     let mut left = all;
     let mut best = (0, all as f32 * cpu_ms);
     for (i, u) in users.iter().take(MOST).enumerate() {

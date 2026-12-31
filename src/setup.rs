@@ -1,6 +1,6 @@
 //! `omni setup` and `omni start`, for people who don't want to know Omni's options.
 //!
-//! `setup` checks the PC, downloads the model, tests it and adds Omni to coding tools. `start` picks the options of
+//! `setup` checks the PC, downloads the models that the user picks, tests them and adds Omni to coding tools. `start` picks the options of
 //! `omni serve` for this PC.
 
 use std::io::{IsTerminal, Write};
@@ -9,14 +9,85 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
-use omni::settings::{BEST_RAM_GB, DRIVER, FULL_VRAM_GB, LEAST_RAM_GB, LEAST_VRAM_GB, LONGEST_ANSWER, LONGEST_TEXT, MODEL_NAME, PORT, SMALL_CARD_TEXT};
+use omni::settings::{BEST_RAM_GB, DRIVER, FULL_VRAM_GB, INKLING_NAME, LEAST_RAM_GB, LEAST_VRAM_GB, LONGEST_ANSWER, LONGEST_TEXT, MODEL_NAME, PORT, SMALL_CARD_TEXT};
 use serde_json::{json, Value};
 
 use crate::protect::{self, Power, ProtectArgs};
 
-const FOLDER: &str = "qwen4-35b-a3b";
-/// A fixed version of the files, so that the sums below stay right.
-const SOURCE: &str = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06";
+/// A model that `setup` can download.
+struct Kit {
+    /// What apps call it.
+    name: &'static str,
+    title: &'static str,
+    folder: &'static str,
+    /// Its folder's key in `config.json`.
+    key: &'static str,
+    /// A fixed version of the files, so that their sums stay right.
+    source: &'static str,
+    /// The first one is the file that `omni serve` opens.
+    parts: &'static [Part],
+    /// The one of them that reads pictures.
+    images: Option<&'static str>,
+}
+
+/// The first one is loaded first.
+const KITS: [Kit; 2] = [
+    Kit {
+        name: MODEL_NAME,
+        title: "Qwen4-35B-A3B",
+        folder: "qwen4-35b-a3b",
+        key: "models",
+        source: "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06",
+        parts: &QWEN4,
+        images: Some(IMAGES),
+    },
+    Kit {
+        name: INKLING_NAME,
+        title: "Inkling 2 Mini",
+        folder: "inkling-2-mini",
+        key: "inkling",
+        source: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1",
+        parts: &INKLING,
+        images: None,
+    },
+];
+
+impl Kit {
+    fn bytes(&self) -> u64 {
+        self.parts.iter().map(|p| p.bytes).sum()
+    }
+
+    fn is_in(&self, dir: &Path) -> bool {
+        self.parts.iter().all(|p| size(&dir.join(p.name)) == p.bytes)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+enum Choice {
+    Qwen4,
+    Inkling,
+    Both,
+}
+
+impl Choice {
+    fn kits(self) -> Vec<&'static Kit> {
+        let all: Vec<&'static Kit> = KITS.iter().collect();
+        match self {
+            Self::Qwen4 => all[..1].to_vec(),
+            Self::Inkling => all[1..].to_vec(),
+            Self::Both => all,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "" | "1" => Some(Self::Qwen4),
+            "2" => Some(Self::Inkling),
+            "3" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
 
 struct Part {
     name: &'static str,
@@ -24,8 +95,7 @@ struct Part {
     sha256: &'static str,
 }
 
-/// The first one is the file that `omni serve` opens.
-const PARTS: [Part; 5] = [
+const QWEN4: [Part; 5] = [
     Part { name: "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", bytes: 10_948_032, sha256: "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c" },
     Part { name: "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf", bytes: 27_989_660_224, sha256: "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634" },
     Part { name: "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf", bytes: 4_897_230_240, sha256: "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7" },
@@ -34,11 +104,16 @@ const PARTS: [Part; 5] = [
 ];
 const IMAGES: &str = "mmproj-Qwen4-35B-A3B-Q8_0.gguf";
 
+const INKLING: [Part; 1] = [Part { name: "Inkling-2-Mini-UD-Q4_K_M.gguf", bytes: 16_610_544_608, sha256: "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae" }];
+
 /// Disk space to leave free, for saved chats.
 const SPARE_DISK: u64 = 5_000_000_000;
 
 #[derive(clap::Args)]
 pub struct SetupArgs {
+    /// The model to install, instead of the question. With --yes, it is Qwen4 when this isn't given.
+    #[arg(long, value_enum)]
+    model: Option<Choice>,
     /// Folder for the model files. Files that are already there aren't downloaded again.
     #[arg(long, value_name = "FOLDER")]
     dir: Option<PathBuf>,
@@ -144,14 +219,25 @@ fn note() -> Result<PathBuf> {
     Ok(omni_dir()?.join("config.json"))
 }
 
-fn model_dir() -> Result<PathBuf> {
-    if let Ok(text) = std::fs::read_to_string(note()?) {
-        let v: Value = serde_json::from_str(&text).with_context(|| format!("reading {}", note().unwrap_or_default().display()))?;
-        if let Some(d) = v["models"].as_str() {
-            return Ok(d.into());
-        }
+/// What `note` holds.
+fn noted() -> Result<Value> {
+    match std::fs::read_to_string(note()?) {
+        Ok(text) => serde_json::from_str(&text).with_context(|| format!("reading {}", note().unwrap_or_default().display())),
+        Err(_) => Ok(json!({})),
     }
-    Ok(omni_dir()?.join("models").join(FOLDER))
+}
+
+fn model_dir(k: &Kit) -> Result<PathBuf> {
+    match noted()?[k.key].as_str() {
+        Some(d) => Ok(d.into()),
+        None => Ok(omni_dir()?.join("models").join(k.folder)),
+    }
+}
+
+/// The models on this PC, with their folders.
+fn installed() -> Result<Vec<(&'static Kit, PathBuf)>> {
+    let all = KITS.iter().map(|k| Ok((k, model_dir(k)?))).collect::<Result<Vec<_>>>()?;
+    Ok(all.into_iter().filter(|(k, d)| k.is_in(d)).collect())
 }
 
 fn write_json(path: &Path, v: &Value) -> Result<()> {
@@ -177,6 +263,27 @@ fn ask(question: &str, yes: bool) -> Result<bool> {
     Ok(read > 0 && matches!(s.trim().to_lowercase().as_str(), "" | "y" | "yes"))
 }
 
+/// Asks which models to install.
+fn choose() -> Result<Choice> {
+    ensure!(std::io::stdin().is_terminal(), "`omni setup` asks questions. Run it in a terminal, or add --yes.");
+    println!("Which model do you want?\n");
+    for (i, k) in KITS.iter().enumerate() {
+        let note = if k.is_in(&model_dir(k)?) { "installed" } else { "" };
+        println!("  {}  {:<16}{:>8}  {note}", i + 1, k.title, gb(k.bytes()));
+    }
+    println!("  3  {:<16}{:>8}\n", "Both", gb(KITS.iter().map(Kit::bytes).sum()));
+    loop {
+        print!("Type 1, 2 or 3 [1] ");
+        std::io::stdout().flush()?;
+        let mut s = String::new();
+        ensure!(std::io::stdin().read_line(&mut s)? > 0, "No model was chosen.");
+        if let Some(c) = Choice::parse(&s) {
+            println!();
+            return Ok(c);
+        }
+    }
+}
+
 fn size(p: &Path) -> u64 {
     std::fs::metadata(p).map_or(0, |m| m.len())
 }
@@ -186,8 +293,8 @@ fn partial(dir: &Path, p: &Part) -> PathBuf {
 }
 
 /// Bytes that are still to come.
-fn missing(dir: &Path) -> u64 {
-    PARTS.iter().filter(|p| size(&dir.join(p.name)) != p.bytes).map(|p| p.bytes.saturating_sub(size(&partial(dir, p)))).sum()
+fn missing(k: &Kit, dir: &Path) -> u64 {
+    k.parts.iter().filter(|p| size(&dir.join(p.name)) != p.bytes).map(|p| p.bytes.saturating_sub(size(&partial(dir, p)))).sum()
 }
 
 fn is_right(path: &Path, p: &Part) -> Result<bool> {
@@ -197,7 +304,7 @@ fn is_right(path: &Path, p: &Part) -> Result<bool> {
     Ok(String::from_utf8_lossy(&out.stdout).trim_start_matches('\\').starts_with(p.sha256))
 }
 
-fn download(dir: &Path, p: &Part) -> Result<()> {
+fn download(dir: &Path, k: &Kit, p: &Part) -> Result<()> {
     let part = partial(dir, p);
     for attempt in 0.. {
         if size(&part) >= p.bytes {
@@ -207,7 +314,7 @@ fn download(dir: &Path, p: &Part) -> Result<()> {
         let ok = Command::new("curl")
             .args(["--fail", "--location", "--progress-bar", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--continue-at", "-", "--output"])
             .arg(&part)
-            .arg(format!("{SOURCE}/{}", p.name))
+            .arg(format!("{}/{}", k.source, p.name))
             .status()
             .context("running curl")?
             .success();
@@ -235,41 +342,58 @@ pub fn setup(a: SetupArgs) -> Result<()> {
     println!("RAM    {} GB", sold_ram(ram));
     let sizes = sizes(&card, ram)?;
 
-    let dir = match a.dir {
-        Some(d) => std::path::absolute(d)?,
-        None => model_dir()?,
-    };
-    std::fs::create_dir_all(&dir).with_context(|| format!("making the folder {}", dir.display()))?;
-    let (missing, free) = (missing(&dir), free_disk(&dir)?);
-    println!("Disk   {} free in {}", gb(free), dir.display());
-    if missing > 0 {
-        ensure!(free >= missing + SPARE_DISK, "The model needs {}, plus 5 GB for chats. Free some space, or use another disk: omni setup --dir FOLDER", gb(missing));
-    }
     println!();
     for w in &sizes.warnings {
         println!("Note: {w}\n");
     }
-    if missing > 0 && !ask(&format!("Download Qwen4-35B-A3B ({})?", gb(missing)), a.yes)? {
+
+    let choice = match a.model {
+        Some(c) => c,
+        None if a.yes => Choice::Qwen4,
+        None => choose()?,
+    };
+    let given = a.dir.map(std::path::absolute).transpose()?;
+    let kits = choice.kits().into_iter().map(|k| Ok((k, given.clone().map_or_else(|| model_dir(k), Ok)?))).collect::<Result<Vec<_>>>()?;
+    let mut needs = 0;
+    for (k, dir) in &kits {
+        std::fs::create_dir_all(dir).with_context(|| format!("making the folder {}", dir.display()))?;
+        let (more, free) = (missing(k, dir), free_disk(dir)?);
+        needs += more;
+        println!("Disk   {} free in {}", gb(free), dir.display());
+        // The folders are mostly on the same disk, so it must have room for all so far.
+        ensure!(more == 0 || free >= needs + SPARE_DISK, "The download needs {}, plus 5 GB for chats. Free some space, or use another disk: omni setup --dir FOLDER", gb(needs));
+    }
+    let titles = kits.iter().map(|(k, _)| k.title).collect::<Vec<_>>().join(" and ");
+    if needs > 0 && !ask(&format!("Download {titles} ({})?", gb(needs)), a.yes)? {
         println!("Nothing was downloaded.");
         return Ok(());
     }
-    for (i, p) in PARTS.iter().enumerate() {
-        let path = dir.join(p.name);
-        if size(&path) == p.bytes {
-            println!("Checking file {} of {}: {}", i + 1, PARTS.len(), p.name);
-            ensure!(is_right(&path, p)?, "{} is damaged. Delete it and run `omni setup` again.", path.display());
-        } else {
-            ensure!(!path.exists(), "{} isn't the file Omni expects. Move it away and run `omni setup` again.", path.display());
-            println!("Downloading file {} of {}: {} ({})", i + 1, PARTS.len(), p.name, gb(p.bytes));
-            download(&dir, p)?;
+    for (k, dir) in &kits {
+        for (i, p) in k.parts.iter().enumerate() {
+            let (path, of) = (dir.join(p.name), format!("file {} of {}: {}", i + 1, k.parts.len(), p.name));
+            if size(&path) == p.bytes {
+                println!("Checking {of}");
+                ensure!(is_right(&path, p)?, "{} is damaged. Delete it and run `omni setup` again.", path.display());
+            } else {
+                ensure!(!path.exists(), "{} isn't the file Omni expects. Move it away and run `omni setup` again.", path.display());
+                println!("Downloading {of} ({})", gb(p.bytes));
+                download(dir, k, p)?;
+            }
         }
+        // The other model's folder stays noted.
+        let mut v = noted()?;
+        v[k.key] = json!(dir);
+        write_json(&note()?, &v)?;
     }
-    write_json(&note()?, &json!({ "models": dir }))?;
 
     limit_power(a.yes)?;
-    println!("\nStarting the model for a test. This can take a minute.");
-    let (speed, link) = test()?;
-    println!("It works. It answered 17 + 25 = 42 at {speed:.0} tokens per second.");
+    let mut link = None;
+    for (k, _) in &kits {
+        println!("\nStarting {} for a test. This can take a minute.", k.title);
+        let (speed, l) = test(k)?;
+        println!("It works. It answered 17 + 25 = 42 at {speed:.0} tokens per second.");
+        link = l.or(link);
+    }
     if let Some(link) = link {
         println!("{}", about_link(link));
     }
@@ -278,6 +402,10 @@ pub fn setup(a: SetupArgs) -> Result<()> {
     let found = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("omni").exists()));
     let command = if found { "omni".into() } else { std::env::current_exe()?.display().to_string() };
     println!("\nOmni is ready. Start it with:\n\n  {command} start\n");
+    let names: Vec<&str> = installed()?.iter().map(|(k, _)| k.name).collect();
+    if names.len() > 1 {
+        println!("Pick the model in your app: {}. Omni changes to it by itself, which takes up to half a minute.\n", names.join(" or "));
+    }
     Ok(())
 }
 
@@ -335,7 +463,7 @@ fn curl_json(args: &[&str]) -> Option<Value> {
 
 /// Asks the model a question. Gives its writing speed, and the card's link while it writes:
 /// a card at rest slows its link down.
-fn test() -> Result<(f64, Option<Link>)> {
+fn test(k: &Kit) -> Result<(f64, Option<Link>)> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let log = std::env::temp_dir().join(format!("omni-setup-{}.log", std::process::id()));
     let file = std::fs::File::create(&log)?;
@@ -358,10 +486,10 @@ fn test() -> Result<(f64, Option<Link>)> {
         std::thread::sleep(Duration::from_millis(500));
     }
     let chat = |question: &str, limit: usize| {
-        let body = json!({ "model": MODEL_NAME, "messages": [{ "role": "user", "content": question }], "max_tokens": limit, "temperature": 0, "reasoning_effort": "none" });
+        let body = json!({ "model": k.name, "messages": [{ "role": "user", "content": question }], "max_tokens": limit, "temperature": 0, "reasoning_effort": "none" });
         curl_json(&["-H", "Content-Type: application/json", "-d", &body.to_string(), &format!("{url}/chat/completions")])
     };
-    let sum = chat("What is 17 + 25? Reply with the number only.", 20).ok_or_else(|| failed("The model didn't answer:"))?;
+    let sum = chat("What is 17 + 25? Reply with the number only.", 300).ok_or_else(|| failed("The model didn't answer:"))?;
     if !sum["choices"][0]["message"]["content"].as_str().unwrap_or("").contains("42") {
         return Err(failed("The model gave a wrong answer to 17 + 25, so something is wrong with this setup:"));
     }
@@ -382,20 +510,32 @@ fn test() -> Result<(f64, Option<Link>)> {
 fn connect(s: &Sizes, yes: bool) -> Result<()> {
     let home = home()?;
     let url = format!("http://127.0.0.1:{PORT}/v1");
-    let pi = json!({
-        "name": "Omni", "baseUrl": url, "api": "openai-completions", "apiKey": "none",
-        "models": [{
-            "id": MODEL_NAME, "name": "Omni Qwen4 35B", "reasoning": true, "input": ["text", "image"],
-            "thinkingLevelMap": { "off": "none", "minimal": null, "low": "low", "medium": "medium", "high": null, "max": "max" },
+    let kits = installed()?;
+    let input = |k: &Kit| if k.images.is_some() { json!(["text", "image"]) } else { json!(["text"]) };
+    let title = |k: &Kit| if k.name == MODEL_NAME { "Omni Qwen4 35B".to_string() } else { format!("Omni {}", k.title) };
+    let levels = |k: &Kit| {
+        if k.name == MODEL_NAME {
+            json!({ "off": "none", "minimal": null, "low": "low", "medium": "medium", "high": null, "max": "max" })
+        } else {
+            json!({ "off": "none", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "max": "max" })
+        }
+    };
+    let for_pi = |k: &Kit| {
+        json!({
+            "id": k.name, "name": title(k), "reasoning": true, "input": input(k), "thinkingLevelMap": levels(k),
             "contextWindow": s.ctx, "maxTokens": LONGEST_ANSWER, "compat": { "supportsReasoningEffort": true }
-        }]
-    });
+        })
+    };
+    let for_opencode = |k: &Kit| {
+        json!({
+            "name": title(k), "attachment": k.images.is_some(), "tool_call": true, "modalities": { "input": input(k), "output": ["text"] },
+            "limit": { "context": s.ctx, "output": LONGEST_ANSWER }
+        })
+    };
+    let pi = json!({ "name": "Omni", "baseUrl": url, "api": "openai-completions", "apiKey": "none", "models": kits.iter().map(|(k, _)| for_pi(k)).collect::<Vec<_>>() });
     let opencode = json!({
         "npm": "@ai-sdk/openai-compatible", "name": "Omni", "options": { "baseURL": url },
-        "models": { MODEL_NAME: {
-            "name": "Omni Qwen4 35B", "attachment": true, "tool_call": true, "modalities": { "input": ["text", "image"], "output": ["text"] },
-            "limit": { "context": s.ctx, "output": LONGEST_ANSWER }
-        } }
+        "models": kits.iter().map(|(k, _)| (k.name.to_string(), for_opencode(k))).collect::<serde_json::Map<_, _>>()
     });
     let tools = [
         ("Pi", home.join(".pi/agent"), "models.json", "providers", pi),
@@ -427,12 +567,32 @@ fn connect(s: &Sizes, yes: bool) -> Result<()> {
     Ok(())
 }
 
-/// The settings with Omni added under `key`: `Some(None)` when they have it
-/// already, `None` when they don't have the expected form.
+/// The settings with Omni added under `key`, or with the models that its entry there lacks: `Some(None)` when nothing is
+/// missing, `None` when they don't have the expected form.
 fn with_entry(mut settings: Value, key: &str, entry: &Value) -> Option<Option<Value>> {
     let list = settings.as_object_mut()?.entry(key).or_insert_with(|| json!({})).as_object_mut()?;
-    if list.contains_key("omni") {
-        return Some(None);
+    if let Some(old) = list.get_mut("omni") {
+        let mut added = false;
+        match (&mut old["models"], &entry["models"]) {
+            (Value::Array(old), Value::Array(new)) => {
+                for m in new {
+                    if !old.iter().any(|o| o["id"] == m["id"]) {
+                        old.push(m.clone());
+                        added = true;
+                    }
+                }
+            }
+            (Value::Object(old), Value::Object(new)) => {
+                for (name, m) in new {
+                    if !old.contains_key(name) {
+                        old.insert(name.clone(), m.clone());
+                        added = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Some(added.then_some(settings));
     }
     list.insert("omni".into(), entry.clone());
     Some(Some(settings))
@@ -440,13 +600,18 @@ fn with_entry(mut settings: Value, key: &str, entry: &Value) -> Option<Option<Va
 
 /// The arguments of `omni serve` for this PC.
 pub fn start(a: StartArgs) -> Result<Vec<String>> {
-    let dir = model_dir()?;
-    ensure!(PARTS.iter().all(|p| size(&dir.join(p.name)) == p.bytes), "The model isn't installed yet. Run `omni setup` first.");
+    let kits = installed()?;
+    ensure!(!kits.is_empty(), "The model isn't installed yet. Run `omni setup` first.");
     let s = sizes(&card()?, ram()?)?;
-    let file = |name: &str| dir.join(name).to_str().map(String::from).context("the model folder's name isn't UTF-8");
+    let file = |dir: &Path, name: &str| dir.join(name).to_str().map(String::from).context("the model folder's name isn't UTF-8");
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(4);
     let mut args: Vec<String> = ["omni", "serve", "--gpu", "--kv8", "--park-gb", "2", "--mtp", "--mtp-depth", "2"].map(String::from).into();
-    args.extend([format!("{MODEL_NAME}={}", file(PARTS[0].name)?), format!("--images={}", file(IMAGES)?)]);
+    for (k, dir) in &kits {
+        args.push(format!("{}={}", k.name, file(dir, k.parts[0].name)?));
+        if let Some(i) = k.images {
+            args.push(format!("--images={}", file(dir, i)?));
+        }
+    }
     args.extend([format!("--host={}", a.host), format!("--port={}", a.port), format!("--threads={threads}")]);
     args.extend([format!("--vram-gb={}", s.vram_gb), format!("--ctx={}", s.ctx), format!("--stream-gb={}", s.stream_gb)]);
     args.extend(a.api_key.map(|k| format!("--api-key={k}")));
@@ -489,5 +654,22 @@ mod tests {
         assert_eq!(with_entry(new, "providers", &entry), Some(None));
         assert_eq!(with_entry(json!({}), "providers", &entry).unwrap().unwrap()["providers"]["omni"], entry);
         assert_eq!(with_entry(json!([]), "providers", &entry), None);
+        // A second model joins the first one, whose settings stay as the user left them.
+        let list = |models: Value| json!({ "providers": { "omni": { "name": "Mine", "models": models } } });
+        let both = json!({ "models": [{ "id": "a", "x": 1 }, { "id": "b" }] });
+        let new = with_entry(list(json!([{ "id": "a", "x": 2 }])), "providers", &both).unwrap().unwrap();
+        assert_eq!(new, list(json!([{ "id": "a", "x": 2 }, { "id": "b" }])));
+        assert_eq!(with_entry(new, "providers", &both), Some(None));
+        let new = with_entry(list(json!({ "a": 2 })), "providers", &json!({ "models": { "a": 1, "b": 3 } })).unwrap().unwrap();
+        assert_eq!(new, list(json!({ "a": 2, "b": 3 })));
+    }
+
+    #[test]
+    fn a_choice_names_its_models() {
+        let names = |s: &str| Choice::parse(s).map(|c| c.kits().iter().map(|k| k.name).collect::<Vec<_>>());
+        assert_eq!(names("\n").unwrap(), [MODEL_NAME]);
+        assert_eq!(names(" 2 ").unwrap(), [INKLING_NAME]);
+        assert_eq!(names("3").unwrap(), [MODEL_NAME, INKLING_NAME]);
+        assert!(names("4").is_none() && names("qwen").is_none());
     }
 }

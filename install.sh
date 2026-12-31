@@ -65,7 +65,7 @@ main() {
     if [ -e "$app/config.json" ]; then
         echo "If Omni is running, stop it and start it again: $omni start"
     else
-        echo "Next, download the model (35 GB): $omni setup"
+        echo "Next, download a model: $omni setup"
     fi
 }
 

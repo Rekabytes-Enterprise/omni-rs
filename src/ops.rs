@@ -56,9 +56,17 @@ pub fn row_to_f32(ty: GgmlType, data: &[u8], cols: usize, row: usize, out: &mut 
             let rb = cols / crate::kquant::QK_K * crate::kquant::Q4K_BYTES;
             crate::kquant::dequant_q4k(&data[row * rb..(row + 1) * rb], out);
         }
+        GgmlType::Q5K => {
+            let rb = cols / crate::kquant::QK_K * crate::kquant::Q5K_BYTES;
+            crate::kquant::dequant_q5k(&data[row * rb..(row + 1) * rb], out);
+        }
         GgmlType::Q6K => {
             let rb = cols / crate::kquant::QK_K * crate::kquant::Q6K_BYTES;
             crate::kquant::dequant_q6k(&data[row * rb..(row + 1) * rb], out);
+        }
+        GgmlType::NVFP4 => {
+            let rb = cols / 64 * 36;
+            dequant_nvfp4(&data[row * rb..(row + 1) * rb], out);
         }
         GgmlType::IQ4NL => {
             let rb = cols / 32 * 18;
@@ -80,6 +88,31 @@ pub fn dequant_iq4nl(blocks: &[u8], out: &mut [f32]) {
         for (j, q) in b[2..].iter().enumerate() {
             y[j] = d * IQ4NL_VALUES[(q & 15) as usize] as f32;
             y[j + 16] = d * IQ4NL_VALUES[(q >> 4) as usize] as f32;
+        }
+    }
+}
+
+/// The 16 values an NVFP4 code stands for, before the scales.
+const NVFP4_VALUES: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+
+/// An 8-bit float with 4 exponent and 3 mantissa bits.
+pub fn e4m3(b: u8) -> f32 {
+    let (exp, mant) = ((b >> 3) & 15, f32::from(b & 7) / 8.0);
+    let v = if exp == 0 { mant / 64.0 } else { (1.0 + mant) * 2.0f32.powi(i32::from(exp) - 7) };
+    if b >> 7 == 1 { -v } else { v }
+}
+
+/// NVFP4 blocks: 4 scales, then 8 bytes for each group of 16 values. The low nibbles are the first 8 values of the
+/// group, the high ones the other 8. The expert's own scale is not applied.
+pub fn dequant_nvfp4(blocks: &[u8], out: &mut [f32]) {
+    for (b, y) in blocks.chunks_exact(36).zip(out.chunks_exact_mut(64)) {
+        let (scales, codes) = b.split_at(4);
+        for ((s, codes), y) in scales.iter().zip(codes.chunks_exact(8)).zip(y.chunks_exact_mut(16)) {
+            let d = e4m3(*s);
+            for (j, q) in codes.iter().enumerate() {
+                y[j] = d * NVFP4_VALUES[(q & 15) as usize];
+                y[j + 8] = d * NVFP4_VALUES[(q >> 4) as usize];
+            }
         }
     }
 }
@@ -354,5 +387,20 @@ mod tests {
         let n1: f32 = h[..4].iter().map(|v| v * v).sum();
         assert!(close(n0, n1, 1e-5));
         assert_eq!(&h[4..], &orig[4..]);
+    }
+
+    #[test]
+    fn nvfp4_matches_the_official_weights() {
+        // The first group of Inkling 2 Mini's first expert, as the GGUF file has it, and the same 16 values
+        // from the official file, where the two values of a byte follow each other, low one first.
+        let mut block = vec![0x75, 0, 0, 0, 0x32, 0x0f, 0x44, 0x5c, 0xac, 0x18, 0xc5, 0x1d];
+        block.resize(36, 0);
+        let official = [0xf2u8, 0xc4, 0x8c, 0xd5, 0x03, 0x54, 0x1a, 0x1c];
+        let want: Vec<f32> = official.iter().flat_map(|b| [b & 15, b >> 4]).map(|q| 208.0 * NVFP4_VALUES[q as usize]).collect();
+        let mut got = vec![0.0; 64];
+        row_to_f32(GgmlType::NVFP4, &block, 64, 0, &mut got).unwrap();
+        assert_eq!(got[..16], want[..]);
+        assert!(got[16..].iter().all(|v| *v == 0.0));
+        assert_eq!((e4m3(0), e4m3(1), e4m3(0x38), e4m3(0x7e), e4m3(0xb8)), (0.0, 1.0 / 512.0, 1.0, 448.0, -1.0));
     }
 }

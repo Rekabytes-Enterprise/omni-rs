@@ -257,6 +257,19 @@ mod x86 {
     }
 }
 
+/// One row times one input. `kernel` must be one that this CPU supports.
+pub(crate) fn dot(kernel: Kernel, row: &[u8], x: &QVec) -> f32 {
+    assert!(row.len() == x.d.len() * BLOCK_BYTES, "a row of {} bytes for {} blocks", row.len(), x.d.len());
+    match kernel {
+        // SAFETY: the caller checked the CPU, and the sizes were checked above.
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Vnni => unsafe { x86::dot_vnni(row, x) },
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx2 => unsafe { x86::dot_avx2(row, x) },
+        _ => dot_int8(row, x),
+    }
+}
+
 pub fn matvec(w: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
     run(active(), w, rows, cols, x, out)
 }

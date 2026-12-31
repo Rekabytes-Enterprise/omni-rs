@@ -101,7 +101,7 @@ omni setup
 omni start
 ```
 
-`omni setup` checks the PC, downloads the model (35 GB) and tests it. It can also limit the card's power, and add Omni to Pi and OpenCode. Any other app that speaks the OpenAI API can use `http://localhost:8090/v1`.
+`omni setup` checks the PC, asks which model you want, downloads it and tests it: Qwen4-35B-A3B (35 GB), Inkling 2 Mini (17 GB) or both. It can also limit the card's power, and add Omni to Pi and OpenCode. Any other app that speaks the OpenAI API can use `http://localhost:8090/v1`.
 
 [docs/installation.md](docs/installation.md) has all commands, how to update, how to let other devices in, and how to build Omni yourself.
 
@@ -123,7 +123,7 @@ omni start
 
 ## License
 
-Omni is open source under the [MIT license](LICENSE). The model has its own license, Apache 2.0.
+Omni is open source under the [MIT license](LICENSE). The models have their own license, Apache 2.0.
 
 | | |
 |---|---|

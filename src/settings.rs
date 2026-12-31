@@ -7,8 +7,9 @@
 pub const PORT: u16 = 8090;
 /// The port of `omni serve` when none is given.
 pub const SERVE_PORT: u16 = 8080;
-/// The name that apps use for the model.
+/// The names that apps use for the models.
 pub const MODEL_NAME: &str = "qwen4-35b";
+pub const INKLING_NAME: &str = "inkling-2-mini";
 
 /// The oldest NVIDIA driver with the CUDA 12.4 calls.
 pub const DRIVER: u32 = 550;

@@ -26,7 +26,7 @@ Omni should run on Windows itself, with an installer as simple as the one for Li
 
 ![A model for every PC. Old PC: smaller models, a goal. 8 GB card: a 35B model, works today. 24 GB card: far larger models, a goal](images/roadmap-models.png)
 
-- **More families.** Omni runs Qwen4 today. We want people to choose from several, and to install one with a single command.
+- **More families.** Omni runs Qwen4 and Inkling 2 Mini today. We want people to choose from several, and to install one with a single command.
 - **Bigger models for bigger cards.** Omni splits a model between the card, the RAM and the SSD. The same idea should let a 24 GB card run models far larger than 35B.
 - **Smaller models for smaller PCs.** A laptop or an old PC should have a good choice too.
 

@@ -103,6 +103,9 @@ pub enum GgmlType {
     Q6K,
     /// 4-bit values through a 16-entry lookup table, 32 per block.
     IQ4NL,
+    /// 4-bit floats, 64 per block, with one 8-bit float scale for every 16. Each expert has one more scale, in a
+    /// tensor of its own.
+    NVFP4,
     Other(u32),
 }
 
@@ -118,6 +121,7 @@ impl GgmlType {
             14 => Self::Q6K,
             20 => Self::IQ4NL,
             30 => Self::BF16,
+            40 => Self::NVFP4,
             o => Self::Other(o),
         }
     }
@@ -132,6 +136,7 @@ impl GgmlType {
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
             Self::Q4_0 | Self::IQ4NL => (32, 18),
+            Self::NVFP4 => (64, 36),
             Self::Other(_) => return None,
         })
     }

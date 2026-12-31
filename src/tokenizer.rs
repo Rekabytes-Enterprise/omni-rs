@@ -2,7 +2,7 @@
 //!
 //! Steps for encoding:
 //! 1. Split out special tokens (`<|im_start|>` and other control or user-defined tokens).
-//! 2. Pre-tokenize the rest with the Qwen regex.
+//! 2. Pre-tokenize the rest with the model's regex.
 //! 3. Map each piece's bytes to GPT-2's printable characters, then apply merges
 //!    in rank order.
 //!
@@ -17,6 +17,9 @@ use fancy_regex::Regex;
 use crate::gguf::{Header, Value};
 
 const PRETOKENIZE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Inkling 2's rule, from the `tokenizer.json` of the official model.
+const PRETOKENIZE_INKLING: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Tokenizer {
     tokens: Vec<String>,
@@ -69,7 +72,11 @@ impl Tokenizer {
 
         let byte_to_char = gpt2_byte_chars();
         let char_to_byte = byte_to_char.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
-        let pretok = Regex::new(PRETOKENIZE).context("compiling the pre-tokenizer regex")?;
+        let rule = match h.get("tokenizer.ggml.pre").and_then(Value::as_str) {
+            Some("inkling2") => PRETOKENIZE_INKLING,
+            _ => PRETOKENIZE,
+        };
+        let pretok = Regex::new(rule).context("compiling the pre-tokenizer regex")?;
         Ok(Self { tokens, vocab, ranks, specials, is_special, byte_to_char, char_to_byte, pretok })
     }
 
