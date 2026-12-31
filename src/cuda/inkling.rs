@@ -42,6 +42,12 @@ pub const GROUP: usize = 2048;
 const MOST_STATES: usize = 8;
 /// Positions that a block of the attention kernel takes at least, before the range is split over more blocks.
 const LEAST_SPLIT: usize = 128;
+/// Tokens that a block of the tensor cores' attention takes (AT in the kernels), and those from which it is used.
+const TOGETHER: usize = 16;
+const TOGETHER_FROM: usize = 8;
+/// Blocks that keep the whole card busy, and the positions that each of them takes at least.
+const BUSY: usize = 512;
+const LEAST_TOGETHER: usize = 2048;
 /// Tokens from which products run on the tensor cores. Below, reading the weights takes most of the time.
 const MANY: usize = 16;
 /// Blocks that a cache may hold without using them, before they go back to the experts.
@@ -84,14 +90,14 @@ struct Card {
 /// The end of the last part, and the parts with their times.
 type Times = (Instant, Vec<(&'static str, Duration)>);
 
-const NAMES: [&str; 32] = [
-    "dense_f32", "dense_q8", "norm_rows", "mix", "message_low", "message_out", "soft_cap", "conv", "kv_put", "heads", "attend", "attn_join", "up_f32", "up_nvfp4", "up_q5k", "up_q8", "down_f32", "down_nvfp4", "down_q5k", "down_q8", "gather", "add_to", "expert_act", "half_rows", "gemm16_f32", "gemm16_q8", "gemm16_nvfp4", "gemm16_q5k", "eye_norm", "eye_act", "eye_heads", "eye_soft",
+const NAMES: [&str; 33] = [
+    "dense_f32", "dense_q8", "norm_rows", "mix", "message_low", "message_out", "soft_cap", "conv", "kv_put", "heads", "attend", "attend_many", "attn_join", "up_f32", "up_nvfp4", "up_q5k", "up_q8", "down_f32", "down_nvfp4", "down_q5k", "down_q8", "gather", "add_to", "expert_act", "half_rows", "gemm16_f32", "gemm16_q8", "gemm16_nvfp4", "gemm16_q5k", "eye_norm", "eye_act", "eye_heads", "eye_soft",
 ];
 
 fn source(cfg: &ModelConfig, c: &InklingConfig) -> String {
     let sizes = [("H", cfg.hidden), ("HD", cfg.head_dim), ("NH", cfg.n_head), ("NKV", cfg.n_head_kv), ("REL", c.rel_dim), ("TAPS", c.conv), ("FF", cfg.expert_ffn), ("RANK", c.gate_rank)];
     let defines: String = sizes.iter().map(|(n, v)| format!("#define {n} {v}\n")).collect();
-    defines + kernels::KERNELS + gemm16::KERNELS + kernels::DECODERS + "\n#define EYE_EPS 1e-5f\n#define block_sum256 block_sum\n" + super::qwen4::EYE_KERNELS
+    defines + kernels::KERNELS + gemm16::KERNELS + kernels::DECODERS + kernels::ATTEND + "\n#define EYE_EPS 1e-5f\n#define block_sum256 block_sum\n" + super::qwen4::EYE_KERNELS
 }
 
 impl Card {
@@ -625,8 +631,13 @@ impl InklingGpu {
 
         card.lap("queries, keys and values")?;
         let seen = if local { c.window.min(pos + n) } else { pos + n };
+        let together = n >= TOGETHER_FROM;
         // Few tokens don't fill the card, so their range of positions is split.
-        let splits = (128 / (nkv * n)).clamp(1, seen.div_ceil(LEAST_SPLIT).min(16));
+        let splits = if together {
+            (BUSY / (nkv * n.div_ceil(TOGETHER))).clamp(1, seen.div_ceil(LEAST_TOGETHER).min(16))
+        } else {
+            (128 / (nkv * n)).clamp(1, seen.div_ceil(LEAST_SPLIT).min(16))
+        };
         let (parts, tops) = (card.room(splits * n * nh * hd)?, card.room(splits * n * nh * 2)?);
         let curves = self.tensor(&name("attn_rel_bias"))?;
         let (parts_at, tops_at) = (At(card.at(&parts)), At(card.at(&tops)));
@@ -636,7 +647,13 @@ impl InklingGpu {
         ];
         // SAFETY: the positions read are below pos + n and still in the caches, as local ones have room for the window and
         // a chunk. The parts hold every range, token and head.
-        unsafe { card.run("attend", (nkv, n, splits), &args) }?;
+        unsafe {
+            if together {
+                card.run("attend_many", (nkv, n.div_ceil(TOGETHER), splits), &args)
+            } else {
+                card.run("attend", (nkv, n, splits), &args)
+            }
+        }?;
         let out = card.room(n * nh * hd)?;
         // SAFETY: as above; sink holds a score and gate a vector for each token and head.
         unsafe { card.run("attn_join", (nh, n, 1), &[parts_at, tops_at, At(card.at(&sink)), At(card.at(&gate)), At(card.at(&out)), I(n as i32), I(splits as i32)]) }?;
