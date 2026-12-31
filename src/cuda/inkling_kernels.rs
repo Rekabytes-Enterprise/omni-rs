@@ -461,3 +461,187 @@ __device__ __forceinline__ void weights16(const Raw<6>& r, const unsigned char* 
 extern "C" __global__ void gemm16_nvfp4(const Tile16* __restrict__ tiles) { gemm16<5>(tiles[blockIdx.x]); }
 extern "C" __global__ void gemm16_q5k(const Tile16* __restrict__ tiles) { gemm16<6>(tiles[blockIdx.x]); }
 "#;
+
+/// Attention on the tensor cores. It comes after the products that it shares `mma16` with.
+pub(super) const ATTEND: &str = r#"
+// attend_many: `attend` for AT tokens at once, which then read the keys and values together.
+#define AT 16
+#define QUERIES (GROUP_OF * AT)
+#define BATCHES (QUERIES / 8)
+#define BLOCKS ((HD + 15) / 16)
+#define WORDS (HD > 64 ? (HD + 63) / 64 * 32 : 32)
+// Shares are multiplied by this, so that small ones keep their precision in 16 bits.
+#define SHARE_UP 4096.0f
+extern "C" __global__ __launch_bounds__(256, 2) void attend_many(const float* __restrict__ q, const float* __restrict__ rel, const float* __restrict__ curves,
+                                  const unsigned short* __restrict__ ks, const unsigned short* __restrict__ vs,
+                                  float* __restrict__ parts, float* __restrict__ tops,
+                                  int pos0, int n, int room, int window, int extent, int splits) {
+    // Two halves per word. Groups of four words change places from row to row (`turn`), so
+    // that eight rows are read at once from 32 different banks.
+    __shared__ __align__(16) unsigned int sq[QUERIES][WORDS], sp[QUERIES][64];
+    __shared__ float sr[QUERIES][REL], red[8][QUERIES];
+    __shared__ unsigned int row_of[128];  // where a position is in the caches
+    const int id = threadIdx.x, warp = id >> 5, lane = id & 31, g = lane >> 2, qq = lane & 3;
+    const int kh = blockIdx.x, t0 = blockIdx.y * AT, z = blockIdx.z;
+    // Query u is token u % AT of head u / AT. The range covers what any of the tokens sees.
+    const int last = pos0 + min(n, t0 + AT), first = window ? max(0, pos0 + t0 + 1 - window) : 0;
+    const int per = ((last - first + splits - 1) / splits + 127) & ~127;
+    const int from = first + z * per, to = min(last, from + per);
+    #define TURN(u) (((u) & 7) << 2)
+    for (int i = id; i < QUERIES * WORDS; i += 256) {
+        const int u = i / WORDS, w = i % WORDS, t = t0 + u % AT;
+        const float* x = q + ((size_t)t * NH + kh * GROUP_OF + u / AT) * HD + 2 * w;
+        sq[u][w ^ TURN(u)] = t < n ? half2(2 * w < HD ? x[0] : 0.0f, 2 * w + 1 < HD ? x[1] : 0.0f) : 0;
+    }
+    for (int i = id; i < QUERIES * REL; i += 256) {
+        const int u = i / REL, t = t0 + u % AT;
+        sr[u][i % REL] = t < n ? rel[((size_t)t * NH + kh * GROUP_OF + u / AT) * REL + i % REL] : 0.0f;
+    }
+    // A thread has queries 2 qq and 2 qq + 1 of each batch of 8, and values g and g + 8 of its warp's 16.
+    float acc[BATCHES][4], top[BATCHES][2], sum[BATCHES][2];
+    #pragma unroll
+    for (int b = 0; b < BATCHES; ++b) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[b][i] = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) { top[b][e] = -3.4e38f; sum[b][e] = 0.0f; }
+    }
+    const float scale = 1.0f / sqrtf((float)HD), none = __int_as_float(0xff800000);
+    for (int p0 = from; p0 < to; p0 += 128) {
+        __syncthreads();
+        // Positions past the end read the first one, and get no share.
+        if (id < 128) row_of[id] = ((p0 + id < to ? p0 + id : p0) % room) * NKV + kh;
+        __syncthreads();
+        float s[BATCHES][4];
+        {
+            unsigned int a[BLOCKS][4];
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const unsigned short* k = ks + (size_t)row_of[16 * warp + g + 8 * r] * HD;
+                #pragma unroll
+                for (int c = 0; c < 2 * BLOCKS; ++c) {
+                    const int d = 8 * c + 2 * qq;
+                    a[c >> 1][(c & 1) * 2 + r] = d + 1 < HD ? *(const unsigned int*)(k + d) : d < HD ? k[d] : 0;
+                }
+            }
+            #pragma unroll
+            for (int b = 0; b < BATCHES; ++b) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) s[b][i] = 0.0f;
+                const int u = 8 * b + g;
+                #pragma unroll
+                for (int c = 0; c < BLOCKS; ++c) {
+                    const unsigned int x[2] = {sq[u][(8 * c + qq) ^ TURN(u)], sq[u][(8 * c + 4 + qq) ^ TURN(u)]};
+                    mma16(s[b], a[c], x);
+                }
+            }
+        }
+        // The position bias depends on the token and not on the head, so its curves are read once for all heads.
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int p = p0 + 16 * warp + g + 8 * r;
+            #pragma unroll
+            for (int j = 0; j < AT / 4; ++j) {
+                const int t = (j >> 1) * 8 + 2 * qq + (j & 1), pos = pos0 + t0 + t, back = pos - p;
+                const bool sees = p < to && back >= 0 && t0 + t < n && !(window && back >= window);
+                float bias[GROUP_OF];
+                #pragma unroll
+                for (int h = 0; h < GROUP_OF; ++h) bias[h] = 0.0f;
+                if (sees && back < extent) {
+                    const float* c = curves + (size_t)back * REL;
+                    #pragma unroll
+                    for (int i = 0; i < REL; ++i) {
+                        const float v = c[i];
+                        #pragma unroll
+                        for (int h = 0; h < GROUP_OF; ++h) bias[h] += sr[h * AT + t][i] * v;
+                    }
+                }
+                #pragma unroll
+                for (int h = 0; h < GROUP_OF; ++h) {
+                    float& v = s[h * (AT / 8) + (j >> 1)][2 * r + (j & 1)];
+                    v = sees ? v * scale + bias[h] : none;
+                }
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < BATCHES; ++b)
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float m = fmaxf(s[b][e], s[b][2 + e]);
+                #pragma unroll
+                for (int o = 16; o > 2; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+                if (g == 0) red[warp][8 * b + 2 * qq + e] = m;
+            }
+        __syncthreads();
+        float add[BATCHES][2];
+        #pragma unroll
+        for (int b = 0; b < BATCHES; ++b)
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int u = 8 * b + 2 * qq + e;
+                float m = top[b][e];
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) m = fmaxf(m, red[w][u]);
+                const float f = expf(top[b][e] - m);
+                top[b][e] = m; sum[b][e] *= f; acc[b][e] *= f; acc[b][2 + e] *= f;
+                float all = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const float share = expf(s[b][2 * r + e] - m);
+                    const int at = 16 * warp + g + 8 * r;
+                    ((unsigned short*)&sp[u][(at >> 1) ^ TURN(u)])[at & 1] = float_to_half(share * SHARE_UP);
+                    all += share;
+                }
+                #pragma unroll
+                for (int o = 16; o > 2; o >>= 1) all += __shfl_xor_sync(0xffffffffu, all, o);
+                add[b][e] = all;
+            }
+        __syncthreads();
+        #pragma unroll
+        for (int b = 0; b < BATCHES; ++b)
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) if (g == 0) red[warp][8 * b + 2 * qq + e] = add[b][e];
+        if (16 * warp < HD) {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                unsigned int a[4];
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int at = 16 * c + 8 * i + 2 * qq, d = 16 * warp + g;
+                    const unsigned short *v = vs + (size_t)row_of[at] * HD + d, *w = vs + (size_t)row_of[at + 1] * HD + d;
+                    a[2 * i] = d < HD ? v[0] | ((unsigned int)w[0] << 16) : 0;
+                    a[2 * i + 1] = d + 8 < HD ? v[8] | ((unsigned int)w[8] << 16) : 0;
+                }
+                #pragma unroll
+                for (int b = 0; b < BATCHES; ++b) {
+                    const int u = 8 * b + g;
+                    const unsigned int x[2] = {sp[u][(8 * c + qq) ^ TURN(u)], sp[u][(8 * c + 4 + qq) ^ TURN(u)]};
+                    mma16(acc[b], a, x);
+                }
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int b = 0; b < BATCHES; ++b)
+            #pragma unroll
+            for (int e = 0; e < 2; ++e)
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) sum[b][e] += red[w][8 * b + 2 * qq + e];
+    }
+    #pragma unroll
+    for (int b = 0; b < BATCHES; ++b)
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int u = 8 * b + 2 * qq + e, t = t0 + u % AT;
+            if (t >= n) continue;
+            const size_t h = ((size_t)z * n + t) * NH + kh * GROUP_OF + u / AT;
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int d = 16 * warp + g + 8 * r;
+                if (d < HD) parts[h * HD + d] = acc[b][2 * r + e] * (1.0f / SHARE_UP);
+            }
+            if (warp == 0 && g == 0) { tops[h * 2] = top[b][e]; tops[h * 2 + 1] = sum[b][e]; }
+        }
+    #undef TURN
+}
+"#;
