@@ -23,7 +23,7 @@ use omni::inkling_chat;
 use omni::chat::{self, Effort, Delta, OutputParser, ToolCall};
 use omni::config::ModelConfig;
 use omni::gguf::{GgufFile, Header};
-use omni::image::{from_data_url, Patches, Picture};
+use omni::image::{from_data_url, projector, Patches, Picture};
 use omni::model::{Model, Parked};
 use omni::session::Session;
 use omni::settings::{MOST_PICTURE_TOKENS, MOST_TEMPERATURE, MOST_THINKING, READ_STEP, SAVE_AFTER_SECS, SAVE_POINTS, SAVE_POINTS_APART};
@@ -53,8 +53,8 @@ pub struct ServeOptions {
     pub think: bool,
     pub api_key: Option<String>,
     pub keep: Keep,
-    /// The file that lets Qwen4 read pictures.
-    pub images: Option<PathBuf>,
+    /// The files that let models read pictures, one for each kind of model.
+    pub images: Vec<PathBuf>,
     pub exp: ExpArgs,
     pub gpu: GpuArgs,
 }
@@ -132,21 +132,31 @@ fn model_list(specs: &[String], name: Option<&str>) -> Result<Vec<(String, PathB
     Ok(out)
 }
 
+/// The picture file for each model.
+fn picture_files(models: &[(String, PathBuf)], files: &[PathBuf]) -> Result<Vec<Option<PathBuf>>> {
+    let kinds = files.iter().map(|f| Ok(projector(&Header::read_path(f)?).map(String::from))).collect::<Result<Vec<_>>>()?;
+    let wants = models.iter().map(|(_, p)| Ok(Format::of(&ModelConfig::from_header(&Header::read_path(p)?)?).projector())).collect::<Result<Vec<_>>>()?;
+    for (f, k) in files.iter().zip(&kinds) {
+        anyhow::ensure!(k.as_deref().is_some_and(|k| wants.contains(&Some(k))), "--images: {} is for none of the models", f.display());
+    }
+    Ok(wants.iter().map(|w| w.and_then(|w| kinds.iter().position(|k| k.as_deref() == Some(w))).map(|i| files[i].clone())).collect())
+}
+
 pub fn serve(o: ServeOptions) -> Result<()> {
     let models = model_list(&o.models, o.name.as_deref())?;
     let names: Vec<String> = models.iter().map(|(n, _)| n.clone()).collect();
     // Claim the port first, so a busy port fails before the model loads.
     let addr = format!("{}:{}", o.host, o.port);
     let listener = TcpListener::bind(&addr).with_context(|| format!("listening on {addr} (is another program using port {}? try --port)", o.port))?;
-    // Only Qwen4 reads pictures so far.
-    let can_see = models.iter().map(|(_, p)| Ok(o.images.is_some() && Format::of(&ModelConfig::from_header(&Header::read_path(p)?)?) == Format::Qwen4)).collect::<Result<Vec<_>>>()?;
+    let images = picture_files(&models, &o.images)?;
+    let can_see = images.iter().map(Option::is_some).collect();
     let (jobs_tx, jobs_rx) = channel::<Job>();
     let (ready_tx, ready_rx) = channel::<Result<()>>();
-    let (exp, gpu, ctx, keep, images) = (o.exp, o.gpu, o.gpu.ctx, o.keep, o.images);
+    let (exp, gpu, ctx, keep) = (o.exp, o.gpu, o.gpu.ctx, o.keep);
     std::thread::Builder::new()
         .name("omni-worker".into())
         .spawn(move || {
-            if let Err(e) = worker(&models, exp, gpu, keep, images.as_deref(), jobs_rx, &ready_tx) {
+            if let Err(e) = worker(&models, exp, gpu, keep, &images, jobs_rx, &ready_tx) {
                 // While loading, the main thread reports the error. Later, requests get a 503.
                 eprintln!("[serve: the model worker stopped: {e:#}]");
                 let _ = ready_tx.send(Err(e));
@@ -673,7 +683,7 @@ enum After {
 }
 
 /// Runs the models, one at a time. If a swap fails, the model from before is loaded again.
-fn worker(models: &[(String, PathBuf)], exp: ExpArgs, g: GpuArgs, keep: Keep, images: Option<&Path>, jobs: Receiver<Job>, ready: &Sender<Result<()>>) -> Result<()> {
+fn worker(models: &[(String, PathBuf)], exp: ExpArgs, g: GpuArgs, keep: Keep, images: &[Option<PathBuf>], jobs: Receiver<Job>, ready: &Sender<Result<()>>) -> Result<()> {
     // Each file is mapped once and kept, because the engine needs it for the life of the process. Switching away
     // drops its pages from RAM.
     let mut files: Vec<Option<&'static GgufFile>> = vec![None; models.len()];
@@ -690,7 +700,7 @@ fn worker(models: &[(String, PathBuf)], exp: ExpArgs, g: GpuArgs, keep: Keep, im
                     f
                 }
             };
-            run_model(path, file, exp, g, keep, images, &jobs, current, pending.take(), (!started).then_some(ready))
+            run_model(path, file, exp, g, keep, images[current].as_deref(), &jobs, current, pending.take(), (!started).then_some(ready))
         })()
         .with_context(|| format!("loading model {name:?}"));
         match r {
@@ -751,7 +761,7 @@ fn run_model(
     let hot = HotList::for_model(path, file, &g);
     let gpu = setup_gpu(path, file, g, exp.mtp, exp.max_drafts(&cfg), hot.as_ref())?;
     let format = Format::of(&cfg);
-    if let (Some(p), Some(gpu), Format::Qwen4) = (images, &gpu, format) {
+    if let (Some(p), Some(gpu)) = (images, &gpu) {
         gpu.open_eyes(p).context("opening the file for pictures (--images)")?;
     }
     let mut m = Model::new(file, exp.options())?;
@@ -854,6 +864,25 @@ impl Format {
         }
     }
 
+    /// What the file that reads pictures for it calls itself.
+    fn projector(self) -> Option<&'static str> {
+        match self {
+            Self::Qwen4 => Some(omni::qwen4::PROJECTOR),
+            Self::Inkling => Some(omni::inkling::PROJECTOR),
+            Self::Older => None,
+        }
+    }
+
+    /// The token that a picture's tokens have.
+    fn picture_token(self) -> &'static str {
+        if self == Self::Inkling { inkling_chat::PICTURE_TOKEN } else { "<|image_pad|>" }
+    }
+
+    /// Cuts a picture up for the model, in at most `most` tokens.
+    fn patches(self, picture: &[u8], most: usize) -> Result<Patches> {
+        if self == Self::Inkling { Picture::open_on_squares(picture)?.squares(most) } else { Picture::open(picture)?.patches(most) }
+    }
+
     /// Ends thinking that ran too long.
     fn think_cut(self) -> &'static str {
         if self == Self::Inkling { inkling_chat::THINK_CUT } else { chat::THINK_CUT }
@@ -923,7 +952,7 @@ struct Step {
 }
 
 /// Cuts a text into steps of up to `size` tokens. A picture stays in one step.
-fn steps(tok: &Tokenizer, text: &str, pictures: &HashMap<String, String>, size: usize) -> Result<Vec<Step>> {
+fn steps(tok: &Tokenizer, format: Format, text: &str, pictures: &HashMap<String, String>, size: usize) -> Result<Vec<Step>> {
     let mut out = vec![Step::default()];
     let mut rest = text;
     loop {
@@ -937,8 +966,8 @@ fn steps(tok: &Tokenizer, text: &str, pictures: &HashMap<String, String>, size: 
             step.spelled.extend(tok.token_bytes(id)?);
         }
         let Some((at, mark, url)) = next else { break };
-        let pad = tok.token_id("<|image_pad|>").context("the model has no token for pictures")?;
-        let patches = Picture::open(&from_data_url(url)?)?.patches(MOST_PICTURE_TOKENS.min(size))?;
+        let pad = tok.token_id(format.picture_token()).context("the model has no token for pictures")?;
+        let patches = format.patches(&from_data_url(url)?, MOST_PICTURE_TOKENS.min(size))?;
         if out.last().is_none_or(|s| s.tokens.len() + patches.tokens() > size) {
             out.push(Step::default());
         }
@@ -1021,7 +1050,7 @@ fn run_job<'m, 'a>(
     };
     // A tool block that isn't read yet is read on its own, then its state is saved.
     let feed_step = if format == Format::Older { FEED_STEP } else { READ_STEP };
-    let encode = |text: &str| steps(tok, text, &prompt.pictures, feed_step).map_err(|e| BadRequest(format!("{e:#}")));
+    let encode = |text: &str| steps(tok, format, text, &prompt.pictures, feed_step).map_err(|e| BadRequest(format!("{e:#}")));
     let parts: Vec<Vec<Step>> = match (&start, prompt.setup_end) {
         (Start::Fresh | Start::Branch(..), Some(b)) if b > base_text => {
             vec![encode(&prompt.text[base_text..b])?, encode(&prompt.text[b..])?]

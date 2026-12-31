@@ -14,6 +14,9 @@ use crate::ops::{quantize_q8_0, row_to_f32};
 
 const ARCH: &str = "qwen4exp";
 
+/// What its vision file calls itself.
+pub const PROJECTOR: &str = "qwen3vl_merger";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4Config {
     /// Parallel residual streams (hyper-connections).

@@ -1,9 +1,10 @@
-//! Pictures for Qwen4's vision part: opened, resized and cut into patches the way
-//! Qwen's own processor does it (see the test `same_patches_as_qwen`).
+//! Pictures, opened and cut into patches the way each model's own processor does it: `patches` for Qwen4 (see the test
+//! `same_patches_as_qwen`), `squares` for Inkling 2.
 
 use std::io::Cursor;
 
 use anyhow::{bail, ensure, Context, Result};
+use crate::gguf::{Header, Value};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
 /// Pixels along each side of a patch.
@@ -12,6 +13,14 @@ pub const PATCH: usize = 16;
 pub const MERGE: usize = 2;
 /// Values in a patch: 3 colours of 16 x 16 pixels.
 pub const PATCH_VALUES: usize = 3 * PATCH * PATCH;
+/// The same for Inkling 2.
+pub const INKLING_PATCH: usize = 20;
+/// What kind of model a vision file (`mmproj-*.gguf`) is for.
+pub fn projector(h: &Header) -> Option<&str> {
+    let text = |k: &str| h.get(k).and_then(Value::as_str);
+    text("clip.projector_type").or(text("clip.vision.projector_type")).filter(|_| text("general.architecture") == Some("clip"))
+}
+
 /// Smaller pictures are enlarged to this many pixels, 64 tokens.
 const LEAST_PIXELS: usize = 65_536;
 /// No picture is opened that needs more memory than this.
@@ -31,7 +40,7 @@ pub struct Patches {
     /// Rows and columns of patches.
     pub rows: usize,
     pub cols: usize,
-    /// `PATCH_VALUES` from -1 to 1 per patch: colour, then row, then column.
+    /// The pixels of each patch, from -1 to 1: colour, then row, then column.
     pub data: Vec<f32>,
 }
 
@@ -103,6 +112,23 @@ pub fn from_data_url(url: &str) -> Result<Vec<u8>> {
 impl Picture {
     /// Opens a PNG or JPEG file. See-through parts are put on white.
     pub fn open(bytes: &[u8]) -> Result<Self> {
+        // Pillow's alpha_composite, in its fixed-point steps.
+        Self::open_on(bytes, |_, _, c, a| {
+            let t = c * a * 128 + 255 * (255 - a) * 128 + 0x4000;
+            (t + (t >> 8)) >> 8 >> 7
+        })
+    }
+
+    /// `open` with see-through parts on grey squares, as Inkling 2 has them.
+    pub fn open_on_squares(bytes: &[u8]) -> Result<Self> {
+        Self::open_on(bytes, |x, y, c, a| {
+            let behind = if (x / 8 + y / 8) % 2 == 0 { 204 } else { 153 };
+            (c * a + behind * (255 - a) + 127) / 255
+        })
+    }
+
+    /// `over` gives the colour for a pixel's column, row, colour and opacity.
+    fn open_on(bytes: &[u8], over: impl Fn(u32, u32, u32, u32) -> u32) -> Result<Self> {
         let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().context("reading the picture")?;
         ensure!(matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)), "the picture isn't a PNG or JPEG file");
         let mut limits = image::Limits::default();
@@ -114,12 +140,7 @@ impl Picture {
         img.apply_orientation(turn);
         let (width, height) = (img.width() as usize, img.height() as usize);
         let rgb = if img.color().has_alpha() {
-            // Pillow's alpha_composite on white, in its fixed-point steps.
-            let over = |c: u8, a: u32| {
-                let t = u32::from(c) * a * 128 + 255 * (255 - a) * 128 + 0x4000;
-                ((t + (t >> 8)) >> 8 >> 7).min(255) as u8
-            };
-            img.to_rgba8().pixels().flat_map(|p| [0, 1, 2].map(|i| over(p[i], u32::from(p[3])))).collect()
+            img.to_rgba8().enumerate_pixels().flat_map(|(x, y, p)| [0, 1, 2].map(|i| over(x, y, u32::from(p[i]), u32::from(p[3])).min(255) as u8)).collect()
         } else {
             img.to_rgb8().into_raw()
         };
@@ -137,6 +158,31 @@ impl Picture {
                 for y in row * PATCH..(row + 1) * PATCH {
                     p.data.extend((col * PATCH..(col + 1) * PATCH).map(|x| f32::from(rgb[3 * (y * w + x) + c]) / 127.5 - 1.0));
                 }
+            }
+        }
+        Ok(p)
+    }
+
+    /// Cuts the picture up for Inkling 2, whose tokens are squares of 40 x 40 pixels. It keeps its size, unless it
+    /// would take more than `most` tokens. The last squares are filled up.
+    pub fn squares(&self, most: usize) -> Result<Patches> {
+        ensure!(self.width > 0 && self.height > 0 && most > 0, "the picture is empty");
+        let side = INKLING_PATCH * MERGE;
+        let (mut h, mut w, mut scale) = (self.height, self.width, 1.0);
+        while h.div_ceil(side) * w.div_ceil(side) > most {
+            // About the right size at first, then a little smaller until it fits.
+            scale *= ((most * side * side) as f64 / (h * w) as f64).sqrt().min(0.995);
+            (h, w) = (((self.height as f64 * scale) as usize).max(1), ((self.width as f64 * scale) as usize).max(1));
+        }
+        let rgb = self.resize(h, w);
+        let mut p = Patches { rows: h.div_ceil(side) * MERGE, cols: w.div_ceil(side) * MERGE, data: vec![] };
+        p.data.reserve(p.count() * 3 * INKLING_PATCH * INKLING_PATCH);
+        // The official processor fills with -1 before it scales 0..255 to -1..1.
+        let value = |x: usize, y: usize, c: usize| if x < w && y < h { f32::from(rgb[3 * (y * w + x) + c]) } else { -1.0 } / 127.5 - 1.0;
+        for i in 0..p.count() {
+            let (row, col) = p.place(i);
+            for (c, y) in (0..3).flat_map(|c| (0..INKLING_PATCH).map(move |y| (c, y))) {
+                p.data.extend((0..INKLING_PATCH).map(|x| value(col * INKLING_PATCH + x, row * INKLING_PATCH + y, c)));
             }
         }
         Ok(p)
@@ -261,6 +307,22 @@ mod tests {
         let x = p.patches(4096).unwrap();
         assert_eq!((x.rows, x.cols, x.data.len()), (16, 20, 320 * PATCH_VALUES));
         assert_eq!((x.data[0], x.data[2 * PATCH * PATCH]), (10.0 / 127.5 - 1.0, 1.0));
+    }
+
+    #[test]
+    fn squares_keep_the_size_and_are_filled_up() {
+        let p = Picture { width: 90, height: 30, rgb: (0..90 * 30).flat_map(|i| [(i % 90) as u8, (i / 90) as u8, 255]).collect() };
+        let x = p.squares(2048).unwrap();
+        assert_eq!((x.rows, x.cols, x.tokens(), x.data.len()), (2, 6, 3, 12 * 1200));
+        // Patch 5 is the second one of the second token: columns 60 to 79, rows 0 to 19.
+        assert_eq!((x.data[5 * 1200 + 1], x.data[5 * 1200 + 400 + 20]), (61.0 / 127.5 - 1.0, 1.0 / 127.5 - 1.0));
+        // Row 30 and column 90 are outside.
+        assert_eq!((x.data[2 * 1200 + 9 * 20], x.data[2 * 1200 + 10 * 20]), (-1.0, -1.0 / 127.5 - 1.0));
+        assert_eq!(x.data[8 * 1200 + 10], -1.0 / 127.5 - 1.0);
+        for (width, height) in [(4000, 3000), (9000, 7), (41, 4000)] {
+            let x = Picture { width, height, rgb: vec![9; 3 * width * height] }.squares(64).unwrap();
+            assert!(x.tokens() <= 64 && x.tokens() > 40, "{width} x {height}: {} tokens", x.tokens());
+        }
     }
 
     #[test]

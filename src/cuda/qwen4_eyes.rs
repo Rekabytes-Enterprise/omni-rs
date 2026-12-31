@@ -8,7 +8,7 @@
 use super::*;
 use crate::image::PATCH_VALUES;
 
-/// Compiled together with the other kernels. One block per row in all of them.
+/// Compiled together with the other kernels. One block per row in all of them. EYE_EPS is the norms' epsilon.
 pub(in crate::cuda) const KERNELS: &str = r#"
 // eye_norm: LayerNorm.
 extern "C" __global__ void eye_norm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
@@ -20,7 +20,7 @@ extern "C" __global__ void eye_norm(const float* __restrict__ x, const float* __
     for (int i = threadIdx.x; i < cols; i += 256) s += r[i];
     const float mean = block_sum256(s, red) / cols;
     for (int i = threadIdx.x; i < cols; i += 256) v += (r[i] - mean) * (r[i] - mean);
-    const float inv = 1.0f / sqrtf(block_sum256(v, red) / cols + 1e-6f);
+    const float inv = 1.0f / sqrtf(block_sum256(v, red) / cols + EYE_EPS);
     for (int i = threadIdx.x; i < cols; i += 256) o[i] = (r[i] - mean) * inv * w[i] + b[i];
 }
 // eye_act: y = act(x + b), with zeros after `rows` values up to `cols`. act: 1 = GELU by
@@ -129,8 +129,7 @@ impl Eyes {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let file = GgufFile::open(path)?;
         let h = &file.header;
-        let text = |k: &str| h.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        ensure!(text("general.architecture") == "clip" && text("clip.projector_type") == "qwen3vl_merger", "{} isn't a vision file for Qwen4", path.display());
+        ensure!(crate::image::projector(h) == Some(crate::qwen4::PROJECTOR), "{} isn't a vision file for Qwen4", path.display());
         let num = |k: &str| h.get(&format!("clip.vision.{k}")).and_then(|v| v.as_u64()).map(|v| v as usize).with_context(|| format!("{}: no clip.vision.{k}", path.display()));
         let table = h.tensor("v.position_embd.weight").with_context(|| format!("{}: no table of places", path.display()))?.rows() as usize;
         let (layers, hidden, heads, out) = (num("block_count")?, num("embedding_length")?, num("attention.head_count")?, num("projection_dim")?);

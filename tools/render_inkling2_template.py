@@ -43,6 +43,7 @@ def call(id, name, args):
     return {"id": id, "type": "function", "function": {"name": name, "arguments": args}}
 
 
+picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
 user = {"role": "user", "content": " Hi there \n"}
 calls = {"role": "assistant", "content": "I'll look. ", "reasoning_content": "Two files.\n", "tool_calls": [
     call("a", "read_file", {"path": "a.txt", "lines": 3, "all": True, "none": None, "list": [1, "x", {"b": 1.5, "a": 2}]}), call("b", "now", {})]}
@@ -56,6 +57,7 @@ chats = {
     "calls and results": ([user, calls, *results, user], [read, bare]),
     "a result without its call": ([user, calls, results[0], {"role": "tool", "tool_call_id": "zzz", "content": "?"}], [read]),
     "call without text": ([user, {"role": "assistant", "content": None, "tool_calls": [call("a", "now", {})]}, {"role": "tool", "tool_call_id": "a", "content": "12:00"}], [bare]),
+    "pictures": ([{"role": "user", "content": [{"type": "text", "text": "What is this?"}, picture]}, calls, {"role": "tool", "tool_call_id": "a", "content": [picture, {"type": "text", "text": "a.png"}]}], [read, bare]),
 }
 out = []
 for name, (messages, tools) in chats.items():

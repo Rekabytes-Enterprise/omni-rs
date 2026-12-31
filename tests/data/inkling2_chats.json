@@ -1948,5 +1948,629 @@
   ],
   "effort": "xhigh",
   "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"now\",\"parameters\":{\"properties\":{},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|> Hi there \n<|end_message|><|message_model|>now<|content_invoke_tool_json|>{\"name\":\"now\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>now<|content_text|>12:00<|end_message|>"
+ },
+ {
+  "name": "pictures, none",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "What is this?"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "I'll look. ",
+    "reasoning_content": "Two files.\n",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": {
+        "path": "a.txt",
+        "lines": 3,
+        "all": true,
+        "none": null,
+        "list": [
+         1,
+         "x",
+         {
+          "b": 1.5,
+          "a": 2
+         }
+        ]
+       }
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     },
+     {
+      "type": "text",
+      "text": "a.png"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a \"file\" — é",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "lines": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "name": "now",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  ],
+  "effort": "none",
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Read a \\\"file\\\" — é\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"lines\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"now\",\"parameters\":{\"properties\":{},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>What is this?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|><|content_thinking|>Two files.\n<|end_message|><|message_model|><|content_text|>I'll look. <|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"all\":true,\"lines\":3,\"list\":[1,\"x\",{\"b\":1.5,\"a\":2}],\"none\":null,\"path\":\"a.txt\"}}<|end_message|><|message_model|>now<|content_invoke_tool_json|>{\"name\":\"now\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>read_file<|content_image|><|unused_200054|><|end_message|><|message_tool|>read_file<|content_text|>a.png<|end_message|>"
+ },
+ {
+  "name": "pictures, minimal",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "What is this?"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "I'll look. ",
+    "reasoning_content": "Two files.\n",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": {
+        "path": "a.txt",
+        "lines": 3,
+        "all": true,
+        "none": null,
+        "list": [
+         1,
+         "x",
+         {
+          "b": 1.5,
+          "a": 2
+         }
+        ]
+       }
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     },
+     {
+      "type": "text",
+      "text": "a.png"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a \"file\" — é",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "lines": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "name": "now",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  ],
+  "effort": "minimal",
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Read a \\\"file\\\" — é\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"lines\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"now\",\"parameters\":{\"properties\":{},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>What is this?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|><|content_thinking|>Two files.\n<|end_message|><|message_model|><|content_text|>I'll look. <|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"all\":true,\"lines\":3,\"list\":[1,\"x\",{\"b\":1.5,\"a\":2}],\"none\":null,\"path\":\"a.txt\"}}<|end_message|><|message_model|>now<|content_invoke_tool_json|>{\"name\":\"now\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>read_file<|content_image|><|unused_200054|><|end_message|><|message_tool|>read_file<|content_text|>a.png<|end_message|>"
+ },
+ {
+  "name": "pictures, low",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "What is this?"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "I'll look. ",
+    "reasoning_content": "Two files.\n",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": {
+        "path": "a.txt",
+        "lines": 3,
+        "all": true,
+        "none": null,
+        "list": [
+         1,
+         "x",
+         {
+          "b": 1.5,
+          "a": 2
+         }
+        ]
+       }
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     },
+     {
+      "type": "text",
+      "text": "a.png"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a \"file\" — é",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "lines": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "name": "now",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  ],
+  "effort": "low",
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Read a \\\"file\\\" — é\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"lines\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"now\",\"parameters\":{\"properties\":{},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>What is this?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|><|content_thinking|>Two files.\n<|end_message|><|message_model|><|content_text|>I'll look. <|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"all\":true,\"lines\":3,\"list\":[1,\"x\",{\"b\":1.5,\"a\":2}],\"none\":null,\"path\":\"a.txt\"}}<|end_message|><|message_model|>now<|content_invoke_tool_json|>{\"name\":\"now\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>read_file<|content_image|><|unused_200054|><|end_message|><|message_tool|>read_file<|content_text|>a.png<|end_message|>"
+ },
+ {
+  "name": "pictures, medium",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "What is this?"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "I'll look. ",
+    "reasoning_content": "Two files.\n",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": {
+        "path": "a.txt",
+        "lines": 3,
+        "all": true,
+        "none": null,
+        "list": [
+         1,
+         "x",
+         {
+          "b": 1.5,
+          "a": 2
+         }
+        ]
+       }
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     },
+     {
+      "type": "text",
+      "text": "a.png"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a \"file\" — é",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "lines": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "name": "now",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  ],
+  "effort": "medium",
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Read a \\\"file\\\" — é\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"lines\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"now\",\"parameters\":{\"properties\":{},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>What is this?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|><|content_thinking|>Two files.\n<|end_message|><|message_model|><|content_text|>I'll look. <|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"all\":true,\"lines\":3,\"list\":[1,\"x\",{\"b\":1.5,\"a\":2}],\"none\":null,\"path\":\"a.txt\"}}<|end_message|><|message_model|>now<|content_invoke_tool_json|>{\"name\":\"now\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>read_file<|content_image|><|unused_200054|><|end_message|><|message_tool|>read_file<|content_text|>a.png<|end_message|>"
+ },
+ {
+  "name": "pictures, high",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "What is this?"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "I'll look. ",
+    "reasoning_content": "Two files.\n",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": {
+        "path": "a.txt",
+        "lines": 3,
+        "all": true,
+        "none": null,
+        "list": [
+         1,
+         "x",
+         {
+          "b": 1.5,
+          "a": 2
+         }
+        ]
+       }
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     },
+     {
+      "type": "text",
+      "text": "a.png"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a \"file\" — é",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "lines": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "name": "now",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  ],
+  "effort": "high",
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Read a \\\"file\\\" — é\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"lines\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"now\",\"parameters\":{\"properties\":{},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is this?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|><|content_thinking|>Two files.\n<|end_message|><|message_model|><|content_text|>I'll look. <|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"all\":true,\"lines\":3,\"list\":[1,\"x\",{\"b\":1.5,\"a\":2}],\"none\":null,\"path\":\"a.txt\"}}<|end_message|><|message_model|>now<|content_invoke_tool_json|>{\"name\":\"now\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>read_file<|content_image|><|unused_200054|><|end_message|><|message_tool|>read_file<|content_text|>a.png<|end_message|>"
+ },
+ {
+  "name": "pictures, xhigh",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "What is this?"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "I'll look. ",
+    "reasoning_content": "Two files.\n",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": {
+        "path": "a.txt",
+        "lines": 3,
+        "all": true,
+        "none": null,
+        "list": [
+         1,
+         "x",
+         {
+          "b": 1.5,
+          "a": 2
+         }
+        ]
+       }
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AAAA"
+      }
+     },
+     {
+      "type": "text",
+      "text": "a.png"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a \"file\" — é",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "lines": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "name": "now",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  ],
+  "effort": "xhigh",
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Read a \\\"file\\\" — é\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"lines\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"now\",\"parameters\":{\"properties\":{},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>What is this?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|><|content_thinking|>Two files.\n<|end_message|><|message_model|><|content_text|>I'll look. <|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"all\":true,\"lines\":3,\"list\":[1,\"x\",{\"b\":1.5,\"a\":2}],\"none\":null,\"path\":\"a.txt\"}}<|end_message|><|message_model|>now<|content_invoke_tool_json|>{\"name\":\"now\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>read_file<|content_image|><|unused_200054|><|end_message|><|message_tool|>read_file<|content_text|>a.png<|end_message|>"
  }
 ]

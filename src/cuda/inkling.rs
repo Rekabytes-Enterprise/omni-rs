@@ -15,6 +15,7 @@ use super::gemm16::{self, Tile16, TILE};
 use super::{cuda_err, keep_freed_memory};
 use crate::config::ModelConfig;
 use crate::gguf::{GgmlType, GgufFile};
+use crate::image::Patches;
 use crate::inkling::{check_tensors, InklingConfig, Visit, MESSAGES};
 use crate::model::{Accel, Parked};
 use crate::ops::row_to_f32;
@@ -23,10 +24,13 @@ use crate::reference::Rows;
 
 #[path = "inkling_experts.rs"]
 mod experts;
+#[path = "inkling_eyes.rs"]
+mod eyes;
 #[path = "inkling_kernels.rs"]
 mod kernels;
 
 use experts::Experts;
+use eyes::Eyes;
 
 /// The epsilon of the norms without weights, inside the mixes.
 const MIX_EPS: f32 = 1e-6;
@@ -80,14 +84,14 @@ struct Card {
 /// The end of the last part, and the parts with their times.
 type Times = (Instant, Vec<(&'static str, Duration)>);
 
-const NAMES: [&str; 28] = [
-    "dense_f32", "dense_q8", "norm_rows", "mix", "message_low", "message_out", "soft_cap", "conv", "kv_put", "heads", "attend", "attn_join", "up_f32", "up_nvfp4", "up_q5k", "up_q8", "down_f32", "down_nvfp4", "down_q5k", "down_q8", "gather", "add_to", "expert_act", "half_rows", "gemm16_f32", "gemm16_q8", "gemm16_nvfp4", "gemm16_q5k",
+const NAMES: [&str; 32] = [
+    "dense_f32", "dense_q8", "norm_rows", "mix", "message_low", "message_out", "soft_cap", "conv", "kv_put", "heads", "attend", "attn_join", "up_f32", "up_nvfp4", "up_q5k", "up_q8", "down_f32", "down_nvfp4", "down_q5k", "down_q8", "gather", "add_to", "expert_act", "half_rows", "gemm16_f32", "gemm16_q8", "gemm16_nvfp4", "gemm16_q5k", "eye_norm", "eye_act", "eye_heads", "eye_soft",
 ];
 
 fn source(cfg: &ModelConfig, c: &InklingConfig) -> String {
     let sizes = [("H", cfg.hidden), ("HD", cfg.head_dim), ("NH", cfg.n_head), ("NKV", cfg.n_head_kv), ("REL", c.rel_dim), ("TAPS", c.conv), ("FF", cfg.expert_ffn), ("RANK", c.gate_rank)];
     let defines: String = sizes.iter().map(|(n, v)| format!("#define {n} {v}\n")).collect();
-    defines + kernels::KERNELS + gemm16::KERNELS + kernels::DECODERS
+    defines + kernels::KERNELS + gemm16::KERNELS + kernels::DECODERS + "\n#define EYE_EPS 1e-5f\n#define block_sum256 block_sum\n" + super::qwen4::EYE_KERNELS
 }
 
 impl Card {
@@ -275,6 +279,10 @@ pub struct InklingGpu {
     experts: Experts,
     pos: usize,
     context: usize,
+    /// Reads pictures, once given its file.
+    eyes: Option<Eyes>,
+    /// During a pass: the position of each of its pictures, and what the model reads there.
+    seen: Vec<(usize, Rows)>,
 }
 
 impl InklingGpu {
@@ -337,7 +345,7 @@ impl InklingGpu {
         let used = (total - free) as u64;
         let room = o.vram.min(total as u64).saturating_sub(used + SCRATCH);
         let experts = Experts::new(&card, file, &cfg, &c, room, o.pin).with_context(|| format!("{:.2} GB of VRAM are left for experts; lower --ctx or raise --vram-gb", room as f64 / 1e9))?;
-        let m = Self { card, file, cfg, c, visits, tensors, memory, experts, pos: 0, context: o.context };
+        let m = Self { card, file, cfg, c, visits, tensors, memory, experts, pos: 0, context: o.context, eyes: None, seen: vec![] };
         let grown = (m.blocks_for(o.context) - 1) * m.memory.iter().filter(|m| matches!(m.kv, Rows16::Grows(_))).count() * 2;
         ensure!(m.experts.can_give() >= grown, "a text of {} tokens leaves too little VRAM for experts; lower --ctx or raise --vram-gb", o.context);
         Ok(m)
@@ -689,6 +697,21 @@ impl InklingGpu {
         self.forward_seen(tokens, all, None)
     }
 
+    /// `forward` for a text with pictures. Each starts at one of the tokens, and takes the place of as many as it has.
+    fn forward_pictures(&mut self, tokens: &[u32], pictures: &[(usize, Patches)]) -> Result<Rows> {
+        let eyes = self.eyes.as_ref().context("no vision file was given")?;
+        let (mut free, mut seen) = (0, vec![]);
+        for (at, p) in pictures {
+            ensure!(*at >= free && at + p.tokens() <= tokens.len(), "a picture of {} tokens doesn't fit at token {at} of {}", p.tokens(), tokens.len());
+            free = at + p.tokens();
+            seen.push((self.pos + at, eyes.see(&self.card, p).context("looking at a picture")?));
+        }
+        self.seen = seen;
+        let out = self.forward(tokens, false);
+        self.seen.clear();
+        out
+    }
+
     /// `seen` gets the hidden state after every visit, and gives back the one to go on with.
     fn forward_seen(&mut self, tokens: &[u32], all: bool, mut seen: Option<&mut dyn FnMut(usize, Vec<f32>) -> Vec<f32>>) -> Result<Rows> {
         ensure!(!tokens.is_empty(), "no tokens to run");
@@ -753,7 +776,16 @@ impl InklingGpu {
             row_to_f32(t.ty, d, hidden, id as usize, o)?;
         }
         let x = self.card.send(&x)?;
-        self.norm("token_embd_norm.weight", self.card.at(&x), tokens.len())
+        let mut x = self.norm("token_embd_norm.weight", self.card.at(&x), tokens.len())?;
+        // Pictures take the place of their tokens, without that norm.
+        for (at, rows) in &self.seen {
+            let (from, to) = ((*at).max(self.pos), (at + rows.data.len() / hidden).min(self.pos + tokens.len()));
+            if from < to {
+                let values = &rows.data[(from - at) * hidden..(to - at) * hidden];
+                self.card.stream.memcpy_htod(values, &mut x.slice_mut((from - self.pos) * hidden..(to - self.pos) * hidden)).map_err(cuda_err("copying a picture to the GPU"))?;
+            }
+        }
+        Ok(x)
     }
 }
 
@@ -810,6 +842,22 @@ impl Accel for Hosted {
 
     fn run_model(&self, seq: u64, pos0: usize, tokens: &[u32]) -> Result<Vec<f32>> {
         self.with(seq, pos0, |m| Ok(m.forward(tokens, false)?.data))
+    }
+
+    fn open_eyes(&self, path: &std::path::Path) -> Result<()> {
+        let eyes = Eyes::open(path)?;
+        let m = &mut self.lock()?.1;
+        ensure!(eyes.out == m.cfg.hidden, "{} gives {} values per token, the model takes {}", path.display(), eyes.out, m.cfg.hidden);
+        m.eyes = Some(eyes);
+        Ok(())
+    }
+
+    fn can_see(&self) -> bool {
+        self.lock().is_ok_and(|g| g.1.eyes.is_some())
+    }
+
+    fn run_pictures(&self, seq: u64, pos0: usize, tokens: &[u32], pictures: &[(usize, Patches)]) -> Result<Vec<f32>> {
+        self.with(seq, pos0, |m| Ok(m.forward_pictures(tokens, pictures)?.data))
     }
 
     fn run_drafts(&self, seq: u64, pos0: usize, tokens: &[u32]) -> Result<Vec<u32>> {
