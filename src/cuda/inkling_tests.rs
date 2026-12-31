@@ -166,6 +166,37 @@ fn a_chat_goes_on_after_a_break() {
     goes_back(m, &tokens, 200, 0.2);
 }
 
+/// Wrong guesses are taken back: what the convolutions remember is then the same as in a chat without them, but for
+/// rounding, because the tokens ran in other groups.
+#[test]
+fn guesses_can_be_taken_back() {
+    let m = Hosted::new(InklingGpu::new(tiny(), Options { vram: u64::MAX, context: 512, pin: 30_000, profile: false }).unwrap());
+    let tokens: Vec<u32> = (0..400).map(|i| 2 + (i * 37 + i / 7) % 88).collect();
+    for (from, right, wrong) in [(300, 1, 7), (300, 2, 1), (300, 3, 60), (300, 9, 3), (0, 1, 5)] {
+        let state = |id: u64, guesses: bool| {
+            if from > 0 {
+                m.run_model(id, 0, &tokens[..from]).unwrap();
+            }
+            let mut now = tokens[from..from + right].to_vec();
+            if guesses {
+                now.extend((0..wrong).map(|i| 3 + i));
+            }
+            assert_eq!(m.run_drafts(id, from, &now).unwrap().len(), now.len());
+            m.rollback_kv(id, from + right).unwrap();
+            let p = m.park(id).unwrap().unwrap();
+            let c = copied(&p).unwrap();
+            assert_eq!(c.pos, from + right);
+            c.visits.iter().flat_map(|v| v.convs.clone()).collect::<Vec<_>>()
+        };
+        let (got, want) = (state(1, true), state(2, false));
+        let mut off: Vec<f32> = got.iter().zip(&want).map(|(a, b)| size(&a.iter().zip(b).map(|(a, b)| a - b).collect::<Vec<_>>()) / size(b)).collect();
+        off.sort_by(f32::total_cmp);
+        println!("{right} right and {wrong} wrong after {from}: off by {} (middle), {} (worst)", off[off.len() / 2], off[off.len() - 1]);
+        assert!(off[off.len() / 2] < 1e-3 && off[off.len() * 9 / 10] < 0.05);
+        assert!(m.rollback_kv(2, from).is_err());
+    }
+}
+
 /// The same with the real model and a text that takes VRAM from the experts, with a list of experts at the end.
 #[test]
 #[ignore = "needs the model file and a free card"]
