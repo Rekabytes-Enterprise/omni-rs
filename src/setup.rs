@@ -27,7 +27,7 @@ struct Kit {
     /// The first one is the file that `omni serve` opens.
     parts: &'static [Part],
     /// The one of them that reads pictures.
-    images: Option<&'static str>,
+    images: &'static str,
 }
 
 /// The first one is loaded first.
@@ -39,7 +39,7 @@ const KITS: [Kit; 2] = [
         key: "models",
         source: "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06",
         parts: &QWEN4,
-        images: Some(IMAGES),
+        images: QWEN4_IMAGES,
     },
     Kit {
         name: INKLING_NAME,
@@ -48,7 +48,7 @@ const KITS: [Kit; 2] = [
         key: "inkling",
         source: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1",
         parts: &INKLING,
-        images: None,
+        images: INKLING_IMAGES,
     },
 ];
 
@@ -100,11 +100,15 @@ const QWEN4: [Part; 5] = [
     Part { name: "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf", bytes: 27_989_660_224, sha256: "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634" },
     Part { name: "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf", bytes: 4_897_230_240, sha256: "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7" },
     Part { name: "mtp-Qwen4-35B-A3B-Q4_0.gguf", bytes: 1_087_188_640, sha256: "a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57" },
-    Part { name: IMAGES, bytes: 614_194_208, sha256: "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491" },
+    Part { name: QWEN4_IMAGES, bytes: 614_194_208, sha256: "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491" },
 ];
-const IMAGES: &str = "mmproj-Qwen4-35B-A3B-Q8_0.gguf";
+const QWEN4_IMAGES: &str = "mmproj-Qwen4-35B-A3B-Q8_0.gguf";
 
-const INKLING: [Part; 1] = [Part { name: "Inkling-2-Mini-UD-Q4_K_M.gguf", bytes: 16_610_544_608, sha256: "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae" }];
+const INKLING: [Part; 2] = [
+    Part { name: "Inkling-2-Mini-UD-Q4_K_M.gguf", bytes: 16_610_544_608, sha256: "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae" },
+    Part { name: INKLING_IMAGES, bytes: 639_348_160, sha256: "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f" },
+];
+const INKLING_IMAGES: &str = "mmproj-F16.gguf";
 
 /// Disk space to leave free, for saved chats.
 const SPARE_DISK: u64 = 5_000_000_000;
@@ -511,7 +515,7 @@ fn connect(s: &Sizes, yes: bool) -> Result<()> {
     let home = home()?;
     let url = format!("http://127.0.0.1:{PORT}/v1");
     let kits = installed()?;
-    let input = |k: &Kit| if k.images.is_some() { json!(["text", "image"]) } else { json!(["text"]) };
+    let input = json!(["text", "image"]);
     let title = |k: &Kit| if k.name == MODEL_NAME { "Omni Qwen4 35B".to_string() } else { format!("Omni {}", k.title) };
     let levels = |k: &Kit| {
         if k.name == MODEL_NAME {
@@ -522,13 +526,13 @@ fn connect(s: &Sizes, yes: bool) -> Result<()> {
     };
     let for_pi = |k: &Kit| {
         json!({
-            "id": k.name, "name": title(k), "reasoning": true, "input": input(k), "thinkingLevelMap": levels(k),
+            "id": k.name, "name": title(k), "reasoning": true, "input": input, "thinkingLevelMap": levels(k),
             "contextWindow": s.ctx, "maxTokens": LONGEST_ANSWER, "compat": { "supportsReasoningEffort": true }
         })
     };
     let for_opencode = |k: &Kit| {
         json!({
-            "name": title(k), "attachment": k.images.is_some(), "tool_call": true, "modalities": { "input": input(k), "output": ["text"] },
+            "name": title(k), "attachment": true, "tool_call": true, "modalities": { "input": input, "output": ["text"] },
             "limit": { "context": s.ctx, "output": LONGEST_ANSWER }
         })
     };
@@ -608,9 +612,7 @@ pub fn start(a: StartArgs) -> Result<Vec<String>> {
     let mut args: Vec<String> = ["omni", "serve", "--gpu", "--kv8", "--park-gb", "2", "--mtp", "--mtp-depth", "2"].map(String::from).into();
     for (k, dir) in &kits {
         args.push(format!("{}={}", k.name, file(dir, k.parts[0].name)?));
-        if let Some(i) = k.images {
-            args.push(format!("--images={}", file(dir, i)?));
-        }
+        args.push(format!("--images={}", file(dir, k.images)?));
     }
     args.extend([format!("--host={}", a.host), format!("--port={}", a.port), format!("--threads={threads}")]);
     args.extend([format!("--vram-gb={}", s.vram_gb), format!("--ctx={}", s.ctx), format!("--stream-gb={}", s.stream_gb)]);

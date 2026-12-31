@@ -12,6 +12,8 @@ use crate::gguf::{GgmlType, Header, Value};
 use crate::qwen4::{check_needs, Need, Place, Tensors};
 
 pub const ARCH: &str = "inkling2_loop";
+/// What its vision file calls itself.
+pub const PROJECTOR: &str = "inkling2v";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InklingConfig {

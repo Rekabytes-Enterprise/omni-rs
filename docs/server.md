@@ -30,7 +30,7 @@ These are the options for an 8 GB card and 32 GB of RAM. `omni setup` downloads 
 | `--chats`, `--park-gb` | How many chats to keep, and the RAM for the ones that wait |
 | `--threads`, `--cpus` | CPU threads, and the CPUs they may use |
 | `--think` | Think before answering, unless the request says otherwise |
-| `--images` | Read pictures, with this file |
+| `--images` | Read pictures, with this file. With both models, give it twice: each has its own file |
 
 `omni serve --help` lists all of them.
 
@@ -50,9 +50,15 @@ The first one loads at the start. After that, the `model` name in each request p
 
 Apps send pictures the way the OpenAI API does it, as an `image_url` with a `data:image/png;base64,...` address. PNG and JPEG work; the server doesn't fetch web addresses.
 
-A token covers 32 x 32 pixels, and a picture gets 64 to 2,048 tokens. Larger ones are shrunk. A full HD screenshot takes 2,040 tokens and about 8 seconds to read. Questions after that don't read it again.
+| | Qwen4 | Inkling 2 Mini |
+|---|---|---|
+| A token covers | 32 x 32 pixels | 40 x 40 pixels |
+| Size of a picture | 64 to 2,048 tokens | 1 to 2,048 tokens |
+| A full HD screenshot | 2,040 tokens | 1,296 tokens |
 
-Inkling doesn't read pictures yet. One `mmproj-*.gguf` file serves all Qwen4 models given. Its weights stay out of the card's memory: each layer is copied to the card just before its use. The chat's text holds a hash of each picture, so a chat only goes on from a kept one that has the same pictures. A broken picture gets a 400.
+Larger pictures are shrunk. Qwen4 reads a full HD screenshot in about 8 seconds. Questions after that don't read it again.
+
+One `mmproj-*.gguf` file serves all Qwen4 models given, and another one all Inkling models. The weights in it stay out of the card's memory: each layer is copied to the card just before its use. The chat's text holds a hash of each picture, so a chat only goes on from a kept one that has the same pictures. A broken picture gets a 400.
 
 ## Run it as a service
 

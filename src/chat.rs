@@ -90,14 +90,19 @@ fn content_with_pictures(content: Option<&Value>, what: &str, pictures: &mut Has
             out.push_str(&content_text(Some(&json!([p])), what)?);
             continue;
         }
-        let url = p.get("image_url").and_then(|u| u.get("url").unwrap_or(u).as_str()).with_context(|| format!("{what}: a picture has no image_url.url"))?;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        url.hash(&mut h);
-        let mark = format!("<|image_pad {:016x}|>", h.finish());
-        out.push_str(&format!("<|vision_start|>{mark}<|vision_end|>"));
-        pictures.entry(mark).or_insert_with(|| url.to_string());
+        out.push_str(&format!("<|vision_start|>{}<|vision_end|>", picture_mark(p, what, pictures)?));
     }
     Ok(out)
+}
+
+/// The mark that stands for the picture in part `p` of a message. The picture's URL is added to `pictures`.
+pub(crate) fn picture_mark(p: &Value, what: &str, pictures: &mut HashMap<String, String>) -> Result<String> {
+    let url = p.get("image_url").and_then(|u| u.get("url").unwrap_or(u).as_str()).with_context(|| format!("{what}: a picture has no image_url.url"))?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    let mark = format!("<|image_pad {:016x}|>", h.finish());
+    pictures.entry(mark.clone()).or_insert_with(|| url.to_string());
+    Ok(mark)
 }
 
 fn short(v: &Value) -> String {

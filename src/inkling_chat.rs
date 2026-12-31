@@ -15,11 +15,14 @@ use std::collections::HashMap;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
 
-use crate::chat::{content_text, message_tool_calls, partial_marker, signature, sorted, tool_results_in_order, Delta, Effort, Prompt, ToolCall};
+use crate::chat::{content_text, message_tool_calls, partial_marker, picture_mark, signature, sorted, tool_results_in_order, Delta, Effort, Prompt, ToolCall};
 
 const MODEL: &str = "<|message_model|>";
 const THINKING: &str = "<|content_thinking|>";
 const TEXT: &str = "<|content_text|>";
+const PICTURE: &str = "<|content_image|>";
+/// The token that a picture's tokens have.
+pub const PICTURE_TOKEN: &str = "<|unused_200054|>";
 const CALL: &str = "<|content_invoke_tool_json|>";
 const END: &str = "<|end_message|>";
 /// The token that ends an answer.
@@ -51,6 +54,7 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, effort: Effort, exact
     ensure!(!messages.is_empty(), "messages is empty");
     let mut out = String::new();
     let mut setup_end = None;
+    let mut pictures = HashMap::new();
     if let Some(tools) = tools.filter(|t| !t.is_empty()) {
         let specs: Vec<Value> = tools
             .iter()
@@ -74,13 +78,23 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, effort: Effort, exact
     for (i, msg) in tool_results_in_order(messages).into_iter().enumerate() {
         let r = msg.get("role").and_then(Value::as_str).with_context(|| format!("message {i} has no role"))?;
         let what = format!("message {i} ({r})");
-        // Each part of a content is a message of its own.
+        // Each part of a content is a message of its own: its kind, and its text or a picture's mark.
         let parts = match msg.get("content") {
-            Some(Value::Array(parts)) => parts.iter().map(|p| content_text(Some(&json!([p])), &what)).collect::<Result<Vec<_>>>()?,
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .map(|p| {
+                    if p.get("type").and_then(Value::as_str) != Some("image_url") {
+                        return Ok((TEXT, content_text(Some(&json!([p])), &what)?));
+                    }
+                    ensure!(r == "user" || r == "tool", "{what}: only user and tool messages can have pictures");
+                    Ok((PICTURE, picture_mark(p, &what, &mut pictures)?))
+                })
+                .collect::<Result<Vec<_>>>()?,
             None | Some(Value::Null) => vec![],
-            other => vec![content_text(other, &what)?],
+            other => vec![(TEXT, content_text(other, &what)?)],
         };
-        let texts = |head: &str| parts.iter().map(|p| format!("{head}{TEXT}{p}{END}")).collect::<String>();
+        let texts = |head: &str| parts.iter().map(|(kind, p)| format!("{head}{kind}{p}{END}")).collect::<String>();
+        let all = || parts.iter().map(|p| p.1.as_str()).collect::<String>();
         let system = r == "system" || r == "developer";
         if !system {
             out.push_str(&effort.take().unwrap_or_default());
@@ -95,7 +109,7 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, effort: Effort, exact
             }
             "assistant" => {
                 let calls = message_tool_calls(msg, &what)?;
-                if let Some(text) = exact.get(&signature(&parts.concat(), &calls)) {
+                if let Some(text) = exact.get(&signature(&all(), &calls)) {
                     out.push_str(text);
                     continue;
                 }
@@ -103,7 +117,7 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, effort: Effort, exact
                 if let Some(t) = reasoning {
                     out.push_str(&format!("{MODEL}{THINKING}{t}{END}"));
                 }
-                if !parts.concat().is_empty() || (calls.is_empty() && reasoning.is_none()) {
+                if !all().is_empty() || (calls.is_empty() && reasoning.is_none()) {
                     out.push_str(&texts(MODEL));
                 }
                 for c in &calls {
@@ -123,7 +137,7 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, effort: Effort, exact
     let answer_start = out.len();
     // The model writes the kind of content itself.
     out.push_str(MODEL);
-    Ok(Prompt { text: out, answer_start, setup_end, pictures: HashMap::new() })
+    Ok(Prompt { text: out, answer_start, setup_end, pictures })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -285,7 +299,10 @@ mod tests {
         for (i, c) in cases.as_array().unwrap().iter().enumerate() {
             let tools = c["tools"].as_array().map(Vec::as_slice);
             let p = render(c["messages"].as_array().unwrap(), tools, Effort::from_name(c["effort"].as_str().unwrap()), &HashMap::new()).unwrap();
-            assert_eq!(p.text, format!("{}<|message_model|>", c["text"].as_str().unwrap()), "case {i}");
+            // The template has one token where the server puts a picture's.
+            let text = p.pictures.keys().fold(p.text.clone(), |t, mark| t.replace(mark.as_str(), PICTURE_TOKEN));
+            assert_eq!(text, format!("{}<|message_model|>", c["text"].as_str().unwrap()), "case {i}");
+            assert_eq!(p.pictures.is_empty(), !c["name"].as_str().unwrap().starts_with("pictures"));
             assert_eq!(&p.text[p.answer_start..], MODEL);
             assert_eq!(p.setup_end.is_some(), tools.is_some());
         }

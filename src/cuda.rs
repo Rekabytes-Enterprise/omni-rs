@@ -1285,11 +1285,23 @@ pub struct Gpu {
 }
 
 fn kernel_source() -> String {
-    format!("{KERNELS}{}{}{}{}", qwen4::KERNELS[0], gemm16::KERNELS, qwen4::KERNELS[1], qwen4::EYE_KERNELS)
+    format!("{KERNELS}{}{}{}\n#define EYE_EPS 1e-6f\n{}", qwen4::KERNELS[0], gemm16::KERNELS, qwen4::KERNELS[1], qwen4::EYE_KERNELS)
 }
 
 fn cuda_err<E: std::fmt::Debug>(what: impl std::fmt::Display) -> impl FnOnce(E) -> anyhow::Error {
     move |e| anyhow!("{what}: {e:?}")
+}
+
+/// Gives back the VRAM of buffers that were freed.
+fn trim_pool(ctx: &CudaContext) -> Result<()> {
+    use cudarc::driver::sys;
+    if !ctx.has_async_alloc() {
+        return Ok(());
+    }
+    ctx.synchronize().map_err(cuda_err("waiting before trimming the memory pool"))?;
+    let mut pool = std::ptr::null_mut();
+    // SAFETY: the device is open; only memory that nothing uses is released.
+    unsafe { sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result().and_then(|_| sys::cuMemPoolTrimTo(pool, 0).result()) }.map_err(cuda_err("trimming the memory pool"))
 }
 
 /// Keeps freed buffers for the next kernels, because reserving 16 MB again takes about 1 ms. Buffers of an earlier
@@ -1414,14 +1426,7 @@ impl Gpu {
 
     /// Hands the pool's unused memory back to the card.
     fn trim_pool(&self) -> Result<()> {
-        use cudarc::driver::sys;
-        if !self.ctx.has_async_alloc() {
-            return Ok(());
-        }
-        self.ctx.synchronize().map_err(cuda_err("waiting before trimming the memory pool"))?;
-        let mut pool = std::ptr::null_mut();
-        // SAFETY: the device is open; only memory that nothing uses is released.
-        unsafe { sys::cuDeviceGetDefaultMemPool(&mut pool, self.ctx.cu_device()).result().and_then(|_| sys::cuMemPoolTrimTo(pool, 0).result()) }.map_err(cuda_err("trimming the memory pool"))
+        trim_pool(&self.ctx)
     }
 
     pub fn has(&self, name: &str) -> bool {

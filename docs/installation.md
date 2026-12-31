@@ -71,7 +71,7 @@ curl http://localhost:8090/v1/chat/completions -H "Content-Type: application/jso
 | Model | Download | Pictures |
 |---|---|---|
 | Qwen4-35B-A3B | 35 GB | yes |
-| Inkling 2 Mini | 17 GB | not yet |
+| Inkling 2 Mini | 17 GB | yes |
 
 With both installed, pick one in your app by its name. `omni start` serves both on the same address and loads Qwen4 first. When a request names the other one, Omni changes to it, which takes up to half a minute. Each model keeps its own chats.
 

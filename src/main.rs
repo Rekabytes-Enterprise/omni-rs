@@ -214,9 +214,10 @@ enum Cmd {
         /// chat is dropped when over it.
         #[arg(long, default_value_t = settings::PARK_GB)]
         park_gb: f64,
-        /// Let Qwen4 read PNG and JPEG pictures, with this file (mmproj-*.gguf).
+        /// Read PNG and JPEG pictures, with this file (mmproj-*.gguf). Each kind of model needs its own, so this can be
+        /// given more than once.
         #[arg(long, value_name = "FILE")]
-        images: Option<PathBuf>,
+        images: Vec<PathBuf>,
         #[command(flatten)]
         exp: ExpArgs,
         #[command(flatten)]
