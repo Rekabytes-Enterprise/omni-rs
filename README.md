@@ -57,22 +57,16 @@ When a token needs an expert that isn't on the card, there are two ways to go on
 
 ## What you need
 
-| | Minimum | Best |
-|---|---|---|
-| System | 64-bit Linux | 64-bit Linux |
-| Card | NVIDIA with 6 GB, driver 550 | NVIDIA with 8 GB or more |
-| RAM | 16 GB, with 12 GB free | 32 GB, with 19 GB free |
-| Free space | 40 GB, on an SSD | 40 GB, on a fast NVMe SSD |
+This is the setup we tested. We haven't tested smaller PCs or other cards yet, so we don't list them.
 
-The RAM that other programs leave free decides the speed. A desktop with a browser can take 8 GB:
+| | |
+|---|---|
+| System | 64-bit Linux |
+| Card | NVIDIA with 8 GB, driver 580 |
+| RAM | 32 GB, with 19 GB free |
+| Free space | 40 GB, on an NVMe SSD |
 
-| RAM in the PC | Other programs use | Left for Omni | Writing code |
-|---|---|---|---:|
-| 32 GB | up to 12 GB | 19 GB | about 70 tokens/s |
-| 16 GB | 4 GB, a server without a screen | 12 GB | 20 to 32 tokens/s |
-| 16 GB | 8 GB, a desktop | 8 GB | about 15 tokens/s |
-
-On the PC you work on, use 32 GB. With 16 GB, Omni fits better on a spare PC that does nothing else.
+Other programs can use up to 12 GB of the RAM. If they use more, Omni gets slower.
 
 ### Tested on
 
@@ -101,7 +95,7 @@ omni setup
 omni start
 ```
 
-`omni setup` checks the PC, asks which model you want, downloads it and tests it: Qwen4-35B-A3B (35 GB), Inkling 2 Mini (17 GB) or both. It can also limit the card's power, and add Omni to Pi and OpenCode. Any other app that speaks the OpenAI API can use `http://localhost:8090/v1`.
+`omni setup` checks the PC, asks which model you want, downloads it and tests it: Qwen4-35B-A3B (35 GB), Inkling 2 Mini (18 GB) or both. It can also limit the card's power, and add Omni to Pi and OpenCode. Any other app that speaks the OpenAI API can use `http://localhost:8090/v1`.
 
 [docs/installation.md](docs/installation.md) has all commands, how to update, how to let other devices in, and how to build Omni yourself.
 
@@ -110,7 +104,7 @@ omni start
 - Tested on [one PC](#tested-on), and on Linux only
 - One request at a time; others wait
 - PNG and JPEG pictures only, no video. A picture larger than about full HD is made smaller first
-- `temperature` stops at 0.7, because higher values mixed other languages into the text
+- With Qwen4, `temperature` stops at 0.7, because higher values mixed other languages into the text
 
 ## More
 

@@ -20,8 +20,8 @@ fn commas(n: usize) -> String {
 #[test]
 fn docs_match_the_settings() {
     let needs = [
-        ("README.md", format!("NVIDIA with {LEAST_VRAM_GB} GB, driver {DRIVER} | NVIDIA with {FULL_VRAM_GB} GB or more")),
-        ("README.md", format!("| RAM | {LEAST_RAM_GB} GB, with 12 GB free | {BEST_RAM_GB} GB,")),
+        ("README.md", format!("NVIDIA with {FULL_VRAM_GB} GB, driver")),
+        ("README.md", format!("| RAM | {BEST_RAM_GB} GB, with 19 GB free")),
         ("README.md", format!("http://localhost:{PORT}/v1")),
         ("docs/installation.md", format!("http://localhost:{PORT}/v1")),
     ];
@@ -48,7 +48,9 @@ fn docs_match_the_settings() {
         (server, format!("64 to {} tokens", commas(MOST_PICTURE_TOKENS))),
         (server, format!("an answer can have {} tokens", commas(LONGEST_ANSWER))),
         (server, format!("half of an answer's limit, and {} tokens at most", commas(MOST_THINKING))),
-        (server, format!("Values from {MOST_TEMPERATURE} to 2 count as {MOST_TEMPERATURE}")),
+        (server, format!("values from {MOST_TEMPERATURE} to 2 count as {MOST_TEMPERATURE}")),
+        (server, format!("Inkling uses {INKLING_TEMPERATURE}")),
+        (server, format!("Inkling's highest is {INKLING_TEMPERATURE}")),
     ]);
     let wrong: Vec<String> = expected.iter().filter(|(file, s)| !read(file).contains(s.as_str())).map(|(file, s)| format!("  {file} should say: {s}")).collect();
     assert!(wrong.is_empty(), "the docs don't match src/settings.rs:\n{}", wrong.join("\n"));
@@ -60,7 +62,7 @@ fn readme_results_are_in_the_benchmark() {
     let (readme, benchmark) = (std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap(), read("docs/benchmark.md"));
     let is_result = |l: &&str| l.starts_with('|') && (l.ends_with(" tokens/s |") || l.trim_end_matches(" |").rsplit("| ").next().is_some_and(|r| r.split_once(" of ").is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())));
     let rows: Vec<&str> = readme.lines().filter(is_result).collect();
-    assert!(rows.len() > 12, "the README's results are missing");
+    assert!(rows.len() >= 12, "the README's results are missing");
     for row in rows {
         let result = row.trim_matches('|').rsplit('|').next().unwrap().trim();
         assert!(benchmark.contains(result), "docs/benchmark.md doesn't have this result from the README: {row}");

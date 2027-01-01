@@ -107,20 +107,6 @@ The speed depends on what the model writes, so compare only numbers from the sam
 | Eight coding tasks solved, with thinking | 8 of 8 |
 | Eight coding tasks solved, without thinking | 7 of 8 |
 
-### Smaller PCs
-
-These ran on the same PC, with less memory allowed. The model wrote one short Python class, which goes faster than the coding tasks above.
-
-| | Writing one class |
-|---|---:|
-| 8 GB card, 19 GB of RAM free | about 70 tokens/s |
-| 6 GB card, 19 GB of RAM free | about 64 tokens/s |
-| 8 GB card, 19 GB of RAM free, a screen using 0.9 GB of the card | about 67 tokens/s |
-| 8 GB card, 12 GB of RAM free | 20 to 32 tokens/s |
-| 8 GB card, 8 GB of RAM free | about 15 tokens/s |
-
-A 4 GB card can't hold the model's fixed parts.
-
 ## What these numbers can't tell you
 
 - Each part of the database test ran once. Another run could score differently.
