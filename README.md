@@ -141,4 +141,4 @@ Omni is open source under the [MIT license](LICENSE). The models have their own 
 | Copyright | © 2026 Rekabytes Enterprise |
 | Registration (SSM) | 202503277241 (IP0614333-M) |
 | Business | Registered in Malaysia under the Registration of Businesses Act 1956 |
-| Contact | [hello@rekabytes.com](mailto:hello@rekabytes.com) |
+| Contact | [rekabytes.dev@gmail.com](mailto:rekabytes.dev@gmail.com) |
