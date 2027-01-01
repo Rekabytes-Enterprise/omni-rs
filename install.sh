@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Omni for this user, without sudo. Run it again to update.
 #   curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh
-# For one version, add it at the end: ... | sh -s -- v0.1.3
+# For one version, add it at the end: ... | sh -s -- v0.2.0
 # docs/installation.md tells how to remove it.
 set -eu
 
