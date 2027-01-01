@@ -267,7 +267,7 @@ fn tiles_only_round() {
     let x = rng.rows(n + 3, cols).data;
     // The rows of x that the tokens use: some twice, some never.
     let tok: Vec<i32> = (0..n).map(|_| (rng.next() as usize % (n + 3)) as i32).collect();
-    for ty in [WType::F32, WType::Q4K, WType::Q8] {
+    for ty in [WType::F32, WType::Q4K, WType::Q6K, WType::Q8] {
         let (ty_i, row_bytes) = layout(ty, cols).unwrap();
         // Weights as stored, and as the kernel should see them, times UP = 256.
         let mut bytes = vec![0u8; rows * row_bytes];
@@ -285,6 +285,14 @@ fn tiles_only_round() {
                     b[2..4].copy_from_slice(&f16::from_f32(2e-3).to_le_bytes());
                 }
                 crate::kquant::dequant_q4k(&bytes, &mut w);
+                w.iter_mut().for_each(|v| *v = round(*v * 256.0) as f32);
+            }
+            WType::Q6K => {
+                bytes.iter_mut().for_each(|b| *b = rng.next() as u8);
+                for b in bytes.chunks_exact_mut(210) {
+                    b[208..].copy_from_slice(&f16::from_f32(3e-5).to_le_bytes());
+                }
+                crate::kquant::dequant_q6k(&bytes, &mut w);
                 w.iter_mut().for_each(|v| *v = round(*v * 256.0) as f32);
             }
             _ => {
@@ -493,7 +501,7 @@ fn experts() {
     for (count, limit) in [(16, 1e-5), (5, 0.02)] {
         let (Some(g), r) = (gpu(count), reference()) else { return };
         let mut rng = Rng(7);
-        for n in [1, 7, 60] {
+        for n in [1, 2, 3, 1, 7, 60] {
             let x = rng.rows(n, 256);
             let y = g.experts(1, &g.send(&x.data).unwrap(), n).unwrap();
             let e = rms_error(&g.fetch(&y).unwrap(), &r.experts(1, &x).unwrap().data);

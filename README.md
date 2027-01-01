@@ -94,7 +94,7 @@ The installer was also tested on a clean Ubuntu 22.04.
 
 ### Windows
 
-**Not tested yet.** Omni only runs on Linux for now. Windows alone can use 7 to 8 GB of RAM, so a Windows PC would need 32 GB.
+Windows x64 support is experimental. [Build Omni from source](docs/installation.md#windows) and run the executable directly from PowerShell. The installer below is for Linux.
 
 ## Install
 
@@ -110,7 +110,7 @@ omni start
 
 ## Limits
 
-- Tested on [one PC](#tested-on), and on Linux only
+- Published benchmarks were run on [one Linux PC](#tested-on)
 - One request at a time; others wait
 - PNG and JPEG pictures only, no video. A picture larger than about full HD is made smaller first
 - With Qwen4, `temperature` stops at 0.7, because higher values mixed other languages into the text

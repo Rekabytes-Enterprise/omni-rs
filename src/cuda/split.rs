@@ -117,9 +117,11 @@ impl Split {
         if self.per_layer == 0 || count < WORTH {
             return Ok(None);
         }
-        let list = self.list(layer);
-        if let Some(&(old, least)) = list.last().filter(|_| list.len() >= self.per_layer) {
-            if count < 2.0 * least + WORTH {
+        // Only the least missed expert is needed. Break ties as list().last() does.
+        let pinned = (0..counts.len()).filter(|&i| self.has(layer, i));
+        if pinned.clone().count() >= self.per_layer {
+            let old = pinned.rev().min_by(|&a, &b| counts[a].total_cmp(&counts[b])).context("empty pinned expert cache")?;
+            if count < 2.0 * counts[old] + WORTH {
                 return Ok(None);
             }
             self.leave(layer, old, stream)?;

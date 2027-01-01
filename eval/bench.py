@@ -7,6 +7,7 @@
 
 Parts: code (HumanEval, 164 tasks), math (GSM8K, first 150), tools, facts, language, and pictures (40 questions
 about the 20 pictures in eval/pictures), which only runs when it's named and needs a server with --images.
+On Windows select parts explicitly. The code part needs the Linux sandbox. OMNI_MODEL overrides the GGUF for exact.
 For `run`, --model NAME picks one of the server's models and --port another port.
 A run that was stopped goes on where it left off. Test data is kept in ~/.cache/omni-ref.
 """
@@ -14,7 +15,7 @@ import base64, gzip, json, math, os, re, subprocess, sys, time, unicodedata, url
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.expanduser("~/.cache/omni-ref/")
-MODEL = os.path.expanduser("~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+MODEL = os.path.expanduser(os.environ.get("OMNI_MODEL", "~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"))
 SOURCES = {
     "he.jsonl.gz": "https://raw.githubusercontent.com/openai/human-eval/master/data/HumanEval.jsonl.gz",
     "gsm8k.jsonl": "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl",
@@ -58,7 +59,7 @@ def passes(program):
 
 
 def code():
-    for line in gzip.open(data("he.jsonl.gz"), "rt"):
+    for line in gzip.open(data("he.jsonl.gz"), "rt", encoding="utf-8"):
         t = json.loads(line)
         def judge(answer, _, t=t):
             m = re.search(r"```(?:python|py)?\s*\n(.*?)```", answer, re.S)
@@ -71,7 +72,7 @@ def numbers(s):
 
 
 def maths():
-    for i, line in enumerate(open(data("gsm8k.jsonl"))):
+    for i, line in enumerate(open(data("gsm8k.jsonl"), encoding="utf-8")):
         if i == 150:
             break
         t = json.loads(line)
@@ -113,7 +114,7 @@ FACTS = ["Osman Baki", "nine brass compasses", "05:40", "velvet-otter-62", "waln
 
 def facts():
     for name in ("p8k", "p32k"):
-        yield f"facts/{name}", open(f"{DATA}long/{name}.txt").read(), 250, {}, lambda a, _: all(f.lower() in a.lower() for f in FACTS)
+        yield f"facts/{name}", open(f"{DATA}long/{name}.txt", encoding="utf-8").read(), 250, {}, lambda a, _: all(f.lower() in a.lower() for f in FACTS)
 
 
 def latin(text, _):
@@ -139,7 +140,7 @@ def plain(s):
 
 def pictures():
     folder = ROOT + "/eval/pictures/"
-    with open(folder + "questions.json") as f:
+    with open(folder + "questions.json", encoding="utf-8") as f:
         cases = json.load(f)
     for c in cases:
         judge = lambda answer, _, c=c: plain(answer) in [plain(a) for a in c["answers"]]
@@ -156,14 +157,15 @@ def path(label):
 
 def load(label):
     try:
-        return json.load(open(path(label)))
+        with open(path(label), encoding="utf-8") as f:
+            return json.load(f)
     except FileNotFoundError:
         return {}
 
 
 def save(label, result):
     os.makedirs(os.path.dirname(path(label)), exist_ok=True)
-    with open(path(label) + ".new", "w") as f:
+    with open(path(label) + ".new", "w", encoding="utf-8") as f:
         json.dump(result, f, indent=0, ensure_ascii=False)
     os.replace(path(label) + ".new", path(label))
 
@@ -173,7 +175,10 @@ def run(label, parts):
     result.setdefault("about", {"commit": subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(), "date": time.strftime("%Y-%m-%d")})
     if result.setdefault("model", OPTIONS["model"]) != OPTIONS["model"]:
         sys.exit(f"{label} is a run of the model {result['model']}. Choose another label.")
-    for part in parts or [p for p in PARTS if p != "pictures"]:
+    parts = parts or [p for p in PARTS if p != "pictures"]
+    if "code" in parts and not sys.platform.startswith("linux"):
+        sys.exit("The code part requires Linux with bwrap and prlimit. Select parts explicitly, e.g. run LABEL tools language.")
+    for part in parts:
         done = result.setdefault(part, {})
         for name, text, limit, more, judge in PARTS[part]():
             if name in done:
@@ -194,7 +199,8 @@ def run(label, parts):
 def exact(label):
     result = load(label)
     for name in ("prose", "code", "mixed"):
-        out = subprocess.run([ROOT + "/target/release/omni", "reference", MODEL, "--file", f"{DATA}bench/exact-{name}.txt", "--compare-gpu"], capture_output=True, text=True)
+        executable = os.path.join(ROOT, "target", "release", "omni.exe" if os.name == "nt" else "omni")
+        out = subprocess.run([executable, "reference", MODEL, "--file", f"{DATA}bench/exact-{name}.txt", "--compare-gpu"], capture_output=True, encoding="utf-8")
         result.setdefault("exact", {})[name] = out.stdout[-3000:]
         save(label, result)
         print(f"== {name} (exit {out.returncode})\n{out.stdout[-1200:]}{out.stderr[-600:] if out.returncode else ''}", flush=True)

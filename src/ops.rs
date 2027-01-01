@@ -52,6 +52,21 @@ pub fn row_to_f32(ty: GgmlType, data: &[u8], cols: usize, row: usize, out: &mut 
             let rb = cols / 32 * 18;
             dequant_q8_0(&q4_0_to_q8_0(&data[row * rb..(row + 1) * rb]), out);
         }
+        GgmlType::Q5_0 => {
+            let rb = cols / 32 * 22;
+            let bytes = &data[row * rb..(row + 1) * rb];
+            for (block, values) in bytes.chunks_exact(22).zip(out.chunks_exact_mut(32)) {
+                let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
+                // Each packed byte holds the low four bits of values i and i + 16.
+                let high = u32::from_le_bytes(block[2..6].try_into().unwrap());
+                for (i, &packed) in block[6..].iter().enumerate() {
+                    let first = (packed & 15) | (((high >> i) & 1) as u8) << 4;
+                    let second = (packed >> 4) | (((high >> (i + 16)) & 1) as u8) << 4;
+                    values[i] = (first as i8 - 16) as f32 * scale;
+                    values[i + 16] = (second as i8 - 16) as f32 * scale;
+                }
+            }
+        }
         GgmlType::Q4K => {
             let rb = cols / crate::kquant::QK_K * crate::kquant::Q4K_BYTES;
             crate::kquant::dequant_q4k(&data[row * rb..(row + 1) * rb], out);
@@ -295,6 +310,20 @@ pub(crate) fn quantize_q8_0(x: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q5_0_embedding_row() {
+        let ty = GgmlType::from_u32(6);
+        assert_eq!(ty.block(), Some((32, 22)));
+        let mut data = [0u8; 44];
+        data[22..24].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        data[24..28].copy_from_slice(&0x80000001u32.to_le_bytes());
+        data[28] = 0x21;
+        data[43] = 0xff;
+        let mut values = [0.0; 32];
+        row_to_f32(ty, &data, 32, 1, &mut values).unwrap();
+        assert_eq!([values[0], values[15], values[16], values[31]], [0.5, -0.5, -7.0, 7.5]);
+    }
 
     #[test]
     fn tokens_are_drawn_by_their_odds() {

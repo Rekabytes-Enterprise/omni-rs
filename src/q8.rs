@@ -375,15 +375,38 @@ pub fn pin_to_cpus(cpus: &[usize]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn pin_to_cpus(cpus: &[usize]) -> Result<()> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
+    ensure!(!cpus.is_empty(), "--cpus needs at least one CPU number");
+    let mut mask = 0usize;
+    for &c in cpus {
+        ensure!(c < usize::BITS as usize, "CPU number {c} is too large");
+        mask |= 1usize << c;
+    }
+    // SAFETY: the pseudo-handle identifies this process.
+    if unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) } == 0 {
+        bail!("pinning to CPUs {cpus:?} failed: {}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn pin_to_cpus(_cpus: &[usize]) -> Result<()> {
-    bail!("--cpus is only supported on Linux")
+    bail!("--cpus is only supported on Linux and Windows")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ops::quantize_q8_0;
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_invalid_affinity_masks() {
+        assert!(pin_to_cpus(&[]).is_err());
+        assert!(pin_to_cpus(&[usize::BITS as usize]).is_err());
+    }
 
     fn matrix(rows: usize, cols: usize) -> (Vec<f32>, Vec<u8>, Vec<f32>) {
         let w: Vec<f32> = (0..rows * cols).map(|i| ((i * 7919) % 211) as f32 / 100.0 - 1.05).collect();
