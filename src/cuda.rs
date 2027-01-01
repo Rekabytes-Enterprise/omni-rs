@@ -933,6 +933,8 @@ struct ExpertCache {
     misses: u64,
     fills: u64,
     swaps: u64,
+    picks_ns: u64,
+    cpu_ns: u64,
     upkeep_ns: u64,
     /// Pinned buffers for one expert each, used in turn. An expert goes from the file into one, then to VRAM on
     /// the copy stream.
@@ -1875,6 +1877,8 @@ impl Gpu {
             misses: 0,
             fills: 0,
             swaps: 0,
+            picks_ns: 0,
+            cpu_ns: 0,
             upkeep_ns: 0,
             staging,
             next_stage: 0,
@@ -1921,8 +1925,8 @@ impl Gpu {
     fn load_expert(&self, ec: &mut ExpertCache, layer: usize, e: usize, slot: usize) -> Result<()> {
         let base = (layer * ec.slots + slot) * ec.slot_bytes;
         let sb = ec.slot_bytes;
-        if let Some(read) = ec.read.get(layer).and_then(Option::as_ref) {
-            self.copy_stream.wait(read).map_err(cuda_err("waiting for the layer's expert kernels"))?;
+        if let Some(read) = ec.read.get_mut(layer).and_then(Option::take) {
+            self.copy_stream.wait(&read).map_err(cuda_err("waiting for the layer's expert kernels"))?;
         }
         // Already in the pinned streaming tier: one DMA, no memcpy.
         if let Some(t) = ec.tier.as_mut().filter(|t| t.map[layer][e] >= 0) {
@@ -1942,7 +1946,11 @@ impl Gpu {
             for k in 0..3 {
                 let (_, per, ..) = ec.parts[layer][k];
                 let (_, file_off) = ec.src[layer][k];
-                ec.files[layer].release(file_off + e * per, per);
+                if ec.calls[layer] == 0 {
+                    ec.files[layer].release(file_off + e * per, per);
+                } else {
+                    ec.files[layer].release_expert(file_off + e * per, per);
+                }
             }
         }
         let old = ec.owner[layer][slot];
@@ -2271,7 +2279,7 @@ impl Gpu {
             for k in 0..3 {
                 let (_, per, ..) = ec.parts[layer][k];
                 let (_, file_off) = ec.src[layer][k];
-                ec.files[layer].release(file_off + e * per, per);
+                ec.files[layer].release_expert(file_off + e * per, per);
             }
             let old = tier.owner[layer][slot];
             if old >= 0 {
@@ -2486,7 +2494,7 @@ impl Gpu {
         let ec = g.as_ref()?;
         let total = (ec.hits + ec.misses).max(1);
         Some(format!(
-            "expert cache: {} of {} experts per layer in VRAM, {:.0}% of lookups hit, {} filled, {} swapped, upkeep {:.0} ms ({:.3} ms per load, {:.0} ms of it copying from RAM){}",
+            "expert cache: {} of {} experts per layer in VRAM, {:.0}% of lookups hit, {} filled, {} swapped, upkeep {:.0} ms ({:.3} ms per load, {:.0} ms of it copying from RAM){}{}",
             ec.slots,
             ec.map.first().map(Vec::len).unwrap_or(0),
             100.0 * ec.hits as f64 / total as f64,
@@ -2495,6 +2503,9 @@ impl Gpu {
             ec.upkeep_ns as f64 / 1e6,
             ec.upkeep_ns as f64 / 1e6 / (ec.fills + ec.swaps).max(1) as f64,
             ec.copy_ns as f64 / 1e6,
+            if ec.picks_ns + ec.cpu_ns > 0 {
+                format!("; route wait {:.1} ms, CPU experts {:.1} ms", ec.picks_ns as f64 / 1e6, ec.cpu_ns as f64 / 1e6)
+            } else { String::new() },
             match &ec.tier {
                 Some(t) => format!("; streaming tier: {} per layer in pinned RAM, {} filled, {} misses ran on the GPU from it", t.per_layer, t.fills, ec.streamed),
                 None => ec.split.as_ref().map_or(String::new(), |s| {

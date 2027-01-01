@@ -97,6 +97,7 @@ pub enum GgmlType {
     BF16,
     /// 4-bit values, 32 per block, with one f16 scale.
     Q4_0,
+    Q5_0,
     Q8_0,
     Q4K,
     Q5K,
@@ -115,6 +116,7 @@ impl GgmlType {
             0 => Self::F32,
             1 => Self::F16,
             2 => Self::Q4_0,
+            6 => Self::Q5_0,
             8 => Self::Q8_0,
             12 => Self::Q4K,
             13 => Self::Q5K,
@@ -136,6 +138,7 @@ impl GgmlType {
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
             Self::Q4_0 | Self::IQ4NL => (32, 18),
+            Self::Q5_0 => (32, 22),
             Self::NVFP4 => (64, 36),
             Self::Other(_) => return None,
         })
@@ -371,8 +374,8 @@ impl GgufFile {
         Ok(self.bases[t.part] + (self.header.data_offsets[t.part] + t.offset) as usize)
     }
 
-    /// Drops this process's pages for a byte range, to free RAM. They are read from the disk again if needed. The
-    /// range must lie in one part.
+    /// Asks the OS to trim whole pages from this process's working set.
+    /// The range must lie in one part.
     pub fn release(&self, start: usize, len: usize) {
         const PAGE: usize = 4096;
         let part = self.bases.partition_point(|&b| b <= start).saturating_sub(1);
@@ -381,9 +384,20 @@ impl GgufFile {
         let s = start.div_ceil(PAGE) * PAGE;
         let e = ((start + len) / PAGE * PAGE).min(map.len());
         if e > s {
-            // SAFETY: the mapping is read-only and file-backed, so dropping pages
-            // only means they are read from the file again on the next access.
-            let _ = unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, s, e - s) };
+            Self::release_pages(map, s, e - s);
+        }
+    }
+
+    fn release_pages(map: &Mmap, from: usize, len: usize) {
+        // SAFETY: these pages are backed by a read-only file and can be faulted back in.
+        #[cfg(unix)]
+        let _ = unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, from, len) };
+        #[cfg(windows)]
+        {
+            // On unlocked pages VirtualUnlock trims the working set and returns ERROR_NOT_LOCKED.
+            let pages = &map[from..from + len];
+            // SAFETY: the slice stays mapped for the call. VirtualUnlock doesn't write to it.
+            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(pages.as_ptr().cast(), pages.len()) };
         }
     }
 
@@ -400,23 +414,76 @@ impl GgufFile {
 
     /// Tells the system that this range is read in small pieces all over, so it
     /// shouldn't read ahead.
+    #[cfg(unix)]
     pub fn expect_random_reads(&self, start: usize, len: usize) {
         if let Some((map, from, n)) = self.pages_around(start, len) {
             let _ = map.advise_range(memmap2::Advice::Random, from, n);
         }
     }
 
+    // Windows has no per-range random access hint for file mappings.
+    #[cfg(windows)]
+    pub fn expect_random_reads(&self, _start: usize, _len: usize) {}
+
     pub fn prefetch(&self, start: usize, len: usize) {
-        if let Some((map, from, n)) = self.pages_around(start, len) {
+        self.prefetch_ranges([(start, len)]);
+    }
+
+    pub fn prefetch_ranges(&self, ranges: impl IntoIterator<Item = (usize, usize)>) {
+        let pages = ranges.into_iter().filter_map(|(start, len)| self.pages_around(start, len));
+        #[cfg(unix)]
+        for (map, from, n) in pages {
             let _ = map.advise_range(memmap2::Advice::WillNeed, from, n);
         }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut batch = [WIN32_MEMORY_RANGE_ENTRY::default(); 64];
+            let mut pages = pages.peekable();
+            while pages.peek().is_some() {
+                let mut count = 0;
+                for (map, from, n) in pages.by_ref().take(batch.len()) {
+                    batch[count] = WIN32_MEMORY_RANGE_ENTRY {
+                        VirtualAddress: map[from..from + n].as_ptr().cast_mut().cast(),
+                        NumberOfBytes: n,
+                    };
+                    count += 1;
+                }
+                // SAFETY: all count entries point inside live mappings of this process.
+                unsafe { PrefetchVirtualMemory(GetCurrentProcess(), count, batch.as_ptr(), 0) };
+            }
+        }
+    }
+
+    pub fn release_expert(&self, start: usize, len: usize) {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            // Keep recently copied weights available to CPU misses while RAM is plentiful.
+            static KEEP_UNTIL: AtomicU64 = AtomicU64::new(0);
+            // SAFETY: the clock takes no arguments and status is a sized output buffer.
+            unsafe {
+                let now = GetTickCount64();
+                if now < KEEP_UNTIL.load(Relaxed) {
+                    return;
+                }
+                let mut status = MEMORYSTATUSEX::default();
+                status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+                if GlobalMemoryStatusEx(&mut status) != 0 && status.ullAvailPhys > (4 << 30) {
+                    KEEP_UNTIL.store(now + 250, Relaxed);
+                    return;
+                }
+            }
+        }
+        self.release(start, len);
     }
 
     /// Like `release`, but also drops the pages at the edges of the range.
     pub fn release_around(&self, start: usize, len: usize) {
         if let Some((map, from, n)) = self.pages_around(start, len) {
-            // SAFETY: as in `release`.
-            let _ = unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, from, n) };
+            Self::release_pages(map, from, n);
         }
     }
 
@@ -589,6 +656,23 @@ mod tests {
             std::fs::write(dir.join(n), b).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn mapped_data_survives_page_hints() {
+        let mut bytes = tiny_gguf();
+        bytes.resize(3 * 4096 + 17, 0x5a);
+        let dir = folder("hints", &[("model.gguf", bytes.clone())]);
+        let file = GgufFile::open(&dir.join("model.gguf")).unwrap();
+        file.expect_random_reads(1, bytes.len() - 1);
+        file.prefetch(1, bytes.len() - 1);
+        file.prefetch_ranges([(1, bytes.len() - 1); 65]);
+        assert_eq!(&file.parts[0][..], bytes);
+        file.release(1, bytes.len() - 1);
+        file.release_around(bytes.len() - 1, 1);
+        assert_eq!(&file.parts[0][..], bytes);
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

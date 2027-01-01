@@ -54,7 +54,7 @@ struct Tile {
     unsigned long long tok;  // which input rows to use, or 0 for the first n
     unsigned long long y;    // the output of token 0, first row
     int rows, n, cols, stride;  // stride: values from one token to the next in y
-    int type;                // 0 = f32, 1 = Q4_K, 3 = Q8_0, 4 = f16
+    int type;                // 0 = f32, 1 = Q4_K, 2 = Q6_K, 3 = Q8_0, 4 = f16
     int relu4;               // y[token] = sum of max(0, .) over 4 inputs each
 };
 #define GK 32
@@ -87,6 +87,11 @@ __device__ __forceinline__ void weights16(const unsigned char* w, int row, int c
         int shift = (v & 32) ? 4 : 0;
         #pragma unroll
         for (int i = 0; i < 16; ++i) out[i] = ds * (float)((qw[i >> 2] >> (8 * (i & 3) + shift)) & 15u) - dm;
+    } else if (type == 2) {
+        const unsigned char* b = w + ((size_t)row * (cols >> 8) + (c >> 8)) * 210;
+        int lane = (c & 255) >> 3;
+        q6k_lane(b, lane, out);
+        q6k_lane(b, lane + 1, out + 8);
     } else if (type == 4) {
         const unsigned short* h = (const unsigned short*)w + (size_t)row * cols + c;
         #pragma unroll
@@ -164,7 +169,18 @@ extern "C" __global__ void gemm(const Tile* __restrict__ tiles) {
         for (int i = 0; i < 8; ++i)
             if (g + j < t.n && r + i < t.rows) y[(size_t)(g + j) * t.stride + r + i] = acc[i][j];
 }
-"#, r#"// Products of Q8_0 weights with up to 8 inputs. A warp takes one row, or one of
+"#, r#"
+// As for F32, store the scaled half pairs ready for the tile.
+template <> struct Raw<2> : Raw<0> {};
+__device__ __forceinline__ void load16(const unsigned char* w, int row, int cols, int c, Raw<2>& r) {
+    float values[16];
+    weights16(w, row, cols, c, 2, values);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) r.v[i] = half2(values[2*i] * UP, values[2*i+1] * UP);
+}
+extern "C" __global__ void gemm16_q6(const Tile16* __restrict__ tiles) { gemm16<2>(tiles[blockIdx.x]); }
+
+// Products of Q8_0 weights with up to 8 inputs. A warp takes one row, or one of
 // `parts` ranges of its columns, so that matrices with few rows fill the card too.
 #define RT 8
 extern "C" __global__ void rows_q8(const unsigned char* __restrict__ w, const float* __restrict__ x,
@@ -721,10 +737,10 @@ extern "C" __global__ void moe_sum(const MoeJob* __restrict__ jobs, const float*
 }
 // moe_late: adds what the CPU computed, and the outputs of `n` jobs in any order.
 extern "C" __global__ void moe_late(const float* __restrict__ cpu, const MoeJob* __restrict__ jobs,
-                                    const float* __restrict__ ys, float* __restrict__ out, int n, int hidden) {
+                                    const float* __restrict__ ys, float* __restrict__ out, int n, int hidden, int has_cpu) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= hidden) return;
-    float s = cpu[(size_t)t * hidden + i];
+    float s = has_cpu ? cpu[(size_t)t * hidden + i] : 0.f;
     for (int k = 0; k < n; ++k) if (jobs[k].t == t) s += ys[(size_t)k * hidden + i];
     out[(size_t)t * hidden + i] += s;
 }
@@ -779,7 +795,7 @@ fn grid(x: usize, y: usize, z: usize) -> LaunchConfig {
 struct Kernels {
     gemm: CudaFunction,
     /// For f32, Q4 and Q8 weights.
-    gemm16: [CudaFunction; 3],
+    gemm16: [CudaFunction; 4],
     half_rows: CudaFunction,
     add_parts: CudaFunction,
     rows_q8: CudaFunction,
@@ -861,6 +877,8 @@ struct Mail {
     /// Pairs of an expert's number and its weight's bits.
     picks: PinnedHostSlice<u32>,
     inputs: PinnedHostSlice<f32>,
+    // Decode and MTP batches of one to three tokens.
+    sums: [Option<PinnedHostSlice<f32>>; 3],
 }
 
 /// Rows of inputs as 16-bit values, and what each row was divided by.
@@ -891,7 +909,8 @@ fn layout(ty: WType, cols: usize) -> Result<(i32, usize)> {
         WType::F32 => (0, cols * 4),
         WType::Q4K => (1, cols / 256 * 144),
         WType::Q8 => (3, cols / 32 * 34),
-        WType::Q6K | WType::Q40 => bail!("the batched kernel doesn't read {ty:?}"),
+        WType::Q6K => (2, cols / 256 * 210),
+        WType::Q40 => bail!("the batched kernel doesn't read {ty:?}"),
     })
 }
 
@@ -980,9 +999,8 @@ impl NgramTable {
 
     /// Starts reading the rows that aren't in RAM.
     fn prefetch(&self, rows: &[u64]) {
-        for r in rows.iter().filter(|r| !self.new.contains_key(r) && !self.old.contains_key(r)) {
-            self.file.prefetch(self.at(*r), self.row_bytes);
-        }
+        let missing = rows.iter().filter(|r| !self.new.contains_key(r) && !self.old.contains_key(r));
+        self.file.prefetch_ranges(missing.map(|r| (self.at(*r), self.row_bytes)));
     }
 
     fn get(&mut self, rows: &[u64]) -> Result<Rows> {
@@ -1102,7 +1120,7 @@ impl Qwen4Gpu {
         let f = |n: &str| gpu.module.load_function(n).map_err(cuda_err(format!("finding kernel {n}")));
         let k = Kernels {
             gemm: f("gemm")?,
-            gemm16: [f("gemm16_f32")?, f("gemm16_q4")?, f("gemm16_q8")?],
+            gemm16: [f("gemm16_f32")?, f("gemm16_q4")?, f("gemm16_q6")?, f("gemm16_q8")?],
             half_rows: f("half_rows")?,
             add_parts: f("add_parts")?,
             rows_q8: f("rows_q8")?,
@@ -1165,6 +1183,7 @@ impl Qwen4Gpu {
             Mail {
                 stream: ctx.new_stream().map_err(cuda_err("making a stream for expert choices"))?,
                 picks: ctx.alloc_pinned_with_flags(GROUP_FROM * cfg.n_expert_used * 2, 0).map_err(cuda_err("pinning RAM for expert choices"))?,
+                sums: [None, None, None],
                 inputs: ctx.alloc_pinned_with_flags(GROUP_FROM * cfg.hidden, 0).map_err(cuda_err("pinning RAM for expert inputs"))?,
             }
         };
@@ -1512,7 +1531,7 @@ impl Qwen4Gpu {
     /// # Safety
     /// As for `gemm`.
     unsafe fn gemm16(&self, tiles: &[Tile16]) -> Result<()> {
-        for (ty, kernel) in [0, 1, 3].into_iter().zip(&self.k.gemm16) {
+        for (ty, kernel) in (0..).zip(&self.k.gemm16) {
             let some: Vec<Tile16> = tiles.iter().filter(|t| t.ty == ty).copied().collect();
             if some.is_empty() {
                 continue;
@@ -1737,7 +1756,12 @@ impl Qwen4Gpu {
         let name = |s: &str| format!("blk.{layer}.indexer.{s}.weight");
         let (s, dim, nkv) = (self.gpu.stream.clone(), self.q.indexer_head_dim, self.cfg.n_head_kv);
         let carry = pos % 4;
-        let new = self.mul(&name("k_proj"), h, n)?;
+        // Rounding MTP index keys in the tiled product can swap nearly tied blocks in later drafts.
+        let new = if layer == self.cfg.n_layers {
+            self.mul_with(&name("k_proj"), h, n, Way::Rows)?
+        } else {
+            self.mul(&name("k_proj"), h, n)?
+        };
         ensure!(new.len() == n * dim, "layer {layer}: the block keys have the wrong size");
         let mut raw = self.gpu.scratch((carry + n) * dim, "block keys")?;
         s.memcpy_dtod(&new, &mut raw.slice_mut(carry * dim..)).map_err(cuda_err("copying block keys"))?;
@@ -1967,8 +1991,8 @@ impl Qwen4Gpu {
             // This layer's slots are about to change.
             self.gpu.run_pending(ec)?;
         }
-        if let Some(loaded) = ec.loaded.get(layer).and_then(Option::as_ref) {
-            s.wait(loaded).map_err(cuda_err("waiting for the layer's last expert"))?;
+        if let Some(loaded) = ec.loaded.get_mut(layer).and_then(Option::take) {
+            s.wait(&loaded).map_err(cuda_err("waiting for the layer's last expert"))?;
         }
         let parts = ec.parts[layer];
         let mut plan = MoePlan {
@@ -2002,7 +2026,7 @@ impl Qwen4Gpu {
 
         // The copies wait for moe_route only, not for the experts.
         let mut mail = self.mail.lock().map_err(|_| anyhow!("expert mail lock poisoned"))?;
-        let Mail { stream, picks: picks_in, inputs } = &mut *mail;
+        let Mail { stream, picks: picks_in, inputs, sums: buffers } = &mut *mail;
         deliver(stream, &picks, picks_in).context("copying the expert picks")?;
         deliver(stream, h, inputs).context("copying the expert inputs")?;
 
@@ -2022,7 +2046,11 @@ impl Qwen4Gpu {
 
         // The GPU has work queued: load experts for the last layer meanwhile.
         self.gpu.run_pending(ec)?;
+        let wait = self.profile.then(Instant::now);
         stream.synchronize().map_err(cuda_err("waiting for the expert picks"))?;
+        if let Some(start) = wait {
+            ec.picks_ns += start.elapsed().as_nanos() as u64;
+        }
         let picked = &picks_in.as_slice().map_err(cuda_err("reading the expert picks"))?[..n * used * 2];
         let routes: Vec<Vec<(u32, f32)>> = picked.chunks_exact(used * 2).map(|r| r.chunks_exact(2).map(|p| (p[0], f32::from_bits(p[1]))).collect()).collect();
         ensure!(routes.iter().flatten().all(|&(e, w)| (e as usize) < c.n_expert && w.is_finite()), "the expert choice has NaN or infinity");
@@ -2059,35 +2087,52 @@ impl Qwen4Gpu {
                 }
             }
             let late_n = late.len() as i32;
-            if late.is_empty() {
-                late.push(MoeJob::default());
-            }
-            let late = s.clone_htod(&late).map_err(cuda_err("copying the late expert jobs"))?;
-            // SAFETY: the jobs' matrices are in the ring, which `held` keeps until the
-            // kernels have run. A job without an address does nothing.
-            let ys = if late_n > 0 { unsafe { self.run_few(&late, h) }? } else { self.gpu.scratch(hidden, "expert outputs")? };
+            // With no streamed jobs the kernel reads neither jobs nor ys.
+            let (late, ys) = if late.is_empty() {
+                (jobs, ys)
+            } else {
+                let late = s.clone_htod(&late).map_err(cuda_err("copying the late expert jobs"))?;
+                // SAFETY: held keeps the ring's matrices live through both launches.
+                let y = unsafe { self.run_few(&late, h) }?;
+                (late, y)
+            };
             drop(held);
 
             let mut routes = vec![vec![]; n];
             missing.iter().for_each(|(&e, users)| users.iter().for_each(|&(t, w)| routes[t].push((e as u32, w))));
             cpu_only.extend(missing.keys().copied());
+            let has_cpu = i32::from(!missing.is_empty());
             let sums = if missing.is_empty() {
-                vec![0.0; n * hidden]
+                None
             } else {
                 let xs: Vec<Vec<f32>> = inputs.as_slice().map_err(cuda_err("reading the expert inputs"))?[..n * hidden].chunks_exact(hidden).map(<[f32]>::to_vec).collect();
                 ensure!(xs.iter().flatten().all(|v| v.is_finite()), "the experts' input has NaN or infinity");
                 let t_cpu = Instant::now();
                 let sums = experts_cpu(file, hidden, layer, &xs, &routes).with_context(|| format!("layer {layer} CPU experts"))?;
+                if self.profile {
+                    ec.cpu_ns += t_cpu.elapsed().as_nanos() as u64;
+                }
                 if let Some(split) = ec.split.as_mut() {
                     split.learn(routes.iter().map(Vec::len).sum(), t_cpu.elapsed());
                 }
-                sums.concat()
+                ensure!(sums.len() == n && sums.iter().all(|row| row.len() == hidden), "wrong CPU expert output shape");
+                Some(if let Some(slot) = buffers.get_mut(n - 1) {
+                    if slot.is_none() {
+                        // SAFETY: every row is initialized before the DMA reads it.
+                        *slot = Some(unsafe { s.context().alloc_pinned_with_flags(n * hidden, 0) }.map_err(cuda_err("pinning CPU expert sums"))?);
+                    }
+                    let buffer = slot.as_mut().context("missing CPU expert buffer")?;
+                    for (dst, row) in buffer.as_mut_slice().map_err(cuda_err("waiting for CPU expert sums"))?.chunks_exact_mut(hidden).zip(sums) {
+                        dst.copy_from_slice(&row);
+                    }
+                    s.clone_htod(&*buffer).map_err(cuda_err("sending CPU expert sums"))?
+                } else {
+                    self.send(&sums.concat())?
+                })
             };
-            ensure!(sums.len() == n * hidden, "the CPU experts gave {} values", sums.len());
-            let sums = self.send(&sums)?;
             let mut l = s.launch_builder(&self.k.moe_late);
-            l.arg(&sums).arg(&late).arg(&ys).arg(&mut out).arg(&late_n).arg(&hidden_i);
-            // SAFETY: sums and out hold n rows, ys one for each of the late_n jobs.
+            l.arg(sums.as_ref().unwrap_or(h)).arg(&late).arg(&ys).arg(&mut out).arg(&late_n).arg(&hidden_i).arg(&has_cpu);
+            // SAFETY: CPU rows are read only when present, ys has at least late_n rows.
             unsafe { l.launch(grid(hidden.div_ceil(256), n, 1)) }.map_err(cuda_err("launching moe_late"))?;
         }
         ec.pending = Some((layer, missed, used_now, cpu_only));
@@ -2170,9 +2215,8 @@ impl Qwen4Gpu {
         let mut ring = self.ring.lock().map_err(|_| anyhow!("expert ring lock poisoned"))?;
         for (i, round) in missing.chunks(ROUND).enumerate() {
             let next = missing.chunks(ROUND).nth(i + 1).unwrap_or(&[]);
-            for (&e, k) in next.iter().flat_map(|e| [(e, 0), (e, 1), (e, 2)]) {
-                ec.files[layer].prefetch(ec.src[layer][k].1 + e * parts[k].1, parts[k].1);
-            }
+            let ranges = next.iter().flat_map(|&e| (0..3).map(move |k| (e, k)));
+            ec.files[layer].prefetch_ranges(ranges.map(|(e, k)| (ec.src[layer][k].1 + e * parts[k].1, parts[k].1)));
             let half = &mut ring[i % 2];
             for (j, &e) in round.iter().enumerate() {
                 self.gpu.stream_expert(ec, layer, e, &mut half.slice_mut(j * ec.slot_bytes..(j + 1) * ec.slot_bytes))?;

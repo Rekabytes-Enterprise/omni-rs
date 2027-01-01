@@ -413,6 +413,7 @@ dependencies = [
  "memmap2",
  "rayon",
  "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

@@ -8,6 +8,8 @@ The [README](../README.md#what-you-need) has the PC we tested, and what to know 
 
 ## Install
 
+For Windows, skip to [the Windows build instructions](#windows).
+
 ```sh
 curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh
 omni setup
@@ -127,6 +129,26 @@ cd omni-rs
 cargo build --release --features cuda
 ./target/release/omni setup
 ```
+
+### Windows
+
+Install Rust with the x64 MSVC toolchain, Visual Studio Build Tools with Desktop development with C++, Git, the NVIDIA driver and the CUDA toolkit. Make sure the toolkit's NVRTC DLLs are on your PATH. From PowerShell:
+
+```powershell
+git clone https://github.com/Rekabytes-Enterprise/omni-rs
+cd omni-rs
+cargo build --release --locked --features cuda
+.\target\release\omni.exe --version
+```
+
+Download a supported GGUF model separately. Replace the example path with the first shard and keep the other shards in the same directory.
+
+```powershell
+.\target\release\omni.exe generate "C:\models\model.gguf" --gpu --prompt "Hello" --max-tokens 32
+.\target\release\omni.exe serve "C:\models\model.gguf" --gpu --host 127.0.0.1 --port 8090
+```
+
+Run these commands directly without WSL. The Linux installer, systemd service and power protection instructions do not apply. If you use `--cpus`, choose logical CPUs from one Windows processor group.
 
 ## Problems
 

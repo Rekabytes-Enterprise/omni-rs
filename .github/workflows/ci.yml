@@ -25,3 +25,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo test --release --locked
       - run: sh -n install.sh && sh -n tools/build-release.sh
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked
+      - run: cargo test --release --locked --features cuda --no-run
+      - run: cargo build --release --locked --features cuda
+      - run: .\target\release\omni.exe --version
