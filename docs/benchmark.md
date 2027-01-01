@@ -139,6 +139,30 @@ Most of these give an error. Some give a wrong answer, such as `UNION` and `LIMI
 
 Inkling didn't do the short questions in part 2 of this page, or the speed tests in part 3.
 
+## 5. Part 3: reading pictures
+
+This part is ready, but no model has done it yet, so there are no results here.
+
+It has 20 pictures and 40 questions, two for each picture. We drew the pictures ourselves, so every question has one right answer.
+
+| Kind | Pictures |
+|---|---|
+| Screens | A failing test in a terminal, code in an editor, a phone's settings, a receipt |
+| Charts | Bars, lines, a pie, sideways bars without numbers |
+| Tables | A staff list, a calendar, a bus timetable, a spreadsheet |
+| Drawings | A flowchart, database tables, a folder tree, a train map |
+| Pages and shapes | A sign-up page, a dashboard, colored shapes, a clock |
+
+An answer counts only if it's the right one and nothing else. Capital letters and a full stop at the end don't matter. The model answers without thinking, or with as little as it can, at temperature 0. There are no photos in it, so it doesn't show how well a model understands those.
+
+To run it on any model that the server has, start the server with `omni start` and give the model's name:
+
+```sh
+eval/bench.py run LABEL pictures --model inkling-2-mini
+```
+
+The answers go to `eval/results/LABEL.json`. To compare two models, run both and use `eval/bench.py compare LABEL1 LABEL2`.
+
 ## What these numbers can't tell you
 
 - Each part of the database test ran once. Another run could score differently.
