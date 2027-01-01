@@ -19,9 +19,13 @@ use crate::image::Patches;
 use crate::inkling::{check_tensors, InklingConfig, Visit, MESSAGES};
 use crate::model::{Accel, Parked};
 use crate::ops::row_to_f32;
+use crate::pace::Verdict;
 use crate::persist::{R, W};
 use crate::reference::Rows;
+use crate::safetensors::Safetensors;
 
+#[path = "inkling_drafts.rs"]
+mod drafts;
 #[path = "inkling_experts.rs"]
 mod experts;
 #[path = "inkling_eyes.rs"]
@@ -29,6 +33,8 @@ mod eyes;
 #[path = "inkling_kernels.rs"]
 mod kernels;
 
+pub use drafts::READS;
+use drafts::{Guesser, Turns};
 use experts::Experts;
 use eyes::Eyes;
 
@@ -40,14 +46,15 @@ const CHUNK: usize = 256;
 pub const GROUP: usize = 2048;
 /// Most hidden states that a mix reads (MOST_STATES in the kernels).
 const MOST_STATES: usize = 8;
-/// Positions that a block of the attention kernel takes at least, before the range is split over more blocks.
-const LEAST_SPLIT: usize = 128;
-/// Tokens that a block of the tensor cores' attention takes (AT in the kernels), and those from which it is used.
+/// Most products that a launch takes, and inputs of a layer (MOST_DENSE and MOST_INPUTS in the kernels).
+const MOST_DENSE: usize = 8;
+const MOST_INPUTS: usize = 4;
+/// Tokens that a block of `attend_few` and `attend_many` takes (AT in the kernels).
+const FEW: usize = 8;
 const TOGETHER: usize = 16;
-const TOGETHER_FROM: usize = 8;
 /// Blocks that keep the whole card busy, and the positions that each of them takes at least.
 const BUSY: usize = 512;
-const LEAST_TOGETHER: usize = 2048;
+const LEAST_SPLIT: usize = 128;
 /// Tokens from which products run on the tensor cores. Below, reading the weights takes most of the time.
 const MANY: usize = 16;
 /// Blocks that a cache may hold without using them, before they go back to the experts.
@@ -61,20 +68,59 @@ pub struct Options {
     pub vram: u64,
     /// Longest text, in tokens.
     pub context: usize,
+    /// Keep the keys and values of the global layers in 8 bits instead of 16. The others are small.
+    pub kv8: bool,
     /// RAM to pin, in bytes, for missed experts that the card copies by itself.
     pub pin: u64,
     /// Measure the time of each part. Slower: it waits for the GPU after each.
     pub profile: bool,
+    /// The file that guesses ahead, and the visits whose results it reads (`READS`).
+    pub mtp: Option<(&'static Safetensors, [usize; 3])>,
 }
 
 /// A kernel's argument.
 #[derive(Clone, Copy)]
-enum Arg {
+enum Arg<'a> {
     At(u64),
     I(i32),
     F(f32),
+    Mix(&'a States),
+    Mul(&'a Dense),
+    Norm(&'a Norms),
+    Tell(&'a Messages),
+    Turn(&'a Turns),
 }
-use Arg::{At, F, I};
+
+/// Tables that go along with a launch, laid out as in the kernels.
+#[repr(C)]
+struct States([u64; MOST_STATES]);
+#[repr(C)]
+#[derive(Default)]
+struct Dense {
+    w: [u64; MOST_DENSE],
+    x: [u64; MOST_DENSE],
+    y: [u64; MOST_DENSE],
+    rows: [i32; MOST_DENSE],
+    cols: [i32; MOST_DENSE],
+    rounded: [i32; MOST_DENSE],
+}
+#[repr(C)]
+#[derive(Default)]
+struct Norms {
+    x: [u64; MOST_INPUTS],
+    w: [u64; MOST_INPUTS],
+    y: [u64; MOST_INPUTS],
+}
+/// For each input: its address, the message's, the weights down, forget and gain, room for the low values, the result.
+#[repr(C)]
+#[derive(Default)]
+struct Messages([[u64; 7]; MOST_INPUTS]);
+// SAFETY: plain numbers in C layout, the same as the kernels' structs.
+unsafe impl DeviceRepr for States {}
+unsafe impl DeviceRepr for Dense {}
+unsafe impl DeviceRepr for Norms {}
+unsafe impl DeviceRepr for Messages {}
+use Arg::{At, Mix, Mul, Norm, Tell, Turn, F, I};
 
 /// The card, and the kernels for one model's sizes.
 struct Card {
@@ -90,19 +136,28 @@ struct Card {
 /// The end of the last part, and the parts with their times.
 type Times = (Instant, Vec<(&'static str, Duration)>);
 
-const NAMES: [&str; 33] = [
-    "dense_f32", "dense_q8", "norm_rows", "mix", "message_low", "message_out", "soft_cap", "conv", "kv_put", "heads", "attend", "attend_many", "attn_join", "up_f32", "up_nvfp4", "up_q5k", "up_q8", "down_f32", "down_nvfp4", "down_q5k", "down_q8", "gather", "add_to", "expert_act", "half_rows", "gemm16_f32", "gemm16_q8", "gemm16_nvfp4", "gemm16_q5k", "eye_norm", "eye_act", "eye_heads", "eye_soft",
+const NAMES: [&str; 41] = [
+    "dense", "norm_rows", "mix", "message_low", "message_out", "soft_cap", "conv", "kv_put", "kv_put8", "heads", "attend_few", "attend_few8", "attend_many", "attend_many8", "attn_join", "up_f32", "up_nvfp4", "up_q5k", "up_q8", "down_f32", "down_nvfp4", "down_q5k", "down_q8", "gather", "add_to", "expert_act", "half_rows", "gemm16_f32", "gemm16_q8", "gemm16_nvfp4", "gemm16_q5k", "eye_norm", "eye_act", "eye_heads", "eye_soft",
+    "guess_fuse", "guess_heads", "guess_attend", "guess_act", "guess_step", "guess_best",
 ];
 
+/// Bytes of a head's keys, or its values, for one position in 8 bits: a 16-bit scale for every 32 comes after them.
+fn row8(head_dim: usize) -> usize {
+    (head_dim + head_dim.div_ceil(32) * 2).next_multiple_of(8)
+}
+
 fn source(cfg: &ModelConfig, c: &InklingConfig) -> String {
-    let sizes = [("H", cfg.hidden), ("HD", cfg.head_dim), ("NH", cfg.n_head), ("NKV", cfg.n_head_kv), ("REL", c.rel_dim), ("TAPS", c.conv), ("FF", cfg.expert_ffn), ("RANK", c.gate_rank)];
+    let sizes = [("H", cfg.hidden), ("HD", cfg.head_dim), ("ROW8", row8(cfg.head_dim)), ("NH", cfg.n_head), ("NKV", cfg.n_head_kv), ("REL", c.rel_dim), ("TAPS", c.conv), ("FF", cfg.expert_ffn), ("RANK", c.gate_rank)];
     let defines: String = sizes.iter().map(|(n, v)| format!("#define {n} {v}\n")).collect();
-    defines + kernels::KERNELS + gemm16::KERNELS + kernels::DECODERS + kernels::ATTEND + "\n#define EYE_EPS 1e-5f\n#define block_sum256 block_sum\n" + super::qwen4::EYE_KERNELS
+    defines + kernels::KERNELS + kernels::GUESS + gemm16::KERNELS + kernels::DECODERS + kernels::ATTEND + "\n#define EYE_EPS 1e-5f\n#define block_sum256 block_sum\n" + super::qwen4::EYE_KERNELS
 }
 
 impl Card {
     fn new(source: String, profile: bool) -> Result<Self> {
         let ctx = CudaContext::new(0).map_err(cuda_err("opening the card (does `nvidia-smi` see it?)"))?;
+        // Otherwise each use of a buffer records an event, which costs more than many of the kernels.
+        // SAFETY: buffers are only used on `stream`. What `copies` reads and writes has events of its own (see `Experts`).
+        unsafe { ctx.disable_event_tracking() };
         keep_freed_memory(&ctx).map_err(cuda_err("setting up the GPU's memory pool"))?;
         let ptx = compile_ptx_with_opts(source, CompileOptions { use_fast_math: Some(false), arch: Some("compute_80"), ..Default::default() }).map_err(cuda_err("compiling the CUDA kernels with NVRTC"))?;
         let module = ctx.load_module(ptx).map_err(cuda_err("loading the compiled kernels"))?;
@@ -124,6 +179,11 @@ impl Card {
                 At(v) => l.arg(v),
                 I(v) => l.arg(v),
                 F(v) => l.arg(v),
+                Mix(v) => l.arg(*v),
+                Mul(v) => l.arg(*v),
+                Norm(v) => l.arg(*v),
+                Tell(v) => l.arg(*v),
+                Turn(v) => l.arg(*v),
             };
         }
         let cfg = LaunchConfig { grid_dim: (grid.0 as u32, grid.1 as u32, grid.2 as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -147,8 +207,7 @@ impl Card {
 
     /// `n` rows of `cols` inputs as `gemm16` reads them.
     fn halves(&self, x: u64, n: usize, cols: usize) -> Result<Halves> {
-        // SAFETY: half_rows writes every value before anything reads it.
-        let half = unsafe { self.stream.alloc::<u16>(n * cols) }.map_err(cuda_err("reserving VRAM for 16-bit inputs"))?;
+        let half = self.reserve::<u16>(n * cols)?;
         let h = Halves { x: half, scale: self.room(n)?, cols };
         // SAFETY: x and h.x hold n rows of `cols` values, h.scale one for each.
         unsafe { self.run("half_rows", (n, 1, 1), &[At(x), At(self.at(&h.x)), At(self.at(&h.scale)), I(cols as i32)]) }?;
@@ -189,18 +248,29 @@ impl Card {
         b.device_ptr(&self.stream).0
     }
 
-    /// Room for `n` values, not cleared: only for outputs that a kernel fills.
-    fn room(&self, n: usize) -> Result<CudaSlice<f32>> {
+    /// Room for `n` values, not cleared: only for outputs that a kernel or a copy fills.
+    fn reserve<T: DeviceRepr>(&self, n: usize) -> Result<CudaSlice<T>> {
         // SAFETY: as above.
-        unsafe { self.stream.alloc::<f32>(n) }.map_err(cuda_err(format!("reserving VRAM for {n} values")))
+        let get = || unsafe { self.stream.alloc::<T>(n) };
+        // Freed buffers are kept for the next ones, and can be in pieces too small for this one.
+        let out = get().or_else(|_| super::trim_pool(&self.ctx).and_then(|_| get().map_err(cuda_err("after giving memory back"))));
+        out.with_context(|| format!("reserving VRAM for {n} values"))
+    }
+
+    fn room(&self, n: usize) -> Result<CudaSlice<f32>> {
+        self.reserve(n)
     }
 
     fn zeros<T: DeviceRepr + ValidAsZeroBits>(&self, n: usize, what: &str) -> Result<CudaSlice<T>> {
-        self.stream.alloc_zeros(n).map_err(cuda_err(format!("reserving {:.2} GB of VRAM for {what}", (n * size_of::<T>()) as f64 / 1e9)))
+        let mut out = self.reserve(n).with_context(|| format!("reserving {:.2} GB of VRAM for {what}", (n * size_of::<T>()) as f64 / 1e9))?;
+        self.stream.memset_zeros(&mut out).map_err(cuda_err(format!("clearing VRAM for {what}")))?;
+        Ok(out)
     }
 
     fn send<T: DeviceRepr>(&self, x: &[T]) -> Result<CudaSlice<T>> {
-        self.stream.clone_htod(x).map_err(cuda_err("copying values to the GPU"))
+        let mut out = self.reserve(x.len())?;
+        self.stream.memcpy_htod(x, &mut out).map_err(cuda_err("copying values to the GPU"))?;
+        Ok(out)
     }
 
     fn fetch<T: DeviceRepr>(&self, x: &CudaSlice<T>) -> Result<Vec<T>> {
@@ -234,18 +304,26 @@ struct Tensor {
     rounded: bool,
 }
 
-/// What one visit remembers: keys and values as 16-bit numbers, and the last inputs of its four convolutions.
+/// What one visit remembers: keys and values in 16 bits or, in a global layer with `kv8`, in 8, and the last inputs of its four convolutions. The layers
+/// that guess ahead come after the visits (see `drafts`).
 struct Memory {
-    kv: Rows16,
+    kv: Kept,
+    /// What the keys, or the values, of one position take, in 16-bit numbers.
+    row: usize,
+    /// Tokens that it looks back on.
+    window: usize,
     /// Positions that fit. Later ones take the place of the oldest.
     room: usize,
     k_conv: CudaSlice<f32>,
     v_conv: CudaSlice<f32>,
     attn_conv: CudaSlice<f32>,
     ffn_conv: CudaSlice<f32>,
+    /// The same four before the last pass, for `take_back`. A pass writes the new ones here and swaps the two, so that all of
+    /// them stay where they are: small buffers that move all the time keep large pieces of VRAM from being used.
+    before: [CudaSlice<f32>; 4],
 }
 
-enum Rows16 {
+enum Kept {
     /// A local layer only looks back over its window.
     Ring([CudaSlice<u16>; 2]),
     /// The others keep everything, and take VRAM from the experts as the text grows.
@@ -271,13 +349,13 @@ impl Copied {
     }
 }
 
-/// What it takes to go back into the last pass: its inputs to the convolutions, and the ones before them. The keys and
-/// values need nothing, because later tokens overwrite them.
+/// What it takes to go back into the last pass: its inputs to the convolutions. The ones before them are in `Memory`. The
+/// keys and values need nothing, because later tokens overwrite them.
 struct Undo {
     /// Where the pass started.
     pos: usize,
-    /// For each visit the keys, the values, and the outputs of attention and experts, each after its earlier inputs.
-    inputs: Vec<[CudaSlice<f32>; 2]>,
+    /// For each visit the keys, the values, and the outputs of attention and experts.
+    inputs: Vec<CudaSlice<f32>>,
 }
 
 /// A hidden state of a group of tokens.
@@ -294,11 +372,15 @@ pub struct InklingGpu {
     experts: Experts,
     pos: usize,
     context: usize,
+    kv8: bool,
+    /// `Memory::row` of the global layers.
+    grown_row: usize,
     /// Reads pictures, once given its file.
     eyes: Option<Eyes>,
     /// During a pass: the position of each of its pictures, and what the model reads there.
     seen: Vec<(usize, Rows)>,
     undo: Option<Undo>,
+    guesser: Option<Guesser>,
 }
 
 impl InklingGpu {
@@ -332,55 +414,56 @@ impl InklingGpu {
 
         let visits = c.visits();
         let (kd, keep) = (cfg.n_head_kv * cfg.head_dim, c.conv - 1);
-        let memory = visits
+        ensure!(!o.kv8 || cfg.head_dim.is_multiple_of(2), "--kv8 needs heads of an even size, not {}", cfg.head_dim);
+        let grown_row = if o.kv8 { cfg.n_head_kv * row8(cfg.head_dim) / 2 } else { kd };
+        let mut memory = visits
             .iter()
             .map(|v| {
                 let room = if c.local[v.layer] { (c.window + CHUNK).min(o.context) } else { o.context };
                 Ok(Memory {
+                    row: if c.local[v.layer] { kd } else { grown_row },
                     kv: if c.local[v.layer] {
-                        Rows16::Ring([card.zeros(room * kd, "keys")?, card.zeros(room * kd, "values")?])
+                        Kept::Ring([card.zeros(room * kd, "keys")?, card.zeros(room * kd, "values")?])
                     } else {
                         let start = || {
-                            let mut s = Span::new(&card.ctx, room * kd * 2)?;
+                            let mut s = Span::new(&card.ctx, room * grown_row * 2)?;
                             s.push(Block::new(&card.ctx)?)?;
                             anyhow::Ok(s)
                         };
-                        Rows16::Grows([start()?, start()?])
+                        Kept::Grows([start()?, start()?])
                     },
+                    window: if c.local[v.layer] { c.window } else { usize::MAX },
                     room,
                     k_conv: card.zeros(keep * kd, "convolutions")?,
                     v_conv: card.zeros(keep * kd, "convolutions")?,
                     attn_conv: card.zeros(keep * cfg.hidden, "convolutions")?,
                     ffn_conv: card.zeros(keep * cfg.hidden, "convolutions")?,
+                    before: [card.zeros(keep * kd, "convolutions")?, card.zeros(keep * kd, "convolutions")?, card.zeros(keep * cfg.hidden, "convolutions")?, card.zeros(keep * cfg.hidden, "convolutions")?],
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let guesser = o.mtp.map(|(file, reads)| Guesser::new(&card, &cfg, file, reads, visits.len(), &mut tensors, &mut memory)).transpose().context("the file that guesses ahead")?;
 
         card.stream.synchronize().map_err(cuda_err("waiting for the weights"))?;
         let (free, total) = card.ctx.mem_get_info().map_err(cuda_err("asking the GPU for its free memory"))?;
         let used = (total - free) as u64;
-        let room = o.vram.min(total as u64).saturating_sub(used + SCRATCH);
+        let room = o.vram.min(total as u64).saturating_sub(used + SCRATCH + if o.mtp.is_some() { drafts::SCRATCH } else { 0 });
         let experts = Experts::new(&card, file, &cfg, &c, room, o.pin).with_context(|| format!("{:.2} GB of VRAM are left for experts; lower --ctx or raise --vram-gb", room as f64 / 1e9))?;
-        let m = Self { card, file, cfg, c, visits, tensors, memory, experts, pos: 0, context: o.context, eyes: None, seen: vec![], undo: None };
-        let grown = (m.blocks_for(o.context) - 1) * m.memory.iter().filter(|m| matches!(m.kv, Rows16::Grows(_))).count() * 2;
+        let m = Self { card, file, cfg, c, visits, tensors, memory, experts, pos: 0, context: o.context, kv8: o.kv8, grown_row, eyes: None, seen: vec![], undo: None, guesser };
+        let grown = (m.blocks_for(o.context) - 1) * m.memory.iter().filter(|m| matches!(m.kv, Kept::Grows(_))).count() * 2;
         ensure!(m.experts.can_give() >= grown, "a text of {} tokens leaves too little VRAM for experts; lower --ctx or raise --vram-gb", o.context);
         Ok(m)
     }
 
-    /// Values of the keys, or the values, of one position.
-    fn row16(&self) -> usize {
-        self.cfg.n_head_kv * self.cfg.head_dim
-    }
-
     /// Blocks for the keys, or the values, of a global layer.
     fn blocks_for(&self, len: usize) -> usize {
-        (len * self.row16() * 2).div_ceil(BLOCK).max(1)
+        (len * self.grown_row * 2).div_ceil(BLOCK).max(1)
     }
 
     /// Makes the caches of the global layers fit `len` positions. All of them are the same size.
     fn fit(&mut self, len: usize) -> Result<()> {
         let want = self.blocks_for(len);
-        let mut spans: Vec<&mut Span> = self.memory.iter_mut().filter_map(|m| if let Rows16::Grows(s) = &mut m.kv { Some(s) } else { None }).flatten().collect();
+        let mut spans: Vec<&mut Span> = self.memory.iter_mut().filter_map(|m| if let Kept::Grows(s) = &mut m.kv { Some(s) } else { None }).flatten().collect();
         // An error can leave some of them larger.
         let missing = spans.iter().map(|s| want.saturating_sub(s.blocks())).sum::<usize>();
         if missing > 0 {
@@ -408,8 +491,8 @@ impl InklingGpu {
     /// Where a visit's keys and values are.
     fn kv_at(&self, visit: usize) -> [u64; 2] {
         match &self.memory[visit].kv {
-            Rows16::Ring(b) => [self.card.at(&b[0]), self.card.at(&b[1])],
-            Rows16::Grows(s) => [s[0].at(), s[1].at()],
+            Kept::Ring(b) => [self.card.at(&b[0]), self.card.at(&b[1])],
+            Kept::Grows(s) => [s[0].at(), s[1].at()],
         }
     }
 
@@ -422,16 +505,16 @@ impl InklingGpu {
 
     /// First position that a visit still needs at `pos`.
     fn needs_from(&self, visit: usize, pos: usize) -> usize {
-        if self.c.local[self.visits[visit].layer] { pos.saturating_sub(self.c.window) } else { 0 }
+        pos.saturating_sub(self.memory[visit].window)
     }
 
     /// Copies the text's state to RAM.
     fn copy_out(&self, whole: bool) -> Result<Copied> {
-        let row = self.row16();
         self.card.stream.synchronize().map_err(cuda_err("waiting for the GPU"))?;
         let copy = |i: usize| -> Result<CopiedVisit> {
             let m = &self.memory[i];
-            let local = matches!(m.kv, Rows16::Ring(_));
+            let row = m.row;
+            let local = matches!(m.kv, Kept::Ring(_));
             let from = if local || whole { self.needs_from(i, self.pos) } else { self.pos };
             let read = |base: u64| -> Result<Vec<u16>> {
                 let mut out = vec![0u16; (self.pos - from) * row];
@@ -449,19 +532,19 @@ impl InklingGpu {
             Ok(CopiedVisit { from, kv: [read(k)?, read(v)?], convs: [c(&m.k_conv)?, c(&m.v_conv)?, c(&m.attn_conv)?, c(&m.ffn_conv)?] })
         };
         self.card.ctx.bind_to_thread().map_err(cuda_err("binding the GPU context"))?;
-        Ok(Copied { pos: self.pos, visits: (0..self.visits.len()).map(copy).collect::<Result<_>>()? })
+        Ok(Copied { pos: self.pos, visits: (0..self.memory.len()).map(copy).collect::<Result<_>>()? })
     }
 
     /// Restores `c`, with the global layers' keys and values of `from`: the same copy, or a later one of the same text.
     fn copy_in(&mut self, c: &Copied, from: &Copied) -> Result<()> {
         self.check_copy(c, from)?;
+        self.forget_states();
         self.pos = 0;
         self.fit(c.pos)?;
-        let row = self.row16();
         self.card.ctx.bind_to_thread().map_err(cuda_err("binding the GPU context"))?;
         self.card.stream.synchronize().map_err(cuda_err("waiting for the GPU"))?;
-        for i in 0..self.visits.len() {
-            let local = matches!(self.memory[i].kv, Rows16::Ring(_));
+        for i in 0..self.memory.len() {
+            let (local, row) = (matches!(self.memory[i].kv, Kept::Ring(_)), self.memory[i].row);
             let saved = if local { &c.visits[i] } else { &from.visits[i] };
             for (base, data) in self.kv_at(i).into_iter().zip(&saved.kv) {
                 let mut rest = &data[..];
@@ -472,10 +555,10 @@ impl InklingGpu {
                     rest = later;
                 }
             }
-            let [k, v, attn, ffn] = &c.visits[i].convs;
-            let (k_conv, v_conv, attn_conv, ffn_conv) = (self.card.send(k)?, self.card.send(v)?, self.card.send(attn)?, self.card.send(ffn)?);
             let m = &mut self.memory[i];
-            (m.k_conv, m.v_conv, m.attn_conv, m.ffn_conv) = (k_conv, v_conv, attn_conv, ffn_conv);
+            for (to, from) in [&mut m.k_conv, &mut m.v_conv, &mut m.attn_conv, &mut m.ffn_conv].into_iter().zip(&c.visits[i].convs) {
+                self.card.stream.memcpy_htod(from, to).map_err(cuda_err("restoring the convolutions"))?;
+            }
         }
         self.pos = c.pos;
         Ok(())
@@ -485,10 +568,10 @@ impl InklingGpu {
     fn check_copy(&self, c: &Copied, from: &Copied) -> Result<()> {
         ensure!(c.pos <= self.context, "the saved chat has {} tokens, over the limit of {}", c.pos, self.context);
         ensure!(c.pos <= from.pos, "the save point is at {} tokens, the chat only at {}", c.pos, from.pos);
-        ensure!(c.visits.len() == self.visits.len() && from.visits.len() == self.visits.len(), "the saved chat has {} caches, the model {}", c.visits.len(), self.visits.len());
+        ensure!(c.visits.len() == self.memory.len() && from.visits.len() == self.memory.len(), "the saved chat has {} caches, the model {}", c.visits.len(), self.memory.len());
         for (i, m) in self.memory.iter().enumerate() {
-            let (saved, end) = if matches!(m.kv, Rows16::Ring(_)) { (&c.visits[i], c.pos) } else { (&from.visits[i], from.pos) };
-            let len = end.checked_sub(saved.from).context("a saved cache starts after its end")? * self.row16();
+            let (saved, end) = if matches!(m.kv, Kept::Ring(_)) { (&c.visits[i], c.pos) } else { (&from.visits[i], from.pos) };
+            let len = end.checked_sub(saved.from).context("a saved cache starts after its end")? * m.row;
             ensure!(saved.from == self.needs_from(i, end) && saved.kv.iter().all(|x| x.len() == len), "saved cache {i} doesn't fit {end} tokens");
             ensure!([&m.k_conv, &m.v_conv, &m.attn_conv, &m.ffn_conv].into_iter().zip(&c.visits[i].convs).all(|(a, b)| a.len() == b.len()), "the convolutions of saved cache {i} have the wrong size");
         }
@@ -512,6 +595,7 @@ impl InklingGpu {
 
     /// Forgets the text.
     pub fn reset(&mut self) -> Result<()> {
+        self.forget_states();
         self.pos = 0;
         let s = &self.card.stream;
         for m in &mut self.memory {
@@ -532,26 +616,60 @@ impl InklingGpu {
 
     /// The matrix times each of `n` rows at `x`.
     fn mul(&self, name: &str, x: u64, n: usize) -> Result<CudaSlice<f32>> {
-        let t = self.tensor(name)?;
-        let y = self.card.room(n * t.rows)?;
-        if n >= MANY && t.cols.is_multiple_of(64) {
-            let h = self.card.halves(x, n, t.cols)?;
-            let (kernel, row_bytes) = if t.rounded { ("gemm16_q8", t.cols / 32 * 34) } else { ("gemm16_f32", t.cols * 4) };
-            // SAFETY: the matrix has these sizes, and y room for n rows of results.
-            unsafe { self.card.gemm(kernel, &h, &[Product { w: self.card.at(&t.data), rows: t.rows, row_bytes, tokens: 0, n, y: self.card.at(&y) }]) }?;
-            return Ok(y);
+        let [y] = self.mul_all([(name, x)], n)?;
+        Ok(y)
+    }
+
+    /// `mul` for some matrices at once, each with its own rows.
+    fn mul_all<const N: usize>(&self, all: [(&str, u64); N], n: usize) -> Result<[CudaSlice<f32>; N]> {
+        const { assert!(N <= MOST_DENSE) };
+        let (mut table, mut blocks, mut out) = (Dense::default(), 0, vec![]);
+        for (i, (name, x)) in all.into_iter().enumerate() {
+            let t = self.tensor(name)?;
+            if n >= MANY && t.cols.is_multiple_of(64) {
+                out.push(self.mul_many(t, x, n)?);
+                continue;
+            }
+            let y = self.card.room(n * t.rows)?;
+            (table.w[i], table.x[i], table.y[i]) = (self.card.at(&t.data), x, self.card.at(&y));
+            (table.rows[i], table.cols[i], table.rounded[i]) = (t.rows as i32, t.cols as i32, i32::from(t.rounded));
+            blocks += t.rows.div_ceil(8);
+            out.push(y);
         }
-        let kernel = if t.rounded { "dense_q8" } else { "dense_f32" };
-        // SAFETY: the matrix has these sizes, x has n rows of `cols` values, and y n of `rows`.
-        unsafe { self.card.run(kernel, (t.rows.div_ceil(8), n.div_ceil(4), 1), &[At(self.card.at(&t.data)), At(x), At(self.card.at(&y)), I(t.rows as i32), I(t.cols as i32), I(n as i32)]) }?;
+        if blocks > 0 {
+            // SAFETY: the matrices have these sizes, x has n rows of `cols` values, and y n of `rows`. A matrix that is done
+            // already has no rows here.
+            unsafe { self.card.run("dense", (blocks, n.div_ceil(4), 1), &[Mul(&table), I(n as i32)]) }?;
+        }
+        out.try_into().map_err(|_| anyhow!("a product is missing"))
+    }
+
+    /// `mul` on the tensor cores.
+    fn mul_many(&self, t: &Tensor, x: u64, n: usize) -> Result<CudaSlice<f32>> {
+        let y = self.card.room(n * t.rows)?;
+        let h = self.card.halves(x, n, t.cols)?;
+        let (kernel, row_bytes) = if t.rounded { ("gemm16_q8", t.cols / 32 * 34) } else { ("gemm16_f32", t.cols * 4) };
+        // SAFETY: the matrix has these sizes, and y room for n rows of results.
+        unsafe { self.card.gemm(kernel, &h, &[Product { w: self.card.at(&t.data), rows: t.rows, row_bytes, tokens: 0, n, y: self.card.at(&y) }]) }?;
         Ok(y)
     }
 
     fn norm(&self, name: &str, x: u64, n: usize) -> Result<CudaSlice<f32>> {
-        let y = self.card.room(n * self.cfg.hidden)?;
-        // SAFETY: x and y hold n rows of the hidden size, and the weights one.
-        unsafe { self.card.run("norm_rows", (n, 1, 1), &[At(x), At(self.weights(name)?), At(self.card.at(&y)), F(self.cfg.rms_eps)]) }?;
-        Ok(y)
+        Ok(self.norms(&[(name, x)], n)?.swap_remove(0))
+    }
+
+    /// `norm` for some inputs at once.
+    fn norms(&self, all: &[(&str, u64)], n: usize) -> Result<Vec<CudaSlice<f32>>> {
+        ensure!((1..=MOST_INPUTS).contains(&all.len()), "{} inputs can't be normed at once", all.len());
+        let (mut table, mut out) = (Norms::default(), vec![]);
+        for (i, (name, x)) in all.iter().enumerate() {
+            let y = self.card.room(n * self.cfg.hidden)?;
+            (table.x[i], table.w[i], table.y[i]) = (*x, self.weights(name)?, self.card.at(&y));
+            out.push(y);
+        }
+        // SAFETY: every x and y holds n rows of the hidden size, and the weights one.
+        unsafe { self.card.run("norm_rows", (n, all.len(), 1), &[Norm(&table), F(self.cfg.rms_eps)]) }?;
+        Ok(out)
     }
 
     /// Bytes of `n` rows of a hidden state.
@@ -563,10 +681,11 @@ impl InklingGpu {
     fn mix(&self, name: &str, states: &[u64], n: usize) -> Result<CudaSlice<f32>> {
         ensure!((1..=MOST_STATES).contains(&states.len()), "{} states can't be mixed", states.len());
         let q = self.tensor(name)?;
-        let table = self.card.send(states)?;
+        let mut table = States([0; MOST_STATES]);
+        table.0[..states.len()].copy_from_slice(states);
         let y = self.card.room(q.rows * n * self.cfg.hidden)?;
         // SAFETY: every state holds n rows of the hidden size, y that for each query.
-        unsafe { self.card.run("mix", (q.rows, n, 1), &[At(self.card.at(&table)), At(self.card.at(&q.data)), At(self.card.at(&y)), I(states.len() as i32), I(n as i32), F(MIX_EPS)]) }?;
+        unsafe { self.card.run("mix", (q.rows, n, 1), &[Mix(&table), At(self.card.at(&q.data)), At(self.card.at(&y)), I(states.len() as i32), I(n as i32), F(MIX_EPS)]) }?;
         Ok(y)
     }
 
@@ -576,32 +695,35 @@ impl InklingGpu {
         let hidden = self.cfg.hidden;
         let mixed = self.card.room(which.len() * n * hidden)?;
         let low = self.card.room(which.len() * n * self.c.gate_rank)?;
-        let mut table = vec![];
+        ensure!(which.len() <= MOST_INPUTS, "a layer has no {} inputs", which.len());
+        let mut table = Messages::default();
         for (i, (which, _, x, message)) in which.iter().enumerate() {
             let w = |s: &str| self.weights(&format!("blk.{layer}.loop_{which}_ctrl_{s}.weight"));
             let low = self.card.at(&low) + (i * n * self.c.gate_rank * 4) as u64;
-            table.extend([*x, *message, w("down")?, w("forget")?, w("gain")?, low, self.card.at(&mixed) + self.row(i * n)]);
+            table.0[i] = [*x, *message, w("down")?, w("forget")?, w("gain")?, low, self.card.at(&mixed) + self.row(i * n)];
         }
-        let table = self.card.send(&table)?;
         // SAFETY: inputs, messages and results hold n rows of the hidden size, low n rows of the rank, for each input; the
         // weights have the sizes that `check_tensors` checked.
         unsafe {
-            self.card.run("message_low", (self.c.gate_rank.div_ceil(8), n, which.len()), &[At(self.card.at(&table)), F(self.cfg.rms_eps)])?;
-            self.card.run("message_out", (hidden.div_ceil(256), n, which.len()), &[At(self.card.at(&table))])?;
+            self.card.run("message_low", (self.c.gate_rank.div_ceil(8), n, which.len()), &[Tell(&table), F(self.cfg.rms_eps)])?;
+            self.card.run("message_out", (hidden.div_ceil(256), n, which.len()), &[Tell(&table)])?;
         }
-        which.iter().enumerate().map(|(i, w)| self.norm(&w.1, self.card.at(&mixed) + self.row(i * n), n)).collect()
+        self.norms(&which.iter().enumerate().map(|(i, w)| (&w.1[..], self.card.at(&mixed) + self.row(i * n))).collect::<Vec<_>>(), n)
     }
 
-    /// A convolution of `n` rows of `dim` values, into `y`. Returns the inputs that the next one needs.
-    #[allow(clippy::too_many_arguments)]
-    fn convolve(&self, name: &str, x: u64, past: &CudaSlice<f32>, own: Option<u64>, add: Option<u64>, y: u64, dim: usize, n: usize) -> Result<CudaSlice<f32>> {
+    /// Convolutions of `n` rows of `dim` values: the name, the input, the inputs before it and room for those that the next
+    /// ones need, a token's own weights if there are any, and where the result goes, after `add` is added.
+    fn convolve<const N: usize>(&self, all: [(&str, u64, [&CudaSlice<f32>; 2], Option<u64>, u64); N], add: Option<u64>, dim: usize, n: usize) -> Result<()> {
+        const { assert!(N <= 2) };
         let taps = self.c.conv;
-        let next = self.card.room((taps - 1) * dim)?;
-        let scale = 1.0 / ((if own.is_some() { 2 * taps } else { taps } + 1) as f32).sqrt();
-        let args = [At(x), At(self.weights(name)?), At(self.card.at(past)), At(self.card.at(&next)), At(own.unwrap_or(0)), At(add.unwrap_or(0)), At(y), I(dim as i32), I(n as i32), F(scale)];
+        let mut tables = [At(0); 12];
+        for (i, (name, x, past, own, y)) in all.into_iter().enumerate() {
+            tables[6 * i..][..6].copy_from_slice(&[x, self.weights(name)?, self.card.at(past[0]), own.unwrap_or(0), self.card.at(past[1]), y].map(At));
+        }
+        let scale = 1.0 / ((if all[0].3.is_some() { 2 * taps } else { taps } + 1) as f32).sqrt();
+        let args = [&[At(add.unwrap_or(0)), I(dim as i32), I(n as i32), F(scale)], &tables[..]].concat();
         // SAFETY: x, y and add hold n rows of `dim` values, past and next taps - 1, own n rows of a weight per key head and tap.
-        unsafe { self.card.run("conv", (dim.div_ceil(256), n, 1), &args) }?;
-        Ok(next)
+        unsafe { self.card.run("conv", (dim.div_ceil(256), n, N), &args) }
     }
 
     /// Attention of up to CHUNK tokens from `pos`, before its convolution.
@@ -612,18 +734,28 @@ impl InklingGpu {
         let name = |s: &str| format!("blk.{layer}.{s}.weight");
         let (c, card) = (&self.c, &self.card);
 
-        let (k, v) = (self.mul(&name("attn_k"), xk, n)?, self.mul(&name("attn_v"), xv, n)?);
-        let own = if local { None } else { Some((self.mul(&name("attn_k_conv_proj"), xk, n)?, self.mul(&name("attn_v_conv_proj"), xv, n)?)) };
+        let names = ["attn_k", "attn_v", "attn_q", "attn_rel", "attn_sink_proj", "attn_gate"].map(name);
+        let [nk, nv, nq, nr, ns, ng] = &names;
+        let all = [(&nk[..], xk), (nv, xv), (nq, xq), (nr, xq), (ns, xq), (ng, xq)];
+        let ([k, v, q, rel, sink, gate], own) = if local {
+            (self.mul_all(all, n)?, None)
+        } else {
+            let [a, b, c, d, e, f] = all;
+            let [k, v, q, rel, sink, gate, ko, vo] = self.mul_all([a, b, c, d, e, f, (&name("attn_k_conv_proj"), xk), (&name("attn_v_conv_proj"), xv)], n)?;
+            ([k, v, q, rel, sink, gate], Some((ko, vo)))
+        };
         let (ky, vy) = (card.room(n * kd)?, card.room(n * kd)?);
         let (m, kv) = (&self.memory[visit], self.kv_at(visit));
-        let k_conv = self.convolve(&name("attn_k_conv"), card.at(&k), &m.k_conv, own.as_ref().map(|o| card.at(&o.0)), None, card.at(&ky), kd, n)?;
-        let v_conv = self.convolve(&name("attn_v_conv"), card.at(&v), &m.v_conv, own.as_ref().map(|o| card.at(&o.1)), None, card.at(&vy), kd, n)?;
+        let convs = [
+            (&name("attn_k_conv")[..], card.at(&k), [&m.k_conv, &m.before[0]], own.as_ref().map(|o| card.at(&o.0)), card.at(&ky)),
+            (&name("attn_v_conv"), card.at(&v), [&m.v_conv, &m.before[1]], own.as_ref().map(|o| card.at(&o.1)), card.at(&vy)),
+        ];
+        self.convolve(convs, None, kd, n)?;
         let (ks, vs) = (At(kv[0]), At(kv[1]));
+        let eight = self.kv8 && !local;
         // SAFETY: ky and vy hold n rows of keys and values, and the caches `room` rows.
-        unsafe { card.run("kv_put", (nkv, n, 2), &[At(card.at(&ky)), At(card.at(&vy)), ks, vs, I(pos as i32), I(m.room as i32), F(c.qk_clip), F(self.cfg.rms_eps)]) }?;
+        unsafe { card.run(if eight { "kv_put8" } else { "kv_put" }, (nkv, n, 2), &[At(card.at(&ky)), At(card.at(&vy)), ks, vs, I(pos as i32), I(m.room as i32), F(c.qk_clip), F(self.cfg.rms_eps)]) }?;
 
-        let (q, rel) = (self.mul(&name("attn_q"), xq, n)?, self.mul(&name("attn_rel"), xq, n)?);
-        let (sink, gate) = (self.mul(&name("attn_sink_proj"), xq, n)?, self.mul(&name("attn_gate"), xq, n)?);
         let (q_at, rel_at) = (At(card.at(&q)), At(card.at(&rel)));
         let alpha = if local { 0.0 } else { c.log_alpha };
         // SAFETY: q and rel hold a vector for each token and head, their scales one per head.
@@ -631,13 +763,10 @@ impl InklingGpu {
 
         card.lap("queries, keys and values")?;
         let seen = if local { c.window.min(pos + n) } else { pos + n };
-        let together = n >= TOGETHER_FROM;
+        let (kernel, tokens) = if n <= FEW { (["attend_few", "attend_few8"], FEW) } else { (["attend_many", "attend_many8"], TOGETHER) };
         // Few tokens don't fill the card, so their range of positions is split.
-        let splits = if together {
-            (BUSY / (nkv * n.div_ceil(TOGETHER))).clamp(1, seen.div_ceil(LEAST_TOGETHER).min(16))
-        } else {
-            (128 / (nkv * n)).clamp(1, seen.div_ceil(LEAST_SPLIT).min(16))
-        };
+        let blocks = n.div_ceil(tokens);
+        let splits = (BUSY / (nkv * blocks)).clamp(1, seen.div_ceil(LEAST_SPLIT));
         let (parts, tops) = (card.room(splits * n * nh * hd)?, card.room(splits * n * nh * 2)?);
         let curves = self.tensor(&name("attn_rel_bias"))?;
         let (parts_at, tops_at) = (At(card.at(&parts)), At(card.at(&tops)));
@@ -647,22 +776,17 @@ impl InklingGpu {
         ];
         // SAFETY: the positions read are below pos + n and still in the caches, as local ones have room for the window and
         // a chunk. The parts hold every range, token and head.
-        unsafe {
-            if together {
-                card.run("attend_many", (nkv, n.div_ceil(TOGETHER), splits), &args)
-            } else {
-                card.run("attend", (nkv, n, splits), &args)
-            }
-        }?;
+        unsafe { card.run(kernel[usize::from(eight)], (nkv, blocks, splits), &args) }?;
         let out = card.room(n * nh * hd)?;
         // SAFETY: as above; sink holds a score and gate a vector for each token and head.
         unsafe { card.run("attn_join", (nh, n, 1), &[parts_at, tops_at, At(card.at(&sink)), At(card.at(&gate)), At(card.at(&out)), I(n as i32), I(splits as i32)]) }?;
         card.lap("attention")?;
         let y = self.mul(&name("attn_output"), card.at(&out), n)?;
         let m = &mut self.memory[visit];
-        let before = [std::mem::replace(&mut m.k_conv, k_conv), std::mem::replace(&mut m.v_conv, v_conv)];
+        std::mem::swap(&mut m.k_conv, &mut m.before[0]);
+        std::mem::swap(&mut m.v_conv, &mut m.before[1]);
         if let Some(u) = &mut self.undo {
-            u.inputs.extend(before.into_iter().zip([k, v]).map(|(before, x)| [before, x]));
+            u.inputs.extend([k, v]);
         }
         Ok(y)
     }
@@ -691,17 +815,20 @@ impl InklingGpu {
             let inputs = match message {
                 Some(at) => self.take_messages(layer, &[0, 1, 2].map(|i| (MESSAGES[i], norm(i), input(i), at + self.row(i * n + from))), m)?,
                 // Without messages, a local layer has one input.
-                None => (0..if local { 1 } else { 3 }).map(|i| self.norm(&norm(i), input(i), m)).collect::<Result<_>>()?,
+                None if local => vec![self.norm(&norm(0), input(0), m)?],
+                None => self.norms(&[(&norm(0), input(0)), (&norm(1), input(1)), (&norm(2), input(2))], m)?,
             };
             let of = |i: usize| self.card.at(inputs.get(i).unwrap_or(&inputs[0]));
             self.card.lap("mixes and messages")?;
             let y = self.attention(visit, [of(0), of(1), of(2)], self.pos + from, m)?;
             // The first layer of a block puts its input aside and starts a new sum.
             let add = if first_of_block { None } else { Some(x_at + skip) };
-            let next = self.convolve(&name("attn_post_conv"), self.card.at(&y), &self.memory[visit].attn_conv, None, add, after_at + skip, hidden, m)?;
-            let before = std::mem::replace(&mut self.memory[visit].attn_conv, next);
+            let past = &self.memory[visit];
+            self.convolve([(&name("attn_post_conv"), self.card.at(&y), [&past.attn_conv, &past.before[2]], None, after_at + skip)], add, hidden, m)?;
+            let past = &mut self.memory[visit];
+            std::mem::swap(&mut past.attn_conv, &mut past.before[2]);
             if let Some(u) = &mut self.undo {
-                u.inputs.push([before, y]);
+                u.inputs.push(y);
             }
             self.card.lap("attention output")?;
         }
@@ -716,13 +843,24 @@ impl InklingGpu {
             None => self.norm(&name("ffn_norm"), self.card.at(&h), n)?,
         };
         self.card.lap("mixes and messages")?;
-        let scores = self.mul(&name("ffn_gate_inp"), self.card.at(&h), n)?;
-        let y = self.experts.run(&self.card, layer, &h, &scores, n)?;
+        // What the next layer's router says about this input foresees most of its choices.
+        let next = if n < experts::ALL_FROM { self.visits.get(visit + 1).map(|v| v.layer) } else { None };
+        let gate = name("ffn_gate_inp");
+        let (scores, next) = match next {
+            Some(l) => {
+                let [now, then] = self.mul_all([(&gate, self.card.at(&h)), (&format!("blk.{l}.ffn_gate_inp.weight"), self.card.at(&h))], n)?;
+                (now, Some((l, then)))
+            }
+            None => (self.mul(&gate, self.card.at(&h), n)?, None),
+        };
+        let y = self.experts.run(&self.card, layer, &h, &scores, next.as_ref().map(|(l, s)| (*l, s)), n)?;
         let out = self.card.room(n * hidden)?;
-        let next = self.convolve(&name("ffn_post_conv"), self.card.at(&y), &self.memory[visit].ffn_conv, None, Some(after_at), self.card.at(&out), hidden, n)?;
-        let before = std::mem::replace(&mut self.memory[visit].ffn_conv, next);
+        let past = &self.memory[visit];
+        self.convolve([(&name("ffn_post_conv"), self.card.at(&y), [&past.ffn_conv, &past.before[3]], None, self.card.at(&out))], Some(after_at), hidden, n)?;
+        let past = &mut self.memory[visit];
+        std::mem::swap(&mut past.ffn_conv, &mut past.before[3]);
         if let Some(u) = &mut self.undo {
-            u.inputs.push([before, y]);
+            u.inputs.push(y);
         }
         self.card.lap("expert output")?;
         Ok(Arc::new(out))
@@ -750,24 +888,20 @@ impl InklingGpu {
         let u = self.undo.take().filter(|u| len > u.pos && len < self.pos).with_context(|| format!("can't go from {} tokens back to {len}", self.pos))?;
         ensure!(u.inputs.len() == 4 * self.visits.len(), "the last pass left too few inputs");
         let (keep, rows) = (self.c.conv - 1, len - u.pos);
-        let last = |[before, x]: [CudaSlice<f32>; 2]| -> Result<CudaSlice<f32>> {
-            let dim = before.len() / keep;
-            let mut out = self.card.room(keep * dim)?;
-            let s = &self.card.stream;
-            let old = keep.saturating_sub(rows);
-            if old > 0 {
-                s.memcpy_dtod(&before.slice(rows * dim..keep * dim), &mut out.slice_mut(..old * dim)).map_err(cuda_err("taking tokens back"))?;
-            }
-            s.memcpy_dtod(&x.slice((rows + old - keep) * dim..rows * dim), &mut out.slice_mut(old * dim..)).map_err(cuda_err("taking tokens back"))?;
-            Ok(out)
-        };
-        let mut convs = u.inputs.into_iter().map(last).collect::<Result<Vec<_>>>()?.into_iter();
-        for m in &mut self.memory {
-            for c in [&mut m.k_conv, &mut m.v_conv, &mut m.attn_conv, &mut m.ffn_conv] {
-                *c = convs.next().context("too few inputs")?;
+        let old = keep.saturating_sub(rows);
+        let s = &self.card.stream;
+        let mut inputs = u.inputs.iter();
+        for m in &mut self.memory[..self.visits.len()] {
+            for (now, before) in [&mut m.k_conv, &mut m.v_conv, &mut m.attn_conv, &mut m.ffn_conv].into_iter().zip(&m.before) {
+                let (x, dim) = (inputs.next().context("too few inputs")?, before.len() / keep);
+                if old > 0 {
+                    s.memcpy_dtod(&before.slice(rows * dim..keep * dim), &mut now.slice_mut(..old * dim)).map_err(cuda_err("taking tokens back"))?;
+                }
+                s.memcpy_dtod(&x.slice((rows + old - keep) * dim..rows * dim), &mut now.slice_mut(old * dim..)).map_err(cuda_err("taking tokens back"))?;
             }
         }
         self.pos = len;
+        self.drop_states();
         Ok(())
     }
 
@@ -796,6 +930,12 @@ impl InklingGpu {
         for (g, group) in tokens.chunks(GROUP).enumerate() {
             let n = group.len();
             self.fit(self.pos + n)?;
+            self.make_room_for_states()?;
+            if n > CHUNK {
+                // Small passes leave the freed memory in pieces, and this one needs large buffers.
+                super::trim_pool(&self.card.ctx)?;
+            }
+            let mut read = self.reads(n, tokens.len() - g * GROUP - n);
             let (mut x, mut aside) = (Arc::new(self.embed(group)?), Vec::<Hidden>::new());
             // The state in front of the loop, and what the last pass left behind.
             let (mut before, mut last): (Option<(Hidden, usize)>, Vec<Hidden>) = (None, vec![]);
@@ -813,21 +953,33 @@ impl InklingGpu {
                 }
                 let messages = if pass > 0 { Some(self.mix(&format!("blk.{layer}.loop_msg_query.weight"), &last.iter().map(|s| self.card.at(s)).collect::<Vec<_>>(), n)?) } else { None };
                 x = self.layer(i, &x, &mut aside, messages.as_ref(), n).with_context(|| format!("layer {layer}, pass {pass}, at positions {}..{}", self.pos, self.pos + n))?;
+                if let Some(r) = &mut read {
+                    r.see(&self.card, i, &x)?;
+                }
                 if let Some(seen) = &mut seen {
                     x = Arc::new(self.card.send(&seen(i, self.card.fetch(&x)?))?);
                 }
             }
             self.pos += n;
             self.experts.passed(n);
-            if !all && g + 1 < groups {
+            let skip = !all && g + 1 < groups;
+            if skip && read.is_none() {
                 continue;
             }
-            let from = if all { 0 } else { n - 1 };
+            // The guesser reads the last state of more tokens than the scores may need.
+            let last = if all { 0 } else { n - 1 };
+            let from = read.as_ref().map_or(last, |r| r.skip.min(last));
             let states: Vec<u64> = aside.iter().chain([&x]).map(|s| self.card.at(s) + self.row(from)).collect();
             let h = self.mix("output_res_query.weight", &states, n - from)?;
-            let h = self.norm("output_norm.weight", self.card.at(&h), n - from)?;
+            let h = Arc::new(self.norm("output_norm.weight", self.card.at(&h), n - from)?);
+            if let Some(r) = read {
+                self.keep_states(r, h.clone(), n - from)?;
+            }
+            if skip {
+                continue;
+            }
             // A few rows at a time: one row of scores takes almost 1 MB.
-            for r in (0..n - from).step_by(16) {
+            for r in (last - from..n - from).step_by(16) {
                 let m = 16.min(n - from - r);
                 let y = self.mul("output.weight", self.card.at(&h) + self.row(r), m)?;
                 // SAFETY: y holds this many scores.
@@ -898,8 +1050,9 @@ impl Hosted {
     }
 
     fn copy(&self, seq: u64, whole: bool) -> Result<Option<Parked>> {
-        let g = self.lock()?;
+        let mut g = self.lock()?;
         ensure!(g.0 == Some(seq), "the GPU no longer holds this conversation");
+        g.1.read_states()?;
         let c = g.1.copy_out(whole)?;
         Ok(Some(Parked { bytes: c.bytes(), data: Box::new(c) }))
     }
@@ -943,6 +1096,10 @@ impl Accel for Hosted {
             let scores = m.forward_guesses(tokens)?;
             scores.data.chunks_exact(scores.dim).map(pick).collect()
         })
+    }
+
+    fn draft(&self, seq: u64, pos: usize, token: u32, max: usize, judge: &mut dyn FnMut(f32) -> Verdict) -> Result<Vec<u32>> {
+        self.with(seq, pos, |m| m.draft(token, max, judge))
     }
 
     fn rollback_kv(&self, seq: u64, len: usize) -> Result<()> {

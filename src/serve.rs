@@ -26,7 +26,7 @@ use omni::gguf::{GgufFile, Header};
 use omni::image::{from_data_url, projector, Patches, Picture};
 use omni::model::{Model, Parked};
 use omni::session::Session;
-use omni::settings::{MOST_PICTURE_TOKENS, MOST_TEMPERATURE, MOST_THINKING, READ_STEP, SAVE_AFTER_SECS, SAVE_POINTS, SAVE_POINTS_APART};
+use omni::settings::{INKLING_TEMPERATURE, MOST_PICTURE_TOKENS, MOST_TEMPERATURE, MOST_THINKING, QUIET_SECS, READ_STEP, SAVE_AFTER_SECS, SAVE_POINTS, SAVE_POINTS_APART};
 use omni::tokenizer::Tokenizer;
 
 use crate::{open_static, ram_report, save_hot, setup_gpu, stop_tokens, ExpArgs, GpuArgs, HotList};
@@ -67,7 +67,8 @@ struct Job {
     tools: Option<Vec<Value>>,
     effort: Effort,
     max_tokens: usize,
-    temperature: f32,
+    /// `None` when the request doesn't say.
+    temperature: Option<f32>,
     events: Sender<Event>,
 }
 
@@ -81,6 +82,8 @@ enum Event {
     Start,
     Progress { done: usize, total: usize },
     Delta(Delta),
+    /// Still writing, but nothing to pass on yet: a tool call is sent as a whole.
+    Writing,
     Done(Finished),
     Error { status: u16, kind: &'static str, message: String },
 }
@@ -883,6 +886,11 @@ impl Format {
         if self == Self::Inkling { Picture::open_on_squares(picture)?.squares(most) } else { Picture::open(picture)?.patches(most) }
     }
 
+    /// The temperature to write at, for the one that the request names.
+    pub(super) fn temperature(self, named: Option<f32>) -> f32 {
+        if self == Self::Inkling { named.unwrap_or(INKLING_TEMPERATURE).min(INKLING_TEMPERATURE) } else { named.unwrap_or(0.0).min(MOST_TEMPERATURE) }
+    }
+
     /// Ends thinking that ran too long.
     fn think_cut(self) -> &'static str {
         if self == Self::Inkling { inkling_chat::THINK_CUT } else { chat::THINK_CUT }
@@ -1146,7 +1154,7 @@ fn run_job<'m, 'a>(
         return Ok(None);
     }
 
-    slot.sess.set_temperature(job.temperature);
+    slot.sess.set_temperature(format.temperature(job.temperature));
     // After a list of tools, rounding can tip the model into another format here.
     slot.sess.set_phrase(if format == Format::Qwen4 && prompt.setup_end.is_some() { call_start } else { &[] });
     let t_gen = Instant::now();
@@ -1156,6 +1164,7 @@ fn run_job<'m, 'a>(
     let mut n = 0;
     let mut stopped = false;
     let mut stop_fed = false;
+    let mut told = Instant::now();
     while n < max_new {
         let step = slot.sess.next(stop, max_new - n).with_context(|| format!("generating answer token {}", n + 1))?;
         for &id in &step.tokens {
@@ -1172,8 +1181,15 @@ fn run_job<'m, 'a>(
         let text = String::from_utf8_lossy(&pending[..ready]).into_owned();
         pending.drain(..ready);
         generated.push_str(&text);
-        for d in parser.push(&text) {
-            if job.events.send(Event::Delta(d)).is_err() {
+        let mut news: Vec<Event> = parser.push(&text).into_iter().map(Event::Delta).collect();
+        // Without this the client gives up during a long tool call, and the server doesn't see that it left.
+        if news.is_empty() && told.elapsed().as_secs() >= QUIET_SECS {
+            news.push(Event::Writing);
+        }
+        for e in news {
+            told = Instant::now();
+            if job.events.send(e).is_err() {
+                eprintln!("[request: the client left after {n} answer tokens]");
                 slots.go_back(i)?;
                 return Ok(None);
             }
@@ -1440,9 +1456,9 @@ fn chat_completions(stream: &TcpStream, req: &Request, sh: &Shared) -> Result<()
         .unwrap_or(sh.max_tokens)
         .max(1);
     let temperature = match body.get("temperature").filter(|v| !v.is_null()) {
-        None => 0.0,
+        None => None,
         Some(v) => match v.as_f64().filter(|t| (0.0..=2.0).contains(t)) {
-            Some(t) => (t as f32).min(MOST_TEMPERATURE),
+            Some(t) => Some(t as f32),
             None => return send_json(stream, 400, &error_body("invalid_request_error", "temperature must be a number from 0 to 2")),
         },
     };
@@ -1522,6 +1538,7 @@ fn chat_completions(stream: &TcpStream, req: &Request, sh: &Shared) -> Result<()
                 // An SSE comment: keeps the connection alive while a long prompt is read.
                 sse(s, &format!(": reading prompt {done}/{total}\n\n"))?;
             }
+            Some(Event::Writing) => sse(s, ": writing a tool call\n\n")?,
             Some(Event::Delta(Delta::Reasoning(t))) => send(&chunk(json!({ "reasoning_content": t }), Value::Null))?,
             Some(Event::Delta(Delta::Content(t))) => send(&chunk(json!({ "content": t }), Value::Null))?,
             Some(Event::Done(f)) => {
@@ -1564,6 +1581,13 @@ mod tests {
         assert_eq!(thinking_room(32768), 16384);
         assert_eq!(thinking_room(60000), 16384);
         assert_eq!(thinking_room(4096), 2048);
+    }
+
+    #[test]
+    fn each_model_has_its_own_temperature() {
+        let at = |f: Format| [None, Some(0.0), Some(0.3), Some(2.0)].map(|t| f.temperature(t));
+        assert_eq!(at(Format::Qwen4), [0.0, 0.0, 0.3, MOST_TEMPERATURE]);
+        assert_eq!(at(Format::Inkling), [INKLING_TEMPERATURE, 0.0, 0.3, INKLING_TEMPERATURE]);
     }
 
     #[test]

@@ -73,22 +73,24 @@ fn dot_nvfp4(row: &[u8], x: &QVec) -> f32 {
     sum
 }
 
-/// The f16 scale and min of a Q5_K block, and the 6-bit ones of its sub-block `j`, multiplied.
-fn q5k_scales(blk: &[u8], j: usize) -> (f32, f32) {
+/// The scales and mins of the 8 sub-blocks of a Q5_K block: the block's f16 ones times the 6-bit ones.
+fn q5k_scales(blk: &[u8]) -> [(f32, f32); 8] {
     let h = |i: usize| half::f16::from_le_bytes([blk[i], blk[i + 1]]).to_f32();
-    let (s, m) = q4k_scale_min(&blk[4..16], j);
-    (h(0) * f32::from(s), h(2) * f32::from(m))
+    let (scale, min) = (h(0), h(2));
+    std::array::from_fn(|j| {
+        let (s, m) = q4k_scale_min(&blk[4..16], j);
+        (scale * f32::from(s), min * f32::from(m))
+    })
 }
 
 fn dot_q5k(row: &[u8], x: &QVec) -> f32 {
     let mut sum = 0.0;
     for (b, blk) in row.chunks_exact(Q5K_BYTES).enumerate() {
         let (high, low) = (&blk[16..48], &blk[48..176]);
-        for j in 0..8 {
+        for (j, (scale, min)) in q5k_scales(blk).into_iter().enumerate() {
             let at = b * 8 + j;
             let q = &x.q[at * 32..][..32];
             let s: i32 = (0..32).map(|l| i32::from((low[32 * (j / 2) + l] >> (4 * (j % 2))) & 15 | ((high[l] >> j) & 1) << 4) * i32::from(q[l])).sum();
-            let (scale, min) = q5k_scales(blk, j);
             sum += x.d[at] * (scale * s as f32 - min * x.s32[at] as f32);
         }
     }
@@ -97,17 +99,11 @@ fn dot_q5k(row: &[u8], x: &QVec) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{q5k_scales, Q5K_BYTES, SCALES, TWICE};
+    use super::{q5k_scales, Wide, Q5K_BYTES, SCALES, TWICE};
     use crate::q8::QVec;
     use std::arch::x86_64::*;
 
-    /// Sums of products of four neighbours. `a` is unsigned.
-    #[target_feature(enable = "avx2,avx512f,avx512vl,avx512vnni")]
-    unsafe fn four_vnni(a: __m256i, b: __m256i) -> __m256i {
-        _mm256_dpbusd_epi32(_mm256_setzero_si256(), a, b)
-    }
-
-    /// As `four_vnni`. `a` must be below 128, or a pair could overflow.
+    /// Sums of products of four neighbours. `a` is unsigned, and must be below 128, or a pair could overflow.
     #[target_feature(enable = "avx2")]
     unsafe fn four_avx2(a: __m256i, b: __m256i) -> __m256i {
         _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), _mm256_set1_epi16(1))
@@ -120,93 +116,180 @@ mod x86 {
         _mm_cvtss_f32(_mm_hadd_ps(s, s))
     }
 
-    macro_rules! kernels {
-        ($nvfp4:ident, $q5k:ident, $four:ident, $features:literal) => {
-            /// # Safety
-            /// The CPU must have the features, `row` whole blocks and `x` as many values as the row.
-            #[target_feature(enable = $features)]
-            pub unsafe fn $nvfp4(row: &[u8], x: &QVec) -> f32 {
-                let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(TWICE.as_ptr().cast()));
-                let low = _mm_set1_epi8(15);
-                let mut acc = [_mm256_setzero_ps(); 2];
-                for b in 0..row.len() / 36 {
-                    let blk = row.as_ptr().add(b * 36);
-                    for (i, acc) in acc.iter_mut().enumerate() {
-                        let codes = _mm_loadu_si128(blk.add(4 + i * 16).cast());
-                        let (lo, hi) = (_mm_and_si128(codes, low), _mm_and_si128(_mm_srli_epi16::<4>(codes), low));
-                        // The low codes of a group come before its high ones.
-                        let w = _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
-                        let w = _mm256_shuffle_epi8(table, w);
-                        let v = _mm256_loadu_si256(x.q.as_ptr().add(b * 64 + i * 32).cast());
-                        let s = $four(_mm256_sign_epi8(w, w), _mm256_sign_epi8(v, w));
-                        let d = *x.d.get_unchecked(b * 2 + i);
-                        let (s0, s1) = (SCALES[usize::from(*blk.add(2 * i))], SCALES[usize::from(*blk.add(2 * i + 1))]);
-                        let d = _mm256_mul_ps(_mm256_set1_ps(d), _mm256_set_m128(_mm_set1_ps(s1), _mm_set1_ps(s0)));
-                        *acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s), *acc);
-                    }
-                }
-                total(_mm256_add_ps(acc[0], acc[1]))
+    /// # Safety
+    /// The CPU must have the features, `row` whole blocks and `x` as many values as the row.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn nvfp4_avx2(row: &[u8], x: &QVec) -> f32 {
+        let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(TWICE.as_ptr().cast()));
+        let low = _mm_set1_epi8(15);
+        let mut acc = [_mm256_setzero_ps(); 2];
+        for b in 0..row.len() / 36 {
+            let blk = row.as_ptr().add(b * 36);
+            for (i, acc) in acc.iter_mut().enumerate() {
+                let codes = _mm_loadu_si128(blk.add(4 + i * 16).cast());
+                let (lo, hi) = (_mm_and_si128(codes, low), _mm_and_si128(_mm_srli_epi16::<4>(codes), low));
+                // The low codes of a group come before its high ones.
+                let w = _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
+                let w = _mm256_shuffle_epi8(table, w);
+                let v = _mm256_loadu_si256(x.q.as_ptr().add(b * 64 + i * 32).cast());
+                let s = four_avx2(_mm256_sign_epi8(w, w), _mm256_sign_epi8(v, w));
+                let d = *x.d.get_unchecked(b * 2 + i);
+                let (s0, s1) = (SCALES[usize::from(*blk.add(2 * i))], SCALES[usize::from(*blk.add(2 * i + 1))]);
+                let d = _mm256_mul_ps(_mm256_set1_ps(d), _mm256_set_m128(_mm_set1_ps(s1), _mm_set1_ps(s0)));
+                *acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s), *acc);
             }
-
-            /// # Safety
-            /// As above.
-            #[target_feature(enable = $features)]
-            pub unsafe fn $q5k(row: &[u8], x: &QVec) -> f32 {
-                let (low, bit) = (_mm256_set1_epi8(15), _mm256_set1_epi8(16));
-                let (mut acc, mut mins) = (_mm256_setzero_ps(), 0.0);
-                for b in 0..row.len() / Q5K_BYTES {
-                    let blk = &row[b * Q5K_BYTES..(b + 1) * Q5K_BYTES];
-                    let high = _mm256_loadu_si256(blk.as_ptr().add(16).cast());
-                    for j in 0..8 {
-                        let codes = _mm256_loadu_si256(blk.as_ptr().add(48 + 32 * (j / 2)).cast());
-                        let codes = if j % 2 == 0 { codes } else { _mm256_srli_epi16::<4>(codes) };
-                        // Bit j of each high byte, as 16.
-                        let mask = _mm256_set1_epi8((1u8 << j) as i8);
-                        let fifth = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(high, mask), mask), bit);
-                        let w = _mm256_or_si256(_mm256_and_si256(codes, low), fifth);
-                        let at = b * 8 + j;
-                        let s = $four(w, _mm256_loadu_si256(x.q.as_ptr().add(at * 32).cast()));
-                        let (scale, min) = q5k_scales(blk, j);
-                        acc = _mm256_fmadd_ps(_mm256_set1_ps(scale * x.d[at]), _mm256_cvtepi32_ps(s), acc);
-                        mins += min * x.d[at] * x.s32[at] as f32;
-                    }
-                }
-                total(acc) - mins
-            }
-        };
+        }
+        total(_mm256_add_ps(acc[0], acc[1]))
     }
-    kernels!(nvfp4_vnni, q5k_vnni, four_vnni, "avx2,fma,avx512f,avx512vl,avx512vnni");
-    kernels!(nvfp4_avx2, q5k_avx2, four_avx2, "avx2,fma");
+
+    /// # Safety
+    /// As above.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn q5k_avx2(row: &[u8], x: &QVec) -> f32 {
+        let (low, bit) = (_mm256_set1_epi8(15), _mm256_set1_epi8(16));
+        let (mut acc, mut mins) = (_mm256_setzero_ps(), 0.0);
+        for b in 0..row.len() / Q5K_BYTES {
+            let blk = &row[b * Q5K_BYTES..(b + 1) * Q5K_BYTES];
+            let high = _mm256_loadu_si256(blk.as_ptr().add(16).cast());
+            for (j, (scale, min)) in q5k_scales(blk).into_iter().enumerate() {
+                let codes = _mm256_loadu_si256(blk.as_ptr().add(48 + 32 * (j / 2)).cast());
+                let codes = if j % 2 == 0 { codes } else { _mm256_srli_epi16::<4>(codes) };
+                // Bit j of each high byte, as 16.
+                let mask = _mm256_set1_epi8((1u8 << j) as i8);
+                let fifth = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(high, mask), mask), bit);
+                let w = _mm256_or_si256(_mm256_and_si256(codes, low), fifth);
+                let at = b * 8 + j;
+                let s = four_avx2(w, _mm256_loadu_si256(x.q.as_ptr().add(at * 32).cast()));
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(scale * x.d[at]), _mm256_cvtepi32_ps(s), acc);
+                mins += min * x.d[at] * x.s32[at] as f32;
+            }
+        }
+        total(acc) - mins
+    }
+
+    /// How far ahead weights are fetched from RAM, in bytes. The CPU itself stops at the end of a page.
+    const AHEAD: usize = 2048;
+
+    /// `nvfp4_avx2` for 64 values at a time.
+    ///
+    /// # Safety
+    /// The CPU must have the features, `row` whole blocks and `x` as many values as the row.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    pub unsafe fn nvfp4_wide(row: &[u8], q: &QVec, x: &Wide) -> f32 {
+        // The codes' doubled values plus 12, so that they are unsigned. `x.start` takes the 12 off again.
+        let table: [i8; 16] = std::array::from_fn(|i| TWICE[i] + 12);
+        let table = _mm512_broadcast_i32x4(_mm_loadu_si128(table.as_ptr().cast()));
+        let low = _mm512_set1_epi8(15);
+        // Every 8 codes twice: the low halves come before the high ones.
+        let (twice, shift) = (_mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3), _mm512_setr_epi64(0, 4, 0, 4, 0, 4, 0, 4));
+        // Scale g, in the highest byte of the 4 sums of group g.
+        let to_top = _mm512_broadcast_i32x4(_mm_set_epi8(0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1));
+        let group = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+        let bits = _mm512_set1_epi32(0x87F0_0000u32 as i32);
+        let mut acc = [_mm512_setzero_ps(); 2];
+        for b in 0..row.len() / 36 {
+            let blk = row.as_ptr().add(b * 36);
+            _mm_prefetch::<_MM_HINT_T0>(blk.wrapping_add(AHEAD).cast());
+            let codes = _mm512_permutexvar_epi64(twice, _mm512_castsi256_si512(_mm256_loadu_si256(blk.add(4).cast())));
+            let w = _mm512_shuffle_epi8(table, _mm512_and_si512(_mm512_srlv_epi64(codes, shift), low));
+            let s = _mm512_dpbusd_epi32(_mm512_loadu_si512(x.start.as_ptr().add(b * 16).cast()), w, _mm512_loadu_si512(q.q.as_ptr().add(b * 64).cast()));
+            // An 8-bit float's bits at a float's place are its value times 2^-120, which `x.by` makes up for.
+            let bytes = _mm512_srlv_epi32(_mm512_set1_epi32(blk.cast::<i32>().read_unaligned()), _mm512_slli_epi32::<3>(group));
+            let scale = _mm512_and_si512(_mm512_srai_epi32::<4>(_mm512_shuffle_epi8(bytes, to_top)), bits);
+            let d = _mm512_mul_ps(_mm512_castsi512_ps(scale), _mm512_loadu_ps(x.by.as_ptr().add(b * 16)));
+            acc[b % 2] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(s), acc[b % 2]);
+        }
+        _mm512_reduce_add_ps(_mm512_add_ps(acc[0], acc[1]))
+    }
+
+    /// `q5k_avx2` for 64 values at a time.
+    ///
+    /// # Safety
+    /// As above.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    pub unsafe fn q5k_wide(row: &[u8], x: &QVec) -> f32 {
+        let (low, bit) = (_mm512_set1_epi8(15), _mm512_set1_epi8(16));
+        let (mut acc, mut mins) = (_mm512_setzero_ps(), 0.0);
+        let halves = |a: f32, b: f32| _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(a), _mm512_set1_ps(b));
+        for b in 0..row.len() / Q5K_BYTES {
+            let blk = &row[b * Q5K_BYTES..(b + 1) * Q5K_BYTES];
+            (0..3).for_each(|i| _mm_prefetch::<_MM_HINT_T0>(blk.as_ptr().wrapping_add(AHEAD + 64 * i).cast()));
+            let high = _mm512_broadcast_i64x4(_mm256_loadu_si256(blk.as_ptr().add(16).cast()));
+            let scales = q5k_scales(blk);
+            for j in 0..4 {
+                let codes = _mm256_loadu_si256(blk.as_ptr().add(48 + 32 * j).cast());
+                let codes = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(codes), _mm256_srli_epi16::<4>(codes));
+                // Bits 2j and 2j + 1 of each high byte, as 16.
+                let mask = _mm512_mask_blend_epi8(!0 << 32, _mm512_set1_epi8(1 << (2 * j)), _mm512_set1_epi8((2u8 << (2 * j)) as i8));
+                let codes = _mm512_and_si512(codes, low);
+                let w = _mm512_mask_add_epi8(codes, _mm512_test_epi8_mask(high, mask), codes, bit);
+                let at = b * 8 + 2 * j;
+                let s = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, _mm512_loadu_si512(x.q.as_ptr().add(at * 32).cast()));
+                let ((s0, m0), (s1, m1)) = (scales[2 * j], scales[2 * j + 1]);
+                acc = _mm512_fmadd_ps(halves(s0 * x.d[at], s1 * x.d[at + 1]), _mm512_cvtepi32_ps(s), acc);
+                mins += m0 * x.d[at] * x.s32[at] as f32 + m1 * x.d[at + 1] * x.s32[at + 1] as f32;
+            }
+        }
+        _mm512_reduce_add_ps(acc) - mins
+    }
 }
+
+/// What `nvfp4_wide` needs of an input, for each sum of 4 products.
+struct Wide {
+    /// -12 times the sum of the 4 values.
+    start: Vec<i32>,
+    /// The values' scale, times 2^120, and halved because the codes are doubled.
+    by: Vec<f32>,
+}
+
+impl Wide {
+    fn new(x: &QVec) -> Self {
+        let start = x.q.chunks_exact(4).map(|v| -12 * v.iter().map(|&v| i32::from(v)).sum::<i32>()).collect();
+        Self { start, by: x.d.iter().flat_map(|d| [d * 2f32.powi(119); 8]).collect() }
+    }
+}
+
+/// Whether the CPU has the kernels for 64 values at a time.
+static WIDE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vnni");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+});
 
 /// Inputs of a product, as each format needs them.
 enum Input {
     Exact(Vec<f32>),
-    Rounded(QVec),
+    Rounded(QVec, Option<Wide>),
 }
 
 impl Input {
     fn new(ty: GgmlType, x: &[f32]) -> Self {
-        if ty == GgmlType::F32 { Self::Exact(x.to_vec()) } else { Self::Rounded(quantize(x)) }
+        if ty == GgmlType::F32 {
+            return Self::Exact(x.to_vec());
+        }
+        let q = quantize(x);
+        let wide = (*WIDE && ty == GgmlType::NVFP4).then(|| Wide::new(&q));
+        Self::Rounded(q, wide)
     }
 }
 
 /// `kernel` must be one that this CPU supports.
 fn dot(kernel: Kernel, ty: GgmlType, row: &[u8], x: &Input) -> f32 {
-    let x = match x {
+    let (x, wide) = match x {
         Input::Exact(x) => return row.chunks_exact(4).zip(x).map(|(b, x)| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * x).sum(),
-        Input::Rounded(x) => x,
+        Input::Rounded(x, wide) => (x, wide),
     };
     match (ty, kernel) {
         // SAFETY: the caller checked the CPU, and `experts` the sizes.
         #[cfg(target_arch = "x86_64")]
-        (GgmlType::NVFP4, Kernel::Vnni) => unsafe { x86::nvfp4_vnni(row, x) },
+        (GgmlType::NVFP4, Kernel::Vnni) if wide.is_some() => wide.as_ref().map_or(0.0, |w| unsafe { x86::nvfp4_wide(row, x, w) }),
         #[cfg(target_arch = "x86_64")]
-        (GgmlType::NVFP4, Kernel::Avx2) => unsafe { x86::nvfp4_avx2(row, x) },
+        (GgmlType::Q5K, Kernel::Vnni) if *WIDE => unsafe { x86::q5k_wide(row, x) },
         #[cfg(target_arch = "x86_64")]
-        (GgmlType::Q5K, Kernel::Vnni) => unsafe { x86::q5k_vnni(row, x) },
+        (GgmlType::NVFP4, Kernel::Vnni | Kernel::Avx2) => unsafe { x86::nvfp4_avx2(row, x) },
         #[cfg(target_arch = "x86_64")]
-        (GgmlType::Q5K, Kernel::Avx2) => unsafe { x86::q5k_avx2(row, x) },
+        (GgmlType::Q5K, Kernel::Vnni | Kernel::Avx2) => unsafe { x86::q5k_avx2(row, x) },
         (GgmlType::NVFP4, _) => dot_nvfp4(row, x),
         (GgmlType::Q5K, _) => dot_q5k(row, x),
         _ => q8::dot(kernel, row, x),
@@ -247,7 +330,7 @@ pub fn experts(work: &[Work], h: &[f32], hidden: usize, ff: usize, caps: Caps, o
             let n = w.users.len();
             let inputs: Vec<Input> = w.users.iter().map(|&(t, _)| Input::new(w.gate_up.ty, &h[t * hidden..(t + 1) * hidden])).collect();
             let both = run(&w.gate_up, 2 * ff, &inputs);
-            let mids: Vec<Input> = (0..n).map(|u| Input::new(w.down.ty, &(0..ff).map(|i| caps.join(both[i * n + u], both[(ff + i) * n + u])).collect::<Vec<_>>())).collect();
+            let mids: Vec<Input> = (0..n).map(|u| Input::new(w.down.ty, &(0..ff).into_par_iter().with_min_len(ROWS).map(|i| caps.join(both[i * n + u], both[(ff + i) * n + u])).collect::<Vec<_>>())).collect();
             run(&w.down, hidden, &mids)
         })
         .collect();
@@ -298,9 +381,9 @@ mod tests {
     fn kernels_match_the_exact_weights() {
         const COLS: usize = 768;
         let x: Vec<f32> = noise(COLS, 5).map(|v| (v % 2001) as f32 / 1000.0 - 1.0).collect();
-        let input = Input::new(GgmlType::Q8_0, &x);
         for ty in [GgmlType::NVFP4, GgmlType::Q5K, GgmlType::Q8_0] {
             let (d, rb) = (weights(ty, 20, COLS, 77), row_bytes(ty, COLS).unwrap());
+            let input = Input::new(ty, &x);
             for r in 0..20 {
                 let mut w = vec![0.0; COLS];
                 row_to_f32(ty, &d, COLS, r, &mut w).unwrap();

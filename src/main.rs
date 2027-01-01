@@ -9,7 +9,7 @@ use omni::gguf::{GgufFile, Header};
 use omni::q8::Kernel;
 use omni::model::{Accel, HeadMap, Model, MtpHidden, MtpOrder, Options, QLayout, State};
 #[cfg(feature = "cuda")]
-use omni::cuda::{inkling::InklingGpu, qwen4::Qwen4Gpu};
+use omni::{cuda::{inkling::InklingGpu, qwen4::Qwen4Gpu}, safetensors::Safetensors};
 use omni::inkling_reference::InklingReference;
 use omni::reference::{Reference, Rows};
 use omni::session::{DraftConfig, Session};
@@ -391,7 +391,7 @@ impl ExpArgs {
 
     fn drafts(self, cfg: &ModelConfig) -> DraftConfig {
         let (depth, min) = self.mtp_defaults(cfg.is_moe());
-        DraftConfig { mtp: self.mtp && cfg.inkling.is_none(), mtp_min: min, mtp_depth: depth, mtp_min_p: self.mtp_min_p, lookup: self.lookup(cfg), lookup_min: self.lookup_min }
+        DraftConfig { mtp: self.mtp, mtp_min: min, mtp_depth: depth, mtp_min_p: self.mtp_min_p, lookup: self.lookup(cfg), lookup_min: self.lookup_min }
     }
 
     /// --lookup, with the default for this kind of model.
@@ -941,7 +941,7 @@ fn qwen4_gpu(path: &std::path::Path, text: &str, mut o: Predict, exp: ExpArgs, g
 fn inkling_top(path: &std::path::Path, text: &str, mut o: Predict, exp: ExpArgs, g: GpuArgs) -> Result<()> {
     anyhow::ensure!(g.gpu, "this model needs --gpu here; `omni reference` runs it on the CPU");
     let file = open_static(path)?;
-    let mut m = open_inkling(file, &g)?;
+    let mut m = open_inkling(file, &g, None)?;
     o.limit = g.ctx.min(m.cfg.context_length);
     o.batch = exp.batch.unwrap_or(omni::cuda::inkling::GROUP);
     let cfg = m.cfg.clone();
@@ -956,9 +956,9 @@ fn inkling_top(_: &std::path::Path, _: &str, _: Predict, _: ExpArgs, _: GpuArgs)
 }
 
 #[cfg(feature = "cuda")]
-fn open_inkling(file: &'static GgufFile, g: &GpuArgs) -> Result<InklingGpu> {
+fn open_inkling(file: &'static GgufFile, g: &GpuArgs, mtp: Option<&'static Safetensors>) -> Result<InklingGpu> {
     let context = g.ctx.min(ModelConfig::from_header(&file.header)?.context_length);
-    InklingGpu::new(file, omni::cuda::inkling::Options { vram: (g.vram_gb * 1e9) as u64, context, pin: (g.stream_gb.max(0.0) * 1e9) as u64, profile: false })
+    InklingGpu::new(file, omni::cuda::inkling::Options { vram: (g.vram_gb * 1e9) as u64, context, kv8: g.kv8, pin: (g.stream_gb.max(0.0) * 1e9) as u64, profile: false, mtp: mtp.map(|f| (f, omni::cuda::inkling::READS)) })
 }
 
 /// Qwen4's MTP block is in a file of its own: `mtp-*.gguf` in the model's folder.
@@ -970,6 +970,14 @@ fn find_mtp(model: &std::path::Path) -> Result<PathBuf> {
     let mut found: Vec<PathBuf> = files.filter_map(|f| Some(f.ok()?.path())).filter(is_mtp).collect();
     anyhow::ensure!(found.len() == 1, "--mtp needs one mtp-*.gguf file in {}, found {}", dir.display(), found.len());
     Ok(found.remove(0))
+}
+
+/// Inkling's file for guessing ahead, as its maker names it, in the model's folder.
+#[cfg(feature = "cuda")]
+fn open_inkling_mtp(model: &std::path::Path) -> Result<&'static Safetensors> {
+    let path = model.with_file_name(settings::INKLING_MTP);
+    anyhow::ensure!(path.exists(), "--mtp needs the file {}. `omni setup --model inkling` downloads it", path.display());
+    Ok(Box::leak(Box::new(Safetensors::open(&path)?)))
 }
 
 #[cfg(feature = "cuda")]
@@ -1181,6 +1189,7 @@ fn chat(path: &std::path::Path, max_tokens: usize, think: bool, exp: ExpArgs, g:
             let ids = tok.encode(&chat_turn_text(msg, think, format, sess.pos() == 0))?;
             eprintln!("[turn {turn}: {} tokens already in the cache, {} new]", sess.pos(), ids.len());
             feed_prompt(&mut sess, &ids, exp.batch())?;
+            sess.set_temperature(format.temperature(None));
             let a = respond(&mut sess, &tok, max_tokens, &stop, Printer::new(format, false))?;
             // Close the turn so that the next message continues the conversation. An accepted guess may
             // have added the token that ends an answer already.
@@ -1295,9 +1304,10 @@ fn setup_gpu(path: &std::path::Path, file: &'static GgufFile, g: GpuArgs, mtp: b
     }
     if cfg.inkling.is_some() {
         anyhow::ensure!(g.gpu, "this model needs --gpu here; `omni reference` runs it on the CPU");
+        let mtp = if mtp { Some(open_inkling_mtp(path)?) } else { None };
         let t0 = Instant::now();
         let context = g.ctx.min(cfg.context_length);
-        let m = omni::cuda::inkling::Hosted::new(open_inkling(file, &g)?);
+        let m = omni::cuda::inkling::Hosted::new(open_inkling(file, &g, mtp)?);
         if let Some(h) = hot.filter(|h| h.path.exists()) {
             match m.load_hot(&h.path, h.fingerprint) {
                 Ok(n) => eprintln!("[expert cache: preloaded {n} experts that were hot last time]"),

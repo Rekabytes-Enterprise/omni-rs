@@ -10,6 +10,8 @@ pub const SERVE_PORT: u16 = 8080;
 /// The names that apps use for the models.
 pub const MODEL_NAME: &str = "qwen4-35b";
 pub const INKLING_NAME: &str = "inkling-2-mini";
+/// Its file for guessing ahead.
+pub const INKLING_MTP: &str = "mtp.safetensors";
 
 /// The oldest NVIDIA driver with the CUDA 12.4 calls.
 pub const DRIVER: u32 = 550;
@@ -34,6 +36,11 @@ pub const LONGEST_ANSWER: usize = 32_768;
 pub const MOST_THINKING: usize = 16_384;
 /// Higher temperatures count as this one: many clients ask for 1 by default, and there the model mixes languages.
 pub const MOST_TEMPERATURE: f32 = 0.7;
+/// Inkling's temperature when the request doesn't say, and its highest. Its maker set it, and at 0 the model repeats
+/// itself in long thinking.
+pub const INKLING_TEMPERATURE: f32 = 1.0;
+/// Seconds without output after which the server tells the client that it's still writing.
+pub const QUIET_SECS: u64 = 5;
 /// Larger pictures are shrunk to this many tokens.
 pub const MOST_PICTURE_TOKENS: usize = 2048;
 

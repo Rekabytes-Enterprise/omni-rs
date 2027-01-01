@@ -12,22 +12,32 @@ use crate::ops::sigmoid;
 use cudarc::driver::{CudaEvent, HostSlice};
 
 /// Tokens from which every expert runs on the card.
-const ALL_FROM: usize = 32;
+pub(super) const ALL_FROM: usize = 32;
 /// Experts copied to the card at once for a long text. There is room for two such rounds, so one can be copied while
 /// the other runs.
 const ROUND: usize = 6;
-/// Expert jobs run at once, each for up to 4 tokens, and rows of results at once on the tensor cores.
-const JOBS: usize = 256;
+/// Expert jobs run at once, each for up to 4 tokens (MOST_JOBS in the kernels), and rows of results at once on the tensor
+/// cores.
+const JOBS: usize = 32;
 const ROWS: usize = 2048;
 /// How much of an expert's count is left after a token.
-const DECAY: f64 = 0.99;
-/// A missed expert takes the place of another when it was used this much more often.
+const DECAY: f64 = 0.95;
+/// An expert that the CPU computed takes the place of another when it was used this much more often. One that was copied
+/// to the card anyway only has to be used as often.
 const MARGIN: f64 = 1.5;
 /// Experts brought into VRAM per call, while there is free room and afterwards.
 const FILLS: usize = 4;
 const SWAPS: usize = 1;
 /// Experts pinned per call of a layer, when few tokens run. It takes about as long as computing one.
 const PINS: usize = 1;
+/// Experts copied to the card for the next layer while this one runs, at most. With more, those that the layer turns out to
+/// need as well wait too long for their turn.
+const AHEAD: usize = 2;
+/// How much of an expert's count of misses is left after a token.
+const LACK_DECAY: f64 = 0.9995;
+/// An expert is pinned in place of another when it was missing this many times more. The change takes as long as the CPU
+/// needs for about 5 experts.
+const PIN_MARGIN: f64 = 8.0;
 /// Buffers for experts that aren't pinned, on their way to the card.
 const STAGING: usize = 2 * ROUND;
 
@@ -98,6 +108,8 @@ struct Layer {
     count: Vec<f64>,
     /// Whether an expert is pinned in RAM, right where the file is mapped, so that the card can copy it by itself.
     pinned: Vec<bool>,
+    /// How often an expert was missing lately, over many more tokens than `count`.
+    lacked: Vec<f64>,
 }
 
 impl Layer {
@@ -150,6 +162,23 @@ struct Job {
 // SAFETY: plain numbers in C layout, the same as the kernel's struct.
 unsafe impl DeviceRepr for Job {}
 
+/// The jobs of one launch, and for each token its rows of the results: order[start[t]..start[t + 1]].
+#[repr(C)]
+struct Few {
+    jobs: [Job; JOBS],
+    order: [i32; 4 * JOBS],
+    start: [i32; ALL_FROM + 1],
+}
+// SAFETY: as above.
+unsafe impl DeviceRepr for Few {}
+
+/// An expert on its way to the card before its layer runs.
+struct Early {
+    expert: usize,
+    at: u64,
+    ready: CudaEvent,
+}
+
 /// Tokens that use an expert, with their weights.
 type Users = Vec<(usize, f32)>;
 
@@ -166,12 +195,26 @@ pub(super) struct Experts {
     caps: Caps,
     /// What a use counts now. It grows with every token, so older uses count less.
     worth: f64,
+    /// The same for a miss.
+    lack_worth: f64,
     /// The end of the last kernels that read the pools.
     read: Option<CudaEvent>,
-    staging: Vec<PinnedHostSlice<u8>>,
+    /// Each with the end of the last copy from it.
+    staging: Vec<(PinnedHostSlice<u8>, Option<CudaEvent>)>,
     next: usize,
     ring: [CudaSlice<u8>; 2],
     inputs: PinnedHostSlice<f32>,
+    /// Room for the next layer's experts. One is filled while the experts in the other run.
+    ahead: [CudaSlice<u8>; 2],
+    /// The layer that the last ones are for.
+    early: Option<(usize, Vec<Early>)>,
+    /// Likely experts of that layer that aren't pinned, the likeliest last. The CPU has to copy them first, which it does
+    /// while it waits for the card.
+    likely: Vec<usize>,
+    /// The next layer's scores for the input of this one.
+    foreseen: PinnedHostSlice<f32>,
+    /// This layer's scores.
+    scores: PinnedHostSlice<f32>,
     ctx: Arc<CudaContext>,
     /// Bytes of experts that may still be pinned.
     unpinned: u64,
@@ -182,6 +225,9 @@ pub(super) struct Experts {
     missed: u64,
     copied: u64,
     loads: u64,
+    /// Experts copied ahead, and those of them that were used.
+    sent: u64,
+    useful: u64,
 }
 
 impl Experts {
@@ -193,7 +239,7 @@ impl Experts {
             let mut bias = vec![0.0; n];
             let (t, d) = file.tensor_data(&format!("blk.{i}.exp_probs_b.bias"))?;
             row_to_f32(t.ty, d, n, 0, &mut bias)?;
-            let mut l = Layer { gate_up: Stack::new(file, i, "gate_up", n)?, down: Stack::new(file, i, "down", n)?, pool: 0, bias, slot: vec![None; n], count: vec![0.0; n], pinned: vec![false; n] };
+            let mut l = Layer { gate_up: Stack::new(file, i, "gate_up", n)?, down: Stack::new(file, i, "down", n)?, pool: 0, bias, slot: vec![None; n], count: vec![0.0; n], pinned: vec![false; n], lacked: vec![0.0; n] };
             l.pool = sizes.iter().position(|&s| s == l.bytes()).unwrap_or_else(|| {
                 sizes.push(l.bytes());
                 sizes.len() - 1
@@ -201,7 +247,7 @@ impl Experts {
             layers.push(l);
         }
         let most = sizes.iter().copied().max().context("the model has no layers")?;
-        let room = room.saturating_sub((2 * ROUND * most) as u64);
+        let room = room.saturating_sub((2 * (ROUND + AHEAD) * most) as u64);
         // Each pool gets VRAM by how often its layers run.
         let runs = |pool: Option<usize>| c.visits().iter().filter(|v| pool.is_none_or(|p| layers[v.layer].pool == p)).count() as u64;
         let mut pools = vec![];
@@ -215,15 +261,20 @@ impl Experts {
             pools.push(pool);
         }
         // SAFETY: a buffer is filled before it is copied from.
-        let staging: Vec<PinnedHostSlice<u8>> = (0..STAGING).map(|_| unsafe { card.ctx.alloc_pinned::<u8>(most) }).collect::<std::result::Result<_, _>>().map_err(cuda_err("pinning RAM for experts"))?;
+        let staging: Vec<_> = (0..STAGING).map(|_| unsafe { card.ctx.alloc_pinned::<u8>(most) }.map(|b| (b, None))).collect::<std::result::Result<_, _>>().map_err(cuda_err("pinning RAM for experts"))?;
         // Normal cached memory: the CPU reads it. SAFETY: read only after a copy fills it.
         let inputs = unsafe { card.ctx.alloc_pinned_with_flags(ALL_FROM * cfg.hidden, 0) }.map_err(cuda_err("pinning RAM for expert inputs"))?;
         let ring = [card.zeros(ROUND * most, "experts in passing")?, card.zeros(ROUND * most, "experts in passing")?];
+        let ahead = [card.zeros(AHEAD * most, "experts ahead")?, card.zeros(AHEAD * most, "experts ahead")?];
+        // SAFETY: as above.
+        let foreseen = unsafe { card.ctx.alloc_pinned_with_flags(ALL_FROM * n, 0) }.map_err(cuda_err("pinning RAM for scores"))?;
+        // SAFETY: as above.
+        let scores = unsafe { card.ctx.alloc_pinned_with_flags(ALL_FROM * n, 0) }.map_err(cuda_err("pinning RAM for scores"))?;
         let mut copy_ms = 0.0;
         // The first round wakes the link up.
         for _ in 0..2 {
             let t = Instant::now();
-            for s in &staging {
+            for (s, _) in &staging {
                 // SAFETY: both sides hold an expert of the largest size.
                 unsafe { sys::cuMemcpyHtoDAsync_v2(card.at(&ring[0]), s.as_ptr().map_err(cuda_err("timing a copy"))?.cast(), most, card.copies.cu_stream()) }.result().map_err(cuda_err("timing a copy"))?;
             }
@@ -231,7 +282,7 @@ impl Experts {
             copy_ms = t.elapsed().as_secs_f32() * 1e3 / staging.len() as f32;
         }
         let caps = Caps { gate: c.gate_cap, up: c.up_cap };
-        Ok(Self { file, layers, pools, spare: vec![], hidden: cfg.hidden, ff: cfg.expert_ffn, used: cfg.n_expert_used, weight: c.expert_scale, caps, worth: 1.0, read: None, staging, next: 0, ring, inputs, ctx: card.ctx.clone(), unpinned: pin, copy_ms, cpu_ms: 0.3, hits: 0, missed: 0, copied: 0, loads: 0 })
+        Ok(Self { file, layers, pools, spare: vec![], hidden: cfg.hidden, ff: cfg.expert_ffn, used: cfg.n_expert_used, weight: c.expert_scale, caps, worth: 1.0, lack_worth: 1.0, read: None, staging, next: 0, ring, inputs, ahead, early: None, likely: vec![], foreseen, scores, ctx: card.ctx.clone(), unpinned: pin, copy_ms, cpu_ms: 0.3, hits: 0, missed: 0, copied: 0, loads: 0, sent: 0, useful: 0 })
     }
 
     pub(super) fn report(&self) -> String {
@@ -239,10 +290,12 @@ impl Experts {
         let all = (self.hits + self.missed).max(1);
         let pinned = self.layers.iter().flat_map(|l| &l.pinned).filter(|p| **p).count();
         format!(
-            "experts: {held} of {slots} slots in VRAM filled; {:.1}% of {all} uses found there; {} copied for one call, {} loaded; {pinned} pinned in RAM; one takes the CPU {:.3} ms and a copy {:.3} ms",
+            "experts: {held} of {slots} slots in VRAM filled; {:.1}% of {all} uses found there; {} copied for one call, {} loaded; {} of {} copied ahead were used; {pinned} pinned in RAM; one takes the CPU {:.3} ms and a copy {:.3} ms",
             100.0 * self.hits as f64 / all as f64,
             self.copied,
             self.loads,
+            self.useful,
+            self.sent,
             self.cpu_ms,
             self.copy_ms
         )
@@ -370,6 +423,11 @@ impl Experts {
             self.layers.iter_mut().flat_map(|l| &mut l.count).for_each(|c| *c /= self.worth);
             self.worth = 1.0;
         }
+        self.lack_worth *= LACK_DECAY.powi(-(tokens.min(64) as i32));
+        if self.lack_worth > 1e100 {
+            self.layers.iter_mut().flat_map(|l| &mut l.lacked).for_each(|c| *c /= self.lack_worth);
+            self.lack_worth = 1.0;
+        }
     }
 
     /// Who uses each expert, from the router's scores.
@@ -390,18 +448,32 @@ impl Experts {
         Ok(users.into_iter().enumerate().filter(|(_, u)| !u.is_empty()).collect())
     }
 
-    /// The experts' summed output for `n` rows of h.
-    pub(super) fn run(&mut self, card: &Card, layer: usize, h: &CudaSlice<f32>, scores: &CudaSlice<f32>, n: usize) -> Result<CudaSlice<f32>> {
+    /// The experts' summed output for `n` rows of h. `next` is the next layer with its router's scores for the same rows, to
+    /// foresee which experts it needs.
+    pub(super) fn run(&mut self, card: &Card, layer: usize, h: &CudaSlice<f32>, scores: &CudaSlice<f32>, next: Option<(usize, &CudaSlice<f32>)>, n: usize) -> Result<CudaSlice<f32>> {
         let few = n < ALL_FROM;
         if few {
             // Queued before the wait for the scores, so that it adds none.
-            // SAFETY: both sides hold n rows, and the guard makes the next reader of the pinned RAM wait for the copy.
+            // SAFETY: both sides hold n rows. The copy is done before the scores, which come after it, so before anyone reads.
             unsafe {
-                let (to, _guard) = self.inputs.stream_synced_mut_slice(&card.stream);
+                let (to, _) = self.inputs.stream_synced_mut_slice(&card.stream);
                 cudarc::driver::result::memcpy_dtoh_async(&mut to[..n * self.hidden], card.at(h), card.stream.cu_stream()).map_err(cuda_err("queueing a copy to RAM"))?;
             }
         }
-        let users = self.route(layer, &card.fetch(scores)?, n)?;
+        if let Some((l, s)) = next {
+            let len = n * self.layers[l].bias.len();
+            // SAFETY: as above, with a row of scores for each token.
+            unsafe {
+                let (to, _) = self.foreseen.stream_synced_mut_slice(&card.stream);
+                cudarc::driver::result::memcpy_dtoh_async(&mut to[..len], card.at(s), card.stream.cu_stream()).map_err(cuda_err("queueing a copy to RAM"))?;
+            }
+        }
+        let users = if few {
+            self.wait_for_scores(card, layer, scores, n)?;
+            self.route(layer, &self.scores.as_slice().map_err(cuda_err("reading the scores"))?[..n * self.layers[layer].bias.len()], n)?
+        } else {
+            self.route(layer, &card.fetch(scores)?, n)?
+        };
         card.lap("expert choice")?;
         let share = 64.0f64.min(n as f64) / n as f64;
         let l = &mut self.layers[layer];
@@ -412,8 +484,13 @@ impl Experts {
         let pool = &self.pools[l.pool];
         let base = pool.arena.at();
         let (held, missing): (Vec<_>, Vec<_>) = users.into_iter().partition(|(e, _)| l.slot[*e].is_some());
+        let early = self.early.take().filter(|(l, _)| *l == layer).map_or(vec![], |(_, e)| e);
         let count = |v: &[(usize, Users)]| v.iter().map(|(_, u)| u.len() as u64).sum::<u64>();
         (self.hits, self.missed) = (self.hits + count(&held), self.missed + count(&missing));
+        if few {
+            missing.iter().for_each(|(e, u)| self.layers[layer].lacked[*e] += self.lack_worth * u.len() as f64);
+        }
+        let l = &self.layers[layer];
         let mut at = vec![];
         for (e, u) in &held {
             let slot = l.slot[*e].context("the expert left VRAM")?;
@@ -422,8 +499,22 @@ impl Experts {
             }
             at.push((*e, base + (slot * pool.bytes) as u64, &u[..]));
         }
+        // Experts that were foreseen and are here already run with these, the others when they arrive.
+        let (foreseen, missing): (Vec<_>, Vec<_>) = missing.into_iter().partition(|(e, _)| early.iter().any(|f| f.expert == *e));
+        let mut late = vec![];
+        for (e, u) in &foreseen {
+            let f = early.iter().find(|f| f.expert == *e).context("a foreseen expert is gone")?;
+            if f.ready.is_complete() { &mut at } else { &mut late }.push((*e, f.at, &u[..]));
+        }
         self.launch(card, layer, h, &out, &at, n)?;
-        if !held.is_empty() {
+        for (e, ..) in &late {
+            let f = early.iter().find(|f| f.expert == *e).context("a foreseen expert is gone")?;
+            card.stream.wait(&f.ready).map_err(cuda_err("waiting for a foreseen expert"))?;
+        }
+        if !late.is_empty() {
+            self.launch(card, layer, h, &out, &late, n)?;
+        }
+        if !at.is_empty() || !late.is_empty() {
             self.read = Some(card.stream.record_event(None).map_err(cuda_err("recording the expert kernels"))?);
         }
         card.lap("experts in VRAM")?;
@@ -431,12 +522,32 @@ impl Experts {
         let (mut copied, mut computed) = (missing, vec![]);
         if few {
             let l = &self.layers[layer];
-            copied.sort_by_key(|(e, u)| (!l.pinned[*e], std::cmp::Reverse(u.len())));
+            copied.sort_by(|(a, u), (b, v)| l.pinned[*b].cmp(&l.pinned[*a]).then(v.len().cmp(&u.len())).then(l.count[*b].total_cmp(&l.count[*a])));
             let can: Vec<usize> = copied.iter().filter(|(e, _)| l.pinned[*e]).map(|(_, u)| u.len()).collect();
             let all = copied.iter().map(|(_, u)| u.len()).sum();
             computed = copied.split_off(how_many(&can, all, self.cpu_ms, self.copy_ms).min(ROUND));
         }
+        // Everything queued before the router's scores has run, so the card reads no slot but those of `held`.
+        let mut busy: Vec<usize> = held.iter().map(|(e, _)| *e).collect();
+        self.useful += foreseen.len() as u64;
+        for (e, _) in &foreseen {
+            let from = early.iter().find(|f| f.expert == *e).context("a foreseen expert is gone")?.at;
+            if self.stay(card, layer, *e, from, &busy)? {
+                busy.push(*e);
+            }
+        }
+        for (e, _) in copied.iter().filter(|_| few) {
+            let stays = self.weakest(layer, &busy).filter(|&(_, least)| self.layers[layer].count[*e] >= least);
+            if let Some((slot, _)) = stays {
+                self.place(card, layer, *e, slot)?;
+                self.loads += 1;
+                busy.push(*e);
+            }
+        }
         self.pass_through(card, layer, h, &out, &copied, n)?;
+        if let Some((l, _)) = next {
+            self.look_ahead(card, l, n)?;
+        }
         if !computed.is_empty() {
             let l = &self.layers[layer];
             let work: Vec<Work> = computed.iter().map(|(e, u)| Work { gate_up: l.gate_up.matrix(*e), down: l.down.matrix(*e), users: u.clone() }).collect();
@@ -451,11 +562,100 @@ impl Experts {
             // SAFETY: both hold n rows.
             unsafe { card.run("add_to", (sums.len().div_ceil(256), 1, 1), &[At(card.at(&sums)), At(card.at(&out)), I(sums.len() as i32)]) }?;
         }
-        let missing: Vec<usize> = copied.iter().chain(&computed).map(|m| m.0).collect();
+        let missing: Vec<usize> = foreseen.iter().chain(&copied).chain(&computed).map(|m| m.0).filter(|&e| self.layers[layer].slot[e].is_none()).collect();
         card.lap("missing experts")?;
         self.keep(card, layer, missing)?;
         card.lap("loading experts")?;
         Ok(out)
+    }
+
+    /// Makes room to pin an expert, if another was missing much less often.
+    fn unpin_for(&mut self, card: &Card, layer: usize, e: usize) -> Result<()> {
+        let bytes = self.layers[layer].bytes();
+        if self.unpinned >= bytes as u64 {
+            return Ok(());
+        }
+        let most = self.layers[layer].lacked[e] - PIN_MARGIN * self.lack_worth;
+        let rare = self.layers.iter().enumerate().filter(|(_, l)| l.bytes() >= bytes).flat_map(|(i, l)| (0..l.pinned.len()).filter(|&o| l.pinned[o] && l.lacked[o] <= most).map(move |o| (i, o)));
+        let Some((i, old)) = rare.min_by(|a, b| self.layers[a.0].lacked[a.1].total_cmp(&self.layers[b.0].lacked[b.1])) else { return Ok(()) };
+        // A copy may still read its pages.
+        card.copies.synchronize().map_err(cuda_err("waiting for copies"))?;
+        let l = &mut self.layers[i];
+        self.ctx.bind_to_thread().map_err(cuda_err("binding the GPU context"))?;
+        unpin(l.gate_up.of(old)).and(unpin(l.down.of(old)))?;
+        l.pinned[old] = false;
+        self.unpinned += l.bytes() as u64;
+        Ok(())
+    }
+
+    /// Keeps an expert that was copied ahead in VRAM, if it was used as often as the one it replaces.
+    fn stay(&mut self, card: &Card, layer: usize, e: usize, from: u64, busy: &[usize]) -> Result<bool> {
+        let Some((slot, _)) = self.weakest(layer, busy).filter(|&(_, least)| self.layers[layer].count[e] >= least) else { return Ok(false) };
+        let pool = &mut self.pools[self.layers[layer].pool];
+        if let Some(ready) = pool.ready[slot].as_ref().filter(|r| !r.is_complete()) {
+            card.stream.wait(ready).map_err(cuda_err("waiting for an expert"))?;
+        }
+        // SAFETY: both hold an expert of this size. The kernels that read the slot came before this on the same stream.
+        unsafe { sys::cuMemcpyDtoDAsync_v2(pool.arena.at() + (slot * pool.bytes) as u64, from, pool.bytes, card.stream.cu_stream()) }.result().map_err(cuda_err("keeping an expert"))?;
+        pool.ready[slot] = Some(card.stream.record_event(None).map_err(cuda_err("recording an expert's copy"))?);
+        if let Some((l, old)) = pool.owner[slot].replace((layer, e)) {
+            self.layers[l].slot[old] = None;
+        }
+        self.layers[layer].slot[e] = Some(slot);
+        self.read = Some(card.stream.record_event(None).map_err(cuda_err("recording an expert's copy"))?);
+        self.loads += 1;
+        Ok(true)
+    }
+
+    /// Starts to copy pinned experts that `layer`, the next one, will probably use.
+    fn look_ahead(&mut self, card: &Card, layer: usize, n: usize) -> Result<()> {
+        let l = &self.layers[layer];
+        let mut likely = self.route(layer, &self.foreseen.as_slice().map_err(cuda_err("reading the next scores"))?[..n * l.bias.len()], n)?;
+        likely.retain(|(e, _)| l.slot[*e].is_none());
+        let weight = |u: &Users| u.iter().map(|u| u.1).sum::<f32>();
+        likely.sort_by(|(_, a), (_, b)| weight(b).total_cmp(&weight(a)));
+        let (likely, mut rest): (Vec<_>, Vec<_>) = likely.into_iter().partition(|(e, _)| l.pinned[*e]);
+        rest.reverse();
+        self.likely = rest.into_iter().map(|(e, _)| e).collect();
+        // The kernels of the layer before, which read this one, are done: its scores came after them.
+        self.ahead.swap(0, 1);
+        self.early = Some((layer, vec![]));
+        likely.into_iter().take(AHEAD).try_for_each(|(e, _)| self.send_early(card, layer, e))
+    }
+
+    /// Queues the copy of an expert into the room for the next layer, if there is any left.
+    fn send_early(&mut self, card: &Card, layer: usize, e: usize) -> Result<()> {
+        let sent = self.early.as_ref().map_or(0, |(_, all)| all.len());
+        if sent < AHEAD {
+            let at = card.at(&self.ahead[0]) + (sent * self.layers[layer].bytes()) as u64;
+            self.copy(card, layer, e, at)?;
+            let ready = card.copies.record_event(None).map_err(cuda_err("recording an expert's copy"))?;
+            if let Some((_, all)) = &mut self.early {
+                all.push(Early { expert: e, at, ready });
+                self.sent += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies a few tokens' scores to RAM. While the card still works on what comes before them, the CPU brings experts that
+    /// this layer will probably use.
+    fn wait_for_scores(&mut self, card: &Card, layer: usize, scores: &CudaSlice<f32>, n: usize) -> Result<()> {
+        let len = n * self.layers[layer].bias.len();
+        // SAFETY: both sides hold a row of scores for each token, and the copy is done before anyone reads or leaves.
+        unsafe {
+            let (to, _) = self.scores.stream_synced_mut_slice(&card.stream);
+            cudarc::driver::result::memcpy_dtoh_async(&mut to[..len], card.at(scores), card.stream.cu_stream()).map_err(cuda_err("queueing a copy to RAM"))?;
+        }
+        let done = card.stream.record_event(None).map_err(cuda_err("recording the scores"))?;
+        let mut likely = std::mem::take(&mut self.likely);
+        if self.early.as_ref().is_some_and(|(l, _)| *l == layer) {
+            while !done.is_complete() {
+                let Some(e) = likely.pop() else { break };
+                self.send_early(card, layer, e)?;
+            }
+        }
+        done.synchronize().map_err(cuda_err("waiting for the scores"))
     }
 
     /// Pins an expert's pages, if there is room for more.
@@ -487,6 +687,7 @@ impl Experts {
             missing.iter().try_for_each(|(e, _)| self.pin(layer, *e))?;
         }
         let bytes = self.layers[layer].bytes();
+        let pool_at = self.pools[self.layers[layer].pool].arena.at();
         for (i, round) in missing.chunks(ROUND).enumerate() {
             let l = &self.layers[layer];
             for (e, _) in missing.chunks(ROUND).nth(i + 1).unwrap_or(&[]) {
@@ -498,8 +699,15 @@ impl Experts {
             }
             let mut at = vec![];
             for (j, (e, users)) in round.iter().enumerate() {
-                let to = base + (j * bytes) as u64;
-                self.copy(card, layer, *e, to)?;
+                let to = match self.layers[layer].slot[*e] {
+                    // Its copy into VRAM is queued already.
+                    Some(slot) => pool_at + (slot * bytes) as u64,
+                    None => {
+                        let to = base + (j * bytes) as u64;
+                        self.copy(card, layer, *e, to)?;
+                        to
+                    }
+                };
                 at.push((*e, to, &users[..]));
             }
             self.copied += round.len() as u64;
@@ -509,8 +717,9 @@ impl Experts {
             done[i % 2] = Some(card.stream.record_event(None).map_err(cuda_err("recording the expert kernels"))?);
         }
         // The next layer writes to the ring again.
-        if let Some(d) = done.iter().flatten().last() {
-            card.copies.wait(d).map_err(cuda_err("waiting for a round of experts"))?;
+        if let Some(d) = done.into_iter().flatten().last() {
+            card.copies.wait(&d).map_err(cuda_err("waiting for a round of experts"))?;
+            self.read = Some(d);
         }
         Ok(())
     }
@@ -528,18 +737,20 @@ impl Experts {
             }
             return Ok(());
         }
-        let buffer = &mut self.staging[self.next];
+        let (buffer, done) = &mut self.staging[self.next];
         self.next = (self.next + 1) % STAGING;
-        let host = &mut buffer.as_mut_slice().map_err(cuda_err("waiting for pinned RAM"))?[..bytes];
+        if let Some(d) = done.take() {
+            d.synchronize().map_err(cuda_err("waiting for pinned RAM"))?;
+        }
+        let host = &mut buffer.as_mut_slice().map_err(cuda_err("writing to pinned RAM"))?[..bytes];
         let (a, b) = host.split_at_mut(at);
         const PIECE: usize = 256 * 1024;
         let pieces: Vec<_> = a.chunks_mut(PIECE).zip(l.gate_up.of(e).chunks(PIECE)).chain(b.chunks_mut(PIECE).zip(l.down.of(e).chunks(PIECE))).collect();
         pieces.into_par_iter().for_each(|(d, s)| d[..s.len()].copy_from_slice(s));
-        // SAFETY: both sides hold `bytes` bytes, and the guard makes the next user of the buffer wait for this copy.
-        unsafe {
-            let (from, _guard) = buffer.stream_synced_slice(&card.copies);
-            sys::cuMemcpyHtoDAsync_v2(to, from.as_ptr().cast(), bytes, card.copies.cu_stream()).result().map_err(cuda_err("copying an expert"))
-        }
+        // SAFETY: both sides hold `bytes` bytes, and the next user of the buffer waits for this copy.
+        unsafe { sys::cuMemcpyHtoDAsync_v2(to, host.as_ptr().cast(), bytes, card.copies.cu_stream()) }.result().map_err(cuda_err("copying an expert"))?;
+        *done = Some(card.copies.record_event(None).map_err(cuda_err("recording an expert's copy"))?);
+        Ok(())
     }
 
     /// Runs experts, given with their address and users, and adds their outputs to `out`.
@@ -548,25 +759,44 @@ impl Experts {
         if n >= ALL_FROM && self.hidden.is_multiple_of(64) && self.ff.is_multiple_of(64) {
             return self.launch_many(card, l, h, out, experts, n);
         }
-        let mut jobs = vec![];
-        experts.iter().for_each(|(e, at, users)| l.jobs(*e, *at, users, &mut jobs));
-        for jobs in jobs.chunks(JOBS) {
-            let table = card.send(jobs)?;
-            let (mid, y) = (card.room(jobs.len() * 4 * self.ff)?, card.room(jobs.len() * 4 * self.hidden)?);
-            let (table_at, mid_at, y_at) = (At(card.at(&table)), At(card.at(&mid)), At(card.at(&y)));
-            let mut rows = vec![vec![]; n];
-            for (j, job) in jobs.iter().enumerate() {
-                (0..job.n as usize).for_each(|u| rows[job.token[u] as usize].push((j * 4 + u) as i32));
+        for from in (0..n).step_by(ALL_FROM) {
+            let n = ALL_FROM.min(n - from);
+            let mut jobs = vec![];
+            for (e, at, users) in experts {
+                let users: Vec<_> = users.iter().filter(|u| (from..from + n).contains(&u.0)).map(|u| (u.0 - from, u.1)).collect();
+                l.jobs(*e, *at, &users, &mut jobs);
             }
-            let mut start = vec![0i32];
-            rows.iter().for_each(|r| start.push(start[start.len() - 1] + r.len() as i32));
-            let (order, start) = (card.send(&rows.concat())?, card.send(&start)?);
+            let skip = (from * self.hidden * 4) as u64;
+            self.launch_few(card, l, card.at(h) + skip, card.at(out) + skip, &jobs, n)?;
+        }
+        Ok(())
+    }
+
+    /// Runs jobs for up to ALL_FROM tokens, with inputs at `h` and results added to `out`.
+    fn launch_few(&self, card: &Card, l: &Layer, h: u64, out: u64, jobs: &[Job], n: usize) -> Result<()> {
+        for jobs in jobs.chunks(JOBS) {
+            let (mid, y) = (card.room(jobs.len() * 4 * self.ff)?, card.room(jobs.len() * 4 * self.hidden)?);
+            let mut few = Few { jobs: [Job::default(); JOBS], order: [0; 4 * JOBS], start: [0; ALL_FROM + 1] };
+            few.jobs[..jobs.len()].copy_from_slice(jobs);
+            let mut rows = 0;
+            for t in 0..n {
+                for (j, job) in jobs.iter().enumerate() {
+                    for u in (0..job.n as usize).filter(|&u| job.token[u] as usize == t) {
+                        few.order[rows] = (j * 4 + u) as i32;
+                        rows += 1;
+                    }
+                }
+                few.start[t + 1] = rows as i32;
+            }
+            let few = card.send(std::slice::from_ref(&few))?;
+            let (order, start) = (card.at(&few) + std::mem::offset_of!(Few, order) as u64, card.at(&few) + std::mem::offset_of!(Few, start) as u64);
+            let (few, mid_at, y_at) = (At(card.at(&few)), At(card.at(&mid)), At(card.at(&y)));
             // SAFETY: the jobs hold the addresses of whole matrices in the layer's formats and rows of h; mid and y have a
             // row for each job's 4 tokens; order names rows of y, and start its bounds for each row of out.
             unsafe {
-                card.run(l.gate_up.kernel("up"), (self.ff.div_ceil(8), jobs.len(), 1), &[table_at, At(card.at(h)), mid_at, F(self.caps.gate), F(self.caps.up)])?;
-                card.run(l.down.kernel("down"), (self.hidden.div_ceil(8), jobs.len(), 1), &[table_at, mid_at, y_at])?;
-                card.run("gather", (self.hidden.div_ceil(256), n, 1), &[y_at, At(card.at(&order)), At(card.at(&start)), At(card.at(out)), At(0)])?;
+                card.run(l.gate_up.kernel("up"), (self.ff.div_ceil(8), jobs.len(), 1), &[few, At(h), mid_at, F(self.caps.gate), F(self.caps.up)])?;
+                card.run(l.down.kernel("down"), (self.hidden.div_ceil(8), jobs.len(), 1), &[few, mid_at, y_at])?;
+                card.run("gather", (self.hidden.div_ceil(256), n, 1), &[y_at, At(order), At(start), At(out), At(0)])?;
             }
         }
         Ok(())
@@ -638,15 +868,28 @@ impl Experts {
         Ok(())
     }
 
+    /// The slot for a layer's next expert, and how often the one there was used: below 0 for an empty slot. Experts of the
+    /// layer in `busy` stay.
+    fn weakest(&self, layer: usize, busy: &[usize]) -> Option<(usize, f64)> {
+        let used = |o: &Option<(usize, usize)>| match *o {
+            Some((l, e)) if l == layer && busy.contains(&e) => f64::INFINITY,
+            Some((l, e)) => self.layers[l].count[e],
+            None => -1.0,
+        };
+        self.pools[self.layers[layer].pool].owner.iter().map(used).enumerate().min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
     /// Pins missed experts, and brings the most used of them into VRAM.
     fn keep(&mut self, card: &Card, layer: usize, mut missed: Vec<usize>) -> Result<()> {
         missed.sort_by(|&a, &b| self.layers[layer].count[b].total_cmp(&self.layers[layer].count[a]));
         let new: Vec<usize> = missed.iter().copied().filter(|&e| !self.layers[layer].pinned[e]).take(PINS).collect();
-        new.into_iter().try_for_each(|e| self.pin(layer, e))?;
-        let (p, mut swaps) = (self.layers[layer].pool, SWAPS);
+        for e in new {
+            self.unpin_for(card, layer, e)?;
+            self.pin(layer, e)?;
+        }
+        let mut swaps = SWAPS;
         for &e in missed.iter().take(FILLS) {
-            let used = |o: &Option<(usize, usize)>| o.map_or(-1.0, |(l, e)| self.layers[l].count[e]);
-            let Some((slot, least)) = self.pools[p].owner.iter().map(used).enumerate().min_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+            let Some((slot, least)) = self.weakest(layer, &[]) else { break };
             if least >= 0.0 {
                 if swaps == 0 || self.layers[layer].count[e] < least + MARGIN * self.worth {
                     break;
