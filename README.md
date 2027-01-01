@@ -2,11 +2,11 @@
 
 # Omni
 
-Omni is a local inference engine that runs a 35-billion-parameter AI model, Qwen4-35B-A3B, on a home PC with an 8 GB graphics card. It's written in Rust, with its own programs for the card (CUDA), and serves the OpenAI chat API.
+Omni is a local inference engine that runs a 35-billion-parameter AI model, Qwen4-35B-A3B, on a home PC with an 8 GB graphics card. It's written in Rust, with its own programs for the card (CUDA), and serves the OpenAI chat API. It also runs a second, smaller model, Inkling 2 Mini.
 
-The model file is 32.9 GB, four times the card's memory. Omni keeps the busiest parts on the card, the others in RAM, and a large lookup table on the SSD.
+The Qwen4 file is 32.9 GB, four times the card's memory. Omni keeps the busiest parts on the card, the others in RAM, and a large lookup table on the SSD.
 
-| On an RTX 3060 Ti, 32 GB RAM | Result |
+| Qwen4-35B-A3B on an RTX 3060 Ti, 32 GB RAM | Result |
 |---|---:|
 | Writing, five short prompts | about 55 tokens/s |
 | Writing code, short chat | 63 tokens/s |
@@ -29,6 +29,15 @@ A 35B model used Omni and the Pi coding tool to build a small SQL database on it
 
 The finished database passed 112 of 114 hidden tests, and 38 of 41 for harder features added later. [docs/benchmark.md](docs/benchmark.md) has the full results and what failed.
 
+Inkling 2 Mini did the same two jobs. It was slower and passed fewer tests, but its download is half the size:
+
+| | Qwen4-35B-A3B | Inkling 2 Mini |
+|---|---:|---:|
+| Download | 35 GB | 18 GB |
+| Writing speed in this test | 62 tokens/s | 36 tokens/s |
+| SQL database, hidden tests passed | 112 of 114 | 100 of 114 |
+| Harder features, hidden tests passed | 38 of 41 | 25 of 41 |
+
 ## It reads pictures
 
 Send a screenshot, a chart or a page design with your question. In this test, Omni and the Pi coding tool got a screenshot of a failing test, fixed the file and ran the test again. It passed.
@@ -39,7 +48,7 @@ Send a screenshot, a chart or a page design with your question. In this test, Om
 
 ## How it fits
 
-Each layer of the model has 256 small parts called experts, and each token uses 8 of them. Only the experts move around. The other layers stay on the card.
+Each layer of Qwen4 has 256 small parts called experts, and each token uses 8 of them. Inkling has 128 in each layer, and works the same way. Only the experts move around. The other layers stay on the card.
 
 ![Where the 256 experts of a layer are kept](docs/images/memory.png)
 

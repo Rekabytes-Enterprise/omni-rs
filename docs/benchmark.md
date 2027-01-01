@@ -1,6 +1,6 @@
 # Benchmark
 
-A 35B model on an 8 GB card worked on a real coding job for 76 minutes, and the engine didn't fail once. Everything here was measured on one PC on 30 December 2026: RTX 3060 Ti with 8 GB, limited to 140 W and 1,600 MHz, i7-11700, 32 GB RAM. The model is Qwen4-35B-A3B in Q4_K_M.
+A 35B model on an 8 GB card worked on a real coding job for 76 minutes, and the engine didn't fail once. Everything here was measured on one PC on 30 December 2026: RTX 3060 Ti with 8 GB, limited to 140 W and 1,600 MHz, i7-11700, 32 GB RAM. The model is Qwen4-35B-A3B in Q4_K_M. [Part 4](#4-inkling-2-mini) has the results of the second model, Inkling 2 Mini, from 1 January 2027 on the same PC.
 
 ![A 35B model coding for 76 minutes on an 8 GB card: no failed requests out of 180, 62 tokens per second, a longest chat of 115K tokens, 98% of the chat remembered](images/bench-engine.png)
 
@@ -10,7 +10,7 @@ A coding tool sends the whole chat again with every step. Over 180 requests, tha
 
 It answers two questions. Can a home PC with an 8 GB card run a 35B model through a long coding job? And is the AI's work any good?
 
-It doesn't compare Omni with other engines, or the model with other AIs. We only tested this one model on this one engine.
+It doesn't compare Omni with other engines. The only models we tested are the two that Omni runs.
 
 ## How to read the scores
 
@@ -107,10 +107,43 @@ The speed depends on what the model writes, so compare only numbers from the sam
 | Eight coding tasks solved, with thinking | 8 of 8 |
 | Eight coding tasks solved, without thinking | 7 of 8 |
 
+## 4. Inkling 2 Mini
+
+Inkling got the same two requests as Qwen4 in [part 1](#1-building-a-sql-database), with the same tools, tests and limit of 50 minutes each. The model is Inkling 2 Mini in UD-Q4_K_M.
+
+| | Qwen4-35B-A3B | Inkling 2 Mini |
+|---|---:|---:|
+| Thinking level | medium | low |
+| Part 1, hidden tests passed | 112 of 114 (98%) | 100 of 114 (88%) |
+| Part 2, hidden tests passed | 38 of 41 (93%) | 25 of 41 (61%) |
+| Time for part 1 | 50 min (stopped by the limit) | 50 min (stopped by the limit) |
+| Time for part 2 | 26 min | 50 min (stopped by the limit) |
+| Tokens written, both parts | 268,176 | 155,760 |
+| Writing speed | 62 tokens/s | 36 tokens/s |
+| Tool calls | 185 | 86 |
+
+Omni ran both parts without an engine error. The longest chat had 114,377 tokens. After part 2, the database still passed the same 100 tests from part 1.
+
+### What Inkling got wrong
+
+| Area | What fails |
+|---|---|
+| `INTERSECT` and `EXCEPT` | All 4 tests. It had started on them, but they give an error |
+| `WITH RECURSIVE` | Its code never stopped. It spent about the last 23 minutes of part 2 on this |
+| `ALTER TABLE` | `ADD COLUMN` in 3 of 8 tests |
+| Changing rows | 6 of 20 tests, such as an `UPDATE` that changes the row's id |
+| `UNION` | It keeps some rows that repeat |
+| Limits | `LIMIT -1`, which means no limit in SQLite |
+
+Most of these give an error. Some give a wrong answer, such as `UNION` and `LIMIT -1`.
+
+Inkling didn't do the short questions in part 2 of this page, or the speed tests in part 3.
+
 ## What these numbers can't tell you
 
 - Each part of the database test ran once. Another run could score differently.
 - The AI compared its work with the real SQLite while testing. The database itself doesn't use it, but this probably helped the score.
 - It's one kind of program, in Python and with no screens. It says little about websites or other languages.
 - HumanEval and GSM8K are public, so the model may have seen some of the questions in training.
-- Other engines and models weren't tested, so this isn't a comparison.
+- Inkling thought on a lower level than Qwen4, so the two columns in part 4 aren't only about the models.
+- Other engines and models weren't tested.
