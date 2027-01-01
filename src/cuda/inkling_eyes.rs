@@ -246,7 +246,7 @@ impl Eyes {
             // SAFETY: each head has n keys, m of its n queries and m x n scores.
             unsafe { products(card, &(0..some).map(one).collect::<Vec<_>>()) }?;
             // SAFETY: eye_soft writes every value before the products read them.
-            let share = unsafe { card.stream.alloc::<u16>(some * m * span) }.map_err(cuda_err("reserving VRAM for a picture's shares"))?;
+            let share = card.reserve::<u16>(some * m * span).context("a picture's shares")?;
             let scale = card.room(some * m)?;
             // SAFETY: scores holds some * m rows of n values, share the same of `span`, scale one for each.
             unsafe { card.run("eye_soft", (some * m, 1, 1), &[At(card.at(&scores)), At(card.at(&share)), At(card.at(&scale)), I(n as i32), I(span as i32), I(dim as i32)]) }?;

@@ -19,6 +19,7 @@ pub mod plan;
 pub mod q8;
 pub mod qwen4;
 pub mod reference;
+pub mod safetensors;
 pub mod session;
 pub mod settings;
 pub mod tokenizer;

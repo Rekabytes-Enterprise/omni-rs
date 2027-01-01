@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
-use omni::settings::{BEST_RAM_GB, DRIVER, FULL_VRAM_GB, INKLING_NAME, LEAST_RAM_GB, LEAST_VRAM_GB, LONGEST_ANSWER, LONGEST_TEXT, MODEL_NAME, PORT, SMALL_CARD_TEXT};
+use omni::settings::{BEST_RAM_GB, DRIVER, FULL_VRAM_GB, INKLING_MTP, INKLING_NAME, LEAST_RAM_GB, LEAST_VRAM_GB, LONGEST_ANSWER, LONGEST_TEXT, MODEL_NAME, PORT, SMALL_CARD_TEXT};
 use serde_json::{json, Value};
 
 use crate::protect::{self, Power, ProtectArgs};
@@ -104,11 +104,14 @@ const QWEN4: [Part; 5] = [
 ];
 const QWEN4_IMAGES: &str = "mmproj-Qwen4-35B-A3B-Q8_0.gguf";
 
-const INKLING: [Part; 2] = [
+const INKLING: [Part; 3] = [
     Part { name: "Inkling-2-Mini-UD-Q4_K_M.gguf", bytes: 16_610_544_608, sha256: "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae" },
+    Part { name: INKLING_MTP, bytes: 635_801_416, sha256: "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2" },
     Part { name: INKLING_IMAGES, bytes: 639_348_160, sha256: "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f" },
 ];
 const INKLING_IMAGES: &str = "mmproj-F16.gguf";
+/// Where INKLING_MTP comes from: only the model's maker has it.
+const INKLING_MAKER: &str = "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c";
 
 /// Disk space to leave free, for saved chats.
 const SPARE_DISK: u64 = 5_000_000_000;
@@ -318,7 +321,7 @@ fn download(dir: &Path, k: &Kit, p: &Part) -> Result<()> {
         let ok = Command::new("curl")
             .args(["--fail", "--location", "--progress-bar", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--continue-at", "-", "--output"])
             .arg(&part)
-            .arg(format!("{}/{}", k.source, p.name))
+            .arg(format!("{}/{}", if p.name == INKLING_MTP { INKLING_MAKER } else { k.source }, p.name))
             .status()
             .context("running curl")?
             .success();

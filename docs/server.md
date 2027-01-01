@@ -25,7 +25,7 @@ These are the options for an 8 GB card and 32 GB of RAM. `omni setup` downloads 
 | `--gpu`, `--vram-gb` | Use the card, and this much of its memory |
 | `--ctx 131072` | The longest chat, in tokens. A shorter one leaves room for more experts on the card |
 | `--kv8` | Keep the chat's memory in 8 bits, which takes half the space |
-| `--mtp`, `--mtp-depth 2` | Guess up to two tokens ahead. Needs the file `mtp-*.gguf` in the model's folder. Inkling ignores it |
+| `--mtp`, `--mtp-depth 2` | Guess up to two tokens ahead. Qwen4 needs the file `mtp-*.gguf` in the model's folder, Inkling `mtp.safetensors` |
 | `--stream-gb` | RAM from which the card can copy experts by itself |
 | `--chats`, `--park-gb` | How many chats to keep, and the RAM for the ones that wait |
 | `--threads`, `--cpus` | CPU threads, and the CPUs they may use |
@@ -44,7 +44,7 @@ Give each model a name, and list them all:
 omni serve qwen4-35b=PATH/TO/FIRST.gguf my-model=PATH/TO/SECOND.gguf --port 8090 ...
 ```
 
-The first one loads at the start. After that, the `model` name in each request picks the model. Only one is in memory at a time, so switching between two 33 GB models takes about 25 seconds. Each model needs its own folder, with its own `mtp-*.gguf` file.
+The first one loads at the start. After that, the `model` name in each request picks the model. Only one is in memory at a time, so switching between two 33 GB models takes about 25 seconds. Each model needs its own folder, with its own file for guessing.
 
 ## Pictures
 
@@ -136,10 +136,11 @@ After an update, `systemctl --user restart omni-serve` loads the new program.
   `medium`, and thinks a little even with `none`. Both use `high` when the request names none.
 - **Limits.** When the request doesn't say, an answer can have 32,768 tokens. Thinking gets half of an answer's limit, and
   16,384 tokens at most. Then the answer starts.
-- **Sampling.** At `temperature` 0, or without one, the most likely token is
-  taken every time. Above 0 it's drawn from the likeliest tokens that make up 95%
-  together. Values from 0.7 to 2 count as 0.7, because higher ones mix other
-  languages into the text. `top_p` is ignored.
-- While a model loads or a long prompt is read, the stream sends SSE comments
-  (`: loading the model`, `: reading prompt 512/4000`) to keep the connection
-  alive.
+- **Sampling.** At `temperature` 0 the most likely token is taken every time.
+  Above 0 it's drawn from the likeliest tokens that make up 95% together. Without
+  a `temperature`, Qwen4 uses 0 and Inkling uses 1, as its maker set it. For
+  Qwen4, values from 0.7 to 2 count as 0.7, because higher ones mix other
+  languages into the text. Inkling's highest is 1. `top_p` is ignored.
+- While a model loads, a long prompt is read or a tool call is written, the stream
+  sends SSE comments (`: loading the model`, `: reading prompt 512/4000`,
+  `: writing a tool call`) to keep the connection alive.
