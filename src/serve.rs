@@ -297,13 +297,15 @@ impl<'m, 'a> Slots<'m, 'a> {
         best
     }
 
-    /// Adds a save point to the active chat `i`, which has read `len` bytes of its text.
-    fn mark(&mut self, i: usize, len: usize) -> Result<()> {
-        let (Some(acc), sess) = (self.accel, &self.list[i].sess) else { return Ok(()) };
+    /// Adds a save point to the active chat, which has read `len` bytes of its text. Returns the chat's place in the list: it
+    /// moves when an older chat is dropped for the RAM.
+    fn mark(&mut self, len: usize) -> Result<usize> {
+        let i = self.active.context("no active chat to save a point of")?;
+        let (Some(acc), sess) = (self.accel, &self.list[i].sess) else { return Ok(i) };
         if sess.pos() < self.list[i].marks.last().map_or(0, |m| m.sess.pos()) + SAVE_POINTS_APART {
-            return Ok(());
+            return Ok(i);
         }
-        let Some(state) = acc.mark(sess.st.id).context("making a save point")? else { return Ok(()) };
+        let Some(state) = acc.mark(sess.st.id).context("making a save point")? else { return Ok(i) };
         let mark = Rc::new(Mark { len, sess: sess.fork(), state });
         let marks = &mut self.list[i].marks;
         marks.push(mark);
@@ -311,7 +313,7 @@ impl<'m, 'a> Slots<'m, 'a> {
             drop_mark(marks);
         }
         self.trim();
-        Ok(())
+        self.active.context("the chat being read was dropped")
     }
 
     /// Takes the active chat `i` back to its last save point, after its answer was abandoned.
@@ -1079,12 +1081,10 @@ fn run_job<'m, 'a>(
         return Ok(None);
     }
 
-    let i = match start {
+    let mut i = match start {
         Start::Continue(i) => {
             slots.activate(i)?;
-            let i = slots.active.context("no active chat after restoring one")?;
-            slots.mark(i, base_text)?;
-            i
+            slots.mark(base_text)?
         }
         Start::Branch(i, m) => {
             let i = slots.branch(i, &m)?;
@@ -1115,7 +1115,7 @@ fn run_job<'m, 'a>(
             done += tokens.len();
             read = read.filter(|&r| prompt.text.as_bytes()[r..].starts_with(spelled)).map(|r| r + spelled.len());
             if let Some(r) = read.filter(|&r| prompt.text.is_char_boundary(r)) {
-                slots.mark(i, r)?;
+                i = slots.mark(r)?;
             }
             if !gone && job.events.send(Event::Progress { done, total: n_new }).is_err() {
                 gone = true;
@@ -1575,6 +1575,7 @@ fn sse(mut s: &TcpStream, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::ensure;
 
     #[test]
     fn thinking_leaves_room_for_the_answer() {
@@ -1588,6 +1589,96 @@ mod tests {
         let at = |f: Format| [None, Some(0.0), Some(0.3), Some(2.0)].map(|t| f.temperature(t));
         assert_eq!(at(Format::Qwen4), [0.0, 0.0, 0.3, MOST_TEMPERATURE]);
         assert_eq!(at(Format::Inkling), [INKLING_TEMPERATURE, 0.0, 0.3, INKLING_TEMPERATURE]);
+    }
+
+    /// A device that checks which chat is on it. A chat takes 60 bytes of RAM and a save point 40.
+    #[derive(Default)]
+    struct OneChat(std::sync::Mutex<Option<u64>>);
+
+    impl omni::model::Accel for OneChat {
+        fn matvec(&self, _: &str, _: &[f32]) -> Option<Result<Vec<f32>>> {
+            None
+        }
+        fn run_model(&self, seq: u64, pos0: usize, _: &[u32]) -> Result<Vec<f32>> {
+            let mut on = self.0.lock().unwrap();
+            ensure!(pos0 == 0 || *on == Some(seq), "chat {seq} isn't on the device, {on:?} is");
+            *on = Some(seq);
+            // The answer always ends at once.
+            let mut scores = vec![0.0; STOP as usize + 1];
+            scores[STOP as usize] = 1.0;
+            Ok(scores)
+        }
+        fn park(&self, seq: u64) -> Result<Option<Parked>> {
+            ensure!(*self.0.lock().unwrap() == Some(seq), "chat {seq} isn't on the device");
+            Ok(Some(Parked { bytes: 60, data: Box::new(()) }))
+        }
+        fn unpark(&self, seq: u64, _: &Parked) -> Result<()> {
+            *self.0.lock().unwrap() = Some(seq);
+            Ok(())
+        }
+        fn mark(&self, seq: u64) -> Result<Option<Parked>> {
+            ensure!(*self.0.lock().unwrap() == Some(seq), "chat {seq} isn't on the device");
+            Ok(Some(Parked { bytes: 40, data: Box::new(()) }))
+        }
+    }
+
+    const STOP: u32 = 257;
+
+    /// Has a token for each byte, and the two around a message.
+    fn byte_tokenizer() -> Tokenizer {
+        use omni::gguf::Value as V;
+        let mut odd = 255;
+        let bytes = (0..=255u32).map(|b| {
+            let plain = matches!(b, 33..=126 | 161..=172 | 174..=255);
+            odd += u32::from(!plain);
+            char::from_u32(if plain { b } else { odd }).unwrap().to_string()
+        });
+        let tokens: Vec<V> = bytes.chain(["<|im_start|>".into(), "<|im_end|>".into()]).map(V::Str).collect();
+        let types = (0..=STOP).map(|i| V::U32(if i < 256 { 1 } else { 3 })).collect();
+        let metadata = [("model", V::Str("gpt2".into())), ("tokens", V::Array(tokens)), ("token_type", V::Array(types)), ("merges", V::Array(vec![]))];
+        let metadata = metadata.into_iter().map(|(k, v)| (format!("tokenizer.ggml.{k}"), v)).collect();
+        Tokenizer::from_header(&Header { version: 3, metadata, tensors: vec![], data_offsets: vec![] }).unwrap()
+    }
+
+    /// RAM can run out while a chat is read, and then an older one is dropped from the list in front of it.
+    #[test]
+    fn reading_goes_on_when_an_older_chat_is_dropped() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny_qwen4.gguf");
+        let file = GgufFile::open(&path).unwrap();
+        let device = OneChat::default();
+        let mut m = Model::new(&file, Default::default()).unwrap();
+        m.accel = Some(&device);
+        let tok = byte_tokenizer();
+        let drafts = omni::session::DraftConfig { mtp: false, mtp_min: 0.0, mtp_depth: 1, mtp_min_p: 0.0, lookup: 0, lookup_min: 0.0 };
+        let new_session = || Session::new(&m, drafts, 1);
+        // How many short chats come first, and which of them the long text goes to, if not to a new chat.
+        for (short, goes_on) in [(1, None), (2, None), (3, None), (3, Some(1)), (3, Some(2))] {
+            let keep = Keep { chats: 4, park_bytes: 60 * short + 5 };
+            let mut slots = Slots { list: Vec::new(), active: None, setup: None, keep, accel: m.accel, dir: PathBuf::new(), fingerprint: 0, dirty: false };
+            let mut exact = HashMap::new();
+            let mut ask = |texts: &[&str]| {
+                let user = |t: &&str| json!({ "role": "user", "content": t });
+                let mut messages: Vec<Value> = texts.iter().flat_map(|t| [user(t), json!({ "role": "assistant", "content": "" })]).collect();
+                messages.pop();
+                let (events, _seen) = std::sync::mpsc::channel();
+                let job = Job { model: 0, messages, tools: None, effort: Effort::Off, max_tokens: 8, temperature: None, events };
+                run_job(&job, &mut slots, &mut exact, &tok, Format::Qwen4, &[STOP], &[], &[], &new_session, 1 << 20).unwrap().unwrap();
+                let chat = &slots.list[slots.active.unwrap()];
+                assert!(texts.iter().all(|t| chat.text.contains(t)), "{short} chats, then {goes_on:?}: another chat was read");
+                assert!(slots.list.iter().all(|s| s.clean), "{short} chats, then {goes_on:?}: a chat was left half read");
+                slots.list.len()
+            };
+            let names: Vec<String> = (0..short).map(|i| format!("short chat {i}")).collect();
+            for n in &names {
+                ask(&[n]);
+            }
+            let long = "a long text ".repeat(3 * READ_STEP / 12);
+            let left = match goes_on {
+                None => ask(&[&long]),
+                Some(i) => ask(&[&names[i], &long]),
+            };
+            assert!(left < short + usize::from(goes_on.is_none()), "no chat was dropped, so this tests nothing");
+        }
     }
 
     #[test]
