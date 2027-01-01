@@ -5,10 +5,12 @@
   eval/bench.py exact LABEL            compare the engine with the exact CPU reference (needs the card free)
   eval/bench.py compare OLD NEW        show what got better or worse
 
-Parts: code (HumanEval, 164 tasks), math (GSM8K, first 150), tools, facts, language.
+Parts: code (HumanEval, 164 tasks), math (GSM8K, first 150), tools, facts, language, and pictures (40 questions
+about the 20 pictures in eval/pictures), which only runs when it's named and needs a server with --images.
+For `run`, --model NAME picks one of the server's models and --port another port.
 A run that was stopped goes on where it left off. Test data is kept in ~/.cache/omni-ref.
 """
-import gzip, json, math, os, re, subprocess, sys, time, unicodedata, urllib.request as web
+import base64, gzip, json, math, os, re, subprocess, sys, time, unicodedata, urllib.request as web
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.expanduser("~/.cache/omni-ref/")
@@ -17,6 +19,8 @@ SOURCES = {
     "he.jsonl.gz": "https://raw.githubusercontent.com/openai/human-eval/master/data/HumanEval.jsonl.gz",
     "gsm8k.jsonl": "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl",
 }
+
+OPTIONS = {"model": None, "port": "8090"}
 
 
 def data(name):
@@ -27,9 +31,16 @@ def data(name):
     return path
 
 
-def ask(text, limit, **more):
+def ask(text, limit, picture=None, **more):
+    if picture:
+        kind = "png" if picture.endswith(".png") else "jpeg"
+        with open(picture, "rb") as f:
+            url = f"data:image/{kind};base64,{base64.b64encode(f.read()).decode()}"
+        text = [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": text}]
     body = dict(messages=[{"role": "user", "content": text}], max_tokens=limit, reasoning_effort="none", **more)
-    req = web.Request("http://127.0.0.1:8090/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    if OPTIONS["model"]:
+        body["model"] = OPTIONS["model"]
+    req = web.Request(f"http://127.0.0.1:{OPTIONS['port']}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     start = time.time()
     reply = json.load(web.urlopen(req, timeout=900))
     message = reply["choices"][0]["message"]
@@ -121,7 +132,22 @@ def language():
             yield f"language/{i} at {heat}", text, 400, {"temperature": heat}, latin
 
 
-PARTS = {"code": code, "math": maths, "tools": tools, "facts": facts, "language": language}
+def plain(s):
+    """An answer without what doesn't matter: case, extra spaces, and marks around it."""
+    return " ".join(s.split()).strip(" .`*\"'").lower()
+
+
+def pictures():
+    folder = ROOT + "/eval/pictures/"
+    with open(folder + "questions.json") as f:
+        cases = json.load(f)
+    for c in cases:
+        judge = lambda answer, _, c=c: plain(answer) in [plain(a) for a in c["answers"]]
+        # Room for a model that always thinks a little.
+        yield f"{c['picture']}: {c['question']}", c["question"] + "\n\nReply with the answer only, without units or a sentence.", 1000, {"picture": folder + c["picture"], "temperature": 0}, judge
+
+
+PARTS = {"code": code, "math": maths, "tools": tools, "facts": facts, "language": language, "pictures": pictures}
 
 
 def path(label):
@@ -145,7 +171,9 @@ def save(label, result):
 def run(label, parts):
     result = load(label)
     result.setdefault("about", {"commit": subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(), "date": time.strftime("%Y-%m-%d")})
-    for part in parts or PARTS:
+    if result.setdefault("model", OPTIONS["model"]) != OPTIONS["model"]:
+        sys.exit(f"{label} is a run of the model {result['model']}. Choose another label.")
+    for part in parts or [p for p in PARTS if p != "pictures"]:
         done = result.setdefault(part, {})
         for name, text, limit, more, judge in PARTS[part]():
             if name in done:
@@ -192,7 +220,13 @@ def compare(old, new):
 
 
 if __name__ == "__main__":
-    match sys.argv[1:]:
+    words = sys.argv[1:]
+    for name in OPTIONS:
+        if f"--{name}" in words[:-1]:
+            at = words.index(f"--{name}")
+            OPTIONS[name] = words[at + 1]
+            del words[at:at + 2]
+    match words:
         case ["run", label, *parts]: run(label, parts)
         case ["exact", label]: exact(label)
         case ["compare", old, new]: compare(old, new)

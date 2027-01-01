@@ -102,7 +102,7 @@ Run the install line again, then stop Omni and start it again. The model stays.
 To install one version, add it at the end:
 
 ```sh
-curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh -s -- v0.2.1
+curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh -s -- v0.2.2
 ```
 
 Each version is on the [releases page](https://github.com/Rekabytes-Enterprise/omni-rs/releases).
