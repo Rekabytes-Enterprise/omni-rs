@@ -124,6 +124,14 @@ omni start
 - [Roadmap](docs/roadmap.md): where we want to take Omni
 - [Contributing](CONTRIBUTING.md): how to report a problem or send a change
 
+## Thanks
+
+Thank you to everyone who tested Omni and told us how it went:
+
+1. [yuzdaboyz](https://github.com/yuzdaboyz), who got it running on Windows
+
+[All testers and their results](docs/testers.md)
+
 ## License
 
 Omni is open source under the [MIT license](LICENSE). The models have their own license, Apache 2.0.
