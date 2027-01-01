@@ -68,10 +68,12 @@ curl http://localhost:8090/v1/chat/completions -H "Content-Type: application/jso
 
 ### Choose a model
 
-| Model | Download | Pictures |
-|---|---|---|
-| Qwen4-35B-A3B | 35 GB | yes |
-| Inkling 2 Mini | 18 GB | yes |
+| Model | Name in your app | Download | Pictures |
+|---|---|---|---|
+| Qwen4-35B-A3B | `qwen4-35b` | 35 GB | yes |
+| Inkling 2 Mini | `inkling-2-mini` | 18 GB | yes |
+
+In our coding test, Qwen4 was faster and passed more of the tests. [benchmark.md](benchmark.md#4-inkling-2-mini) compares them.
 
 With both installed, pick one in your app by its name. `omni start` serves both on the same address and loads Qwen4 first. When a request names the other one, Omni changes to it, which takes up to half a minute. Each model keeps its own chats.
 
@@ -100,7 +102,7 @@ Run the install line again, then stop Omni and start it again. The model stays.
 To install one version, add it at the end:
 
 ```sh
-curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh -s -- v0.2.0
+curl -fsSL https://github.com/Rekabytes-Enterprise/omni-rs/releases/latest/download/install.sh | sh -s -- v0.2.1
 ```
 
 Each version is on the [releases page](https://github.com/Rekabytes-Enterprise/omni-rs/releases).

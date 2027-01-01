@@ -36,6 +36,7 @@ Long chats already work, and Omni reads only what is new in them. We want them t
 
 ## Done
 
+- **0.2.1:** Inkling's benchmark results in the docs.
 - **0.2.0:** Inkling 2 Mini as a second model, which also reads pictures, and a fix for a crash in long chats.
 - **0.1.3:** everything of Omni is now in one folder, `~/.omni`.
 - **0.1.2:** the new roadmap and tidier docs.
