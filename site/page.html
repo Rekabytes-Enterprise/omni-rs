@@ -6,16 +6,34 @@
 <link rel="stylesheet" href="{root}style.css">
 </head><body>
 <svg style="display:none" aria-hidden="true"><symbol id="logo" viewBox="40 62 242 65"><g fill="none" stroke="currentColor" stroke-width="12.4"><circle cx="71" cy="95" r="24.8"/><path d="M120.6 126V64M120.6 86.63a16.43 16.43 0 0 1 32.86 0V126M153.46 86.63a16.43 16.43 0 0 1 32.86 0V126M211.12 126V64M211.12 89.59a19.39 19.39 0 0 1 38.77 0V126M274.69 126V83.22"/></g><path fill="#f2b600" d="M268.49 64h12.4v12.4h-12.4z"/></symbol></svg>
-<header class="top"><a href="{root}" aria-label="Omni, all articles"><svg viewBox="0 0 242 65" width="97" height="26" role="img" aria-label="Omni"><use href="#logo"/></svg></a><nav><a href="{root}">Articles</a><a href="https://github.com/Rekabytes-Enterprise/omni-rs">GitHub</a></nav></header>
-<main>{main}</main>
+<header class="top"><a href="{root}" aria-label="Omni, home"><svg viewBox="0 0 242 65" width="97" height="26" role="img" aria-label="Omni"><use href="#logo"/></svg></a><nav><a href="{root}articles/">Articles</a><a href="https://github.com/Rekabytes-Enterprise/omni-rs">GitHub</a></nav></header>
+<main{class}>{main}</main>
 <footer><div class="end"><svg viewBox="0 0 242 65" width="82" height="22" role="img" aria-label="Omni"><use href="#logo"/></svg><span>Free and open source. © 2026 Rekabytes Enterprise</span><a href="https://github.com/Rekabytes-Enterprise/omni-rs">Omni on GitHub</a></div></footer>
 <script>
-const copy = document.getElementById('copy');
-if (copy) copy.onclick = async e => {
-  const b = e.currentTarget, c = document.getElementById('cmd');
+for (const b of document.querySelectorAll('[data-copy]')) b.onclick = async () => {
+  const c = document.getElementById(b.dataset.copy);
   try { await navigator.clipboard.writeText(c.textContent); b.textContent = 'Copied'; }
   catch { getSelection().selectAllChildren(c); b.textContent = 'Press Ctrl+C'; }
   setTimeout(() => b.textContent = 'Copy', 2000);
 };
+if (document.getElementById('demo')) { // The homepage demo. About four characters make one token.
+  const pre = document.getElementById('demo'), sp = document.getElementById('sp'), full = pre.textContent;
+  let speed = 62, run = 0;
+  const play = () => {
+    const me = ++run, from = performance.now(); pre.textContent = '';
+    (function step(now) {
+      if (me !== run) return;
+      const n = Math.floor(Math.max(0, now - from) / 1000 * speed) * 4;
+      pre.textContent = full.slice(0, n); pre.scrollTop = pre.scrollHeight;
+      if (n < full.length) requestAnimationFrame(step);
+    })(from);
+  };
+  for (const b of document.querySelectorAll('[data-speed]')) b.onclick = () => {
+    speed = +b.dataset.speed; sp.textContent = speed;
+    document.querySelectorAll('[data-speed]').forEach(x => x.setAttribute('aria-pressed', x === b)); play();
+  };
+  document.getElementById('again').onclick = play;
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) play();
+}
 </script>
 </body></html>
